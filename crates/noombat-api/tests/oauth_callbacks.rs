@@ -14,6 +14,9 @@
 //! instance's domain, which a plain local listener cannot answer. Both
 //! callbacks sign in and register through `oauth_util::sign_in_or_register`,
 //! which these reach through ORCID.
+//!
+//! The last section follows a sign-in past its access token's lifetime, by
+//! password as well as through ORCID, since both set the same cookie.
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode, header};
@@ -25,6 +28,7 @@ use noombat_federation::nodeinfo::NodeInfoFeatures;
 use noombat_identity::oauth_orcid::OrcidConfig;
 use noombat_identity::session::{SessionConfig, SessionContext, create_session};
 use sqlx::PgPool;
+use std::time::{Duration, Instant};
 use tower::ServiceExt;
 use uuid::Uuid;
 
@@ -1010,4 +1014,177 @@ async fn a_closed_instance_still_signs_in_a_linked_orcid_account(pool: PgPool) {
         "closing registration must not lock out an existing account"
     );
     assert_eq!(sessions_of(&pool, alice).await, 1);
+}
+
+// ..... A sign-in past its access token's lifetime .....
+
+/// How long the access tokens of a [`short_lived`] instance last.
+const SHORT_TTL_SECS: i64 = 1;
+
+/// An instance whose access tokens last [`SHORT_TTL_SECS`].
+async fn short_lived(pool: PgPool) -> AppState {
+    AppState {
+        session_config: Some(SessionConfig {
+            access_ttl_secs: SHORT_TTL_SECS,
+            ..session_config()
+        }),
+        ..test_state(pool).await
+    }
+}
+
+/// How long past its expiry the server still accepts an access token: its
+/// verifier keeps the JWT library's default leeway of a minute.
+const ACCEPTED_LATE_SECS: i64 = 60;
+
+/// Wait until the server refuses an access token a [`short_lived`] instance
+/// has just issued: the token's lifetime and [`ACCEPTED_LATE_SECS`], and a
+/// second more, as the token's expiry and the server's clock are whole
+/// seconds.
+async fn outlast_the_access_token() {
+    let secs = SHORT_TTL_SECS + ACCEPTED_LATE_SECS + 1;
+    tokio::time::sleep(Duration::from_secs(secs.unsigned_abs())).await;
+}
+
+/// A browser's cookies, each with when its `Max-Age` runs out (these
+/// answers set no `Expires`). It runs no script, so only the server can keep
+/// its session going.
+#[derive(Default)]
+struct Browser {
+    cookies: Vec<(String, String, Option<Instant>)>,
+}
+
+impl Browser {
+    /// Keep the cookies `response` sets, each replacing any of its name.
+    fn keep(&mut self, response: &Response) {
+        let now = Instant::now();
+        for set in response
+            .headers()
+            .get_all(header::SET_COOKIE)
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+        {
+            let mut parts = set.split(';').map(str::trim);
+            let Some((name, value)) = parts.next().and_then(|pair| pair.split_once('=')) else {
+                continue;
+            };
+            let lapses = parts
+                .find_map(|attribute| attribute.strip_prefix("Max-Age="))
+                .and_then(|secs| secs.parse::<i64>().ok())
+                .map(|secs| now + Duration::from_secs(u64::try_from(secs).unwrap_or(0)));
+            self.cookies.retain(|(held, _, _)| held != name);
+            self.cookies
+                .push((name.to_owned(), value.to_owned(), lapses));
+        }
+    }
+
+    /// The `Cookie` header it sends now: every cookie kept that has not run
+    /// out.
+    fn sends(&self) -> String {
+        let now = Instant::now();
+        self.cookies
+            .iter()
+            .filter(|(_, _, lapses)| lapses.is_none_or(|at| now < at))
+            .map(|(name, value, _)| format!("{name}={value}"))
+            .collect::<Vec<_>>()
+            .join("; ")
+    }
+
+    /// The page at `uri`, keeping what its answer sets.
+    async fn load(&mut self, app: &AppState, uri: &str) -> String {
+        let response = get(app, uri, &self.sends()).await;
+        assert_eq!(response.status(), StatusCode::OK, "{uri} loads");
+        self.keep(&response);
+        text(response).await
+    }
+}
+
+/// Whether `page`, the home page, is the one shown to `username` signed in:
+/// it asks for that member's own feed, where a visitor's asks for the public
+/// timeline.
+fn shown_signed_in(page: &str, username: &str) -> bool {
+    page.contains(&format!("user={username}\""))
+}
+
+/// The sign-in page's request with `username`'s key, as its script sends it.
+async fn sign_in_by_password(app: &AppState, username: &str, key: &str) -> Response {
+    let body = serde_json::json!({ "username": username, "auth_key": key });
+    build_router(app.clone())
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/auth/login")
+                .header("sec-fetch-site", "same-origin")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(body.to_string()))
+                .expect("request built"),
+        )
+        .await
+        .expect("router responded")
+}
+
+// Known defect: nothing renews a session, and its cookie lasts only as long as its access token,
+// so the member is signed out once the token expires; remove `should_panic` once fixed.
+#[sqlx::test(migrations = "../../migrations")]
+#[ignore = "requires a database; run with --include-ignored"]
+#[should_panic(expected = "known defect: a password sign-in ends when its access token expires")]
+async fn a_password_sign_in_outlasts_its_access_token(pool: PgPool) {
+    let member = account(&pool, "member", "active").await;
+    let key = "cd".repeat(32);
+    sqlx::query("UPDATE actors SET auth_key_hash = $1 WHERE id = $2")
+        .bind(noombat_identity::registration::hash_auth_key(&key).expect("key hashed"))
+        .bind(member)
+        .execute(&pool)
+        .await
+        .expect("password fixture");
+    let app = short_lived(pool.clone()).await;
+    let mut browser = Browser::default();
+
+    let response = sign_in_by_password(&app, "member", &key).await;
+    assert_eq!(
+        response.status(),
+        StatusCode::OK,
+        "the password is accepted"
+    );
+    browser.keep(&response);
+    assert!(
+        shown_signed_in(&browser.load(&app, "/").await, "member"),
+        "the home page shows the member signed in at first"
+    );
+
+    outlast_the_access_token().await;
+    assert!(
+        shown_signed_in(&browser.load(&app, "/").await, "member"),
+        "known defect: a password sign-in ends when its access token expires"
+    );
+}
+
+// Known defect: nothing renews a session, its cookie lasts only as long as its access token, and
+// an ORCID sign-in leaves the browser no refresh token, so the member is signed out once the token
+// expires; remove `should_panic` once fixed.
+#[sqlx::test(migrations = "../../migrations")]
+#[ignore = "requires a database; run with --include-ignored"]
+#[should_panic(expected = "known defect: an ORCID sign-in ends when its access token expires")]
+async fn an_orcid_sign_in_outlasts_its_access_token(pool: PgPool) {
+    linked_account(&pool, "alice", "active").await;
+    let app = short_lived(pool.clone()).await;
+    let mut browser = Browser::default();
+
+    let (state_token, cookies) = start(&app, "/api/v1/auth/orcid", "").await;
+    let response = finish(&app, &state_token, &cookies).await;
+    assert!(
+        sets_a_session(&response),
+        "the callback signs the browser in"
+    );
+    browser.keep(&response);
+    // The callback's redirect home.
+    assert!(
+        shown_signed_in(&browser.load(&app, "/").await, "alice"),
+        "the home page shows alice signed in at first"
+    );
+
+    outlast_the_access_token().await;
+    assert!(
+        shown_signed_in(&browser.load(&app, "/").await, "alice"),
+        "known defect: an ORCID sign-in ends when its access token expires"
+    );
 }

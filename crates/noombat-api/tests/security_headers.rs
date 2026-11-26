@@ -20,7 +20,12 @@
 //! governor when `redis` is `None`. The pool is therefore constructed
 //! lazily and never connects.
 
+use std::net::SocketAddr;
+use std::time::{Duration, Instant};
+
+use axum::Router;
 use axum::body::Body;
+use axum::extract::ConnectInfo;
 use axum::http::{Request, StatusCode};
 use noombat_api::build_router;
 use noombat_api::rate_limit::FallbackRateLimiter;
@@ -61,7 +66,8 @@ fn test_state(domain: &str) -> AppState {
         contact_email: format!("admin@{domain}"),
         trending_cache: None,
         analytics: None,
-        // High ceilings: rate limiting is not what these tests probe.
+        // High ceilings: only the rate-limit tests, with their own state,
+        // probe the limiter.
         fallback_rate_limiter: FallbackRateLimiter::new(),
         rate_limit: 100_000,
         rate_limit_window_secs: 60,
@@ -438,5 +444,99 @@ async fn the_registration_form_asks_for_the_email_address_registration_requires(
     assert!(
         has_input(&inputs, &email),
         "known defect: the registration form has no required email input"
+    );
+}
+
+// ..... Rate limiting at the default limits .....
+//
+// Here because this harness assembles the real router with `redis: None`,
+// so the limiter is the in-process governor fallback, the only one an
+// instance without Redis has.
+
+// The server's default per-address limit: `default_rate_limit` and
+// `default_rate_window` in `noombat-server`.
+const DEFAULT_RATE_LIMIT: u32 = 120;
+const DEFAULT_RATE_WINDOW_SECS: u32 = 60;
+
+/// A state with the server's default per-address limit.
+fn default_limits_state() -> AppState {
+    AppState {
+        rate_limit: DEFAULT_RATE_LIMIT.into(),
+        rate_limit_window_secs: DEFAULT_RATE_WINDOW_SECS.into(),
+        ..test_state(DOMAIN)
+    }
+}
+
+/// How often the fallback restores one spent request. Governor smooths
+/// rather than resetting a fixed window: one request comes back every
+/// window / limit, half a second at the defaults.
+fn restore_interval() -> Duration {
+    Duration::from_secs(DEFAULT_RATE_WINDOW_SECS.into()) / DEFAULT_RATE_LIMIT
+}
+
+/// The status of a GET of the login page from one client.
+///
+/// The limiter keys on the connecting address, which the server records
+/// for each connection and `oneshot` leaves out, so the request carries it.
+async fn login_page_status(router: &Router) -> StatusCode {
+    let request = Request::builder()
+        .uri("/auth/login")
+        .extension(ConnectInfo(SocketAddr::from(([203, 0, 113, 7], 50_000))))
+        .body(Body::empty())
+        .expect("request construction");
+    router
+        .clone()
+        .oneshot(request)
+        .await
+        .expect("the router is infallible")
+        .status()
+}
+
+/// Spend the default budget, asserting each request is admitted, and
+/// return the status of one request more.
+async fn status_past_the_default_budget(router: &Router) -> StatusCode {
+    for n in 1..=DEFAULT_RATE_LIMIT {
+        assert_eq!(
+            login_page_status(router).await,
+            StatusCode::OK,
+            "request {n} of the default budget of {DEFAULT_RATE_LIMIT} was not admitted"
+        );
+    }
+    login_page_status(router).await
+}
+
+#[tokio::test]
+async fn the_request_past_the_default_budget_gets_429() {
+    let router = build_router(default_limits_state());
+    let started = Instant::now();
+    let status = status_past_the_default_budget(&router).await;
+    // A burst slower than one restore interval earns the extra request.
+    assert_eq!(
+        status,
+        StatusCode::TOO_MANY_REQUESTS,
+        "request {} was not refused; the burst took {:?}, and one request is restored every {:?}",
+        DEFAULT_RATE_LIMIT + 1,
+        started.elapsed(),
+        restore_interval()
+    );
+}
+
+#[tokio::test]
+async fn a_client_past_the_default_budget_is_admitted_again_once_a_request_is_restored() {
+    let router = build_router(default_limits_state());
+    assert_eq!(
+        status_past_the_default_budget(&router).await,
+        StatusCode::TOO_MANY_REQUESTS,
+        "the request past the default budget was not refused"
+    );
+
+    // The first spent request comes back one interval after the burst
+    // began, long before the window ends; twice that leaves a margin.
+    let wait = restore_interval() * 2;
+    tokio::time::sleep(wait).await;
+    assert_eq!(
+        login_page_status(&router).await,
+        StatusCode::OK,
+        "a client was still refused {wait:?} after spending the default budget"
     );
 }

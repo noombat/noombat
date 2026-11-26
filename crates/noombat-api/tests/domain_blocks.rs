@@ -15,6 +15,7 @@ use http_signature_normalization::Config as SigConfig;
 use noombat_api::build_router;
 use noombat_api::rate_limit::FallbackRateLimiter;
 use noombat_api::state::AppState;
+use noombat_core::actor::InstanceRole;
 use noombat_federation::nodeinfo::NodeInfoFeatures;
 use sqlx::PgPool;
 use sqlx::postgres::PgPoolOptions;
@@ -114,6 +115,53 @@ async fn block(pool: &PgPool) {
         .execute(pool)
         .await
         .expect("domain block");
+}
+
+/// Blocks `domain`, url-encoded, through the route the domains page's form
+/// posts to, with the fields it posts, signed in as a moderator. Returns
+/// the answer's status.
+async fn block_through_the_form(pool: &PgPool, domain: &str) -> StatusCode {
+    let moderator: uuid::Uuid = sqlx::query_scalar(
+        "INSERT INTO actors (actor_type, ap_id, username, domain, public_key_pem, is_local, \
+                             instance_role) \
+         VALUES ('individual', $1, 'mod', $2, 'KEY', TRUE, 'moderator') RETURNING id",
+    )
+    .bind(format!("https://{DOMAIN}/users/mod"))
+    .bind(DOMAIN)
+    .fetch_one(pool)
+    .await
+    .expect("moderator fixture");
+    let token = noombat_identity::session::create_session(
+        pool,
+        &noombat_identity::session::SessionConfig {
+            jwt_secret: JWT_SECRET.to_owned(),
+            domain: DOMAIN.to_owned(),
+            access_ttl_secs: 900,
+            refresh_ttl_secs: 2_592_000,
+        },
+        moderator,
+        "mod",
+        InstanceRole::Moderator,
+        noombat_identity::session::SessionContext::sign_in(),
+    )
+    .await
+    .expect("moderator session")
+    .access_token;
+
+    let request = Request::builder()
+        .method("POST")
+        .uri("/api/v1/admin/domains")
+        .header("authorization", format!("Bearer {token}"))
+        .header("content-type", "application/x-www-form-urlencoded")
+        .body(Body::from(format!(
+            "domain={domain}&restriction=block&reason="
+        )))
+        .expect("domains form request");
+    build_router(test_state(pool.clone()))
+        .oneshot(request)
+        .await
+        .expect("the router is infallible")
+        .status()
 }
 
 /// A Follow of a local member from `MALLORY`, signed as this instance's
@@ -315,6 +363,38 @@ async fn a_domain_block_holds_when_the_key_id_names_the_port(pool: PgPool) {
     assert!(
         !admitted,
         "known defect: a blocked domain gets through when its key id names the port"
+    );
+    assert_eq!(status, StatusCode::FORBIDDEN, "refused as blocked");
+}
+
+// Known defect: the domains form stores a domain as typed; remove `should_panic` once fixed.
+#[sqlx::test(migrations = "../../migrations")]
+#[ignore = "requires a database; run with --include-ignored"]
+#[should_panic(
+    expected = "known defect: a block typed with capitals and a trailing space lets the domain in"
+)]
+async fn a_domain_block_holds_when_typed_with_capitals_and_a_trailing_space(pool: PgPool) {
+    insert_person(&pool, "alice").await;
+    insert_person(&pool, "bob").await;
+    let peer = insert_mallory(&pool, MASTODON_KEY_ID).await;
+
+    assert_eq!(
+        deliver(&pool, signed_follow(&peer, "alice")),
+        StatusCode::ACCEPTED,
+        "the peer's delivery was refused before any block"
+    );
+
+    assert_eq!(
+        block_through_the_form(&pool, "Blocked.Example%20").await,
+        StatusCode::CREATED,
+        "the domains form did not add the block"
+    );
+    let status = deliver(&pool, signed_follow(&peer, "bob"));
+    let admitted = status.is_success() || mallory_follows(&pool, "bob").await;
+
+    assert!(
+        !admitted,
+        "known defect: a block typed with capitals and a trailing space lets the domain in"
     );
     assert_eq!(status, StatusCode::FORBIDDEN, "refused as blocked");
 }

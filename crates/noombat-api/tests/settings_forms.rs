@@ -334,6 +334,51 @@ async fn page_carries_form(pool: &PgPool, cookie: &str, page: &str, target: &str
     }
 }
 
+/// The `Cookie` header of a member as an ORCID or Mastodon sign-up leaves
+/// one: with no password and no verified address.
+async fn member_without_a_verified_address(pool: &PgPool) -> String {
+    let alice = insert_person(pool).await;
+    let bare: bool = sqlx::query_scalar(
+        "SELECT auth_key_hash IS NULL AND email_verified_at IS NULL FROM actors WHERE id = $1",
+    )
+    .bind(alice)
+    .fetch_one(pool)
+    .await
+    .expect("actor readable");
+    assert!(bare, "the fixture has a password or a verified address");
+    session_cookie(pool, alice).await
+}
+
+/// The text of every `<input>` tag inside a `<form>` on the page, from
+/// after `<input` to before its `>`.
+///
+/// A string scan rather than a parser: it holds while `<form`, `</form>`
+/// and `<input` appear only as tags, and no input's attribute value holds
+/// a `>`.
+fn form_inputs(html: &str) -> Vec<&str> {
+    html.split("<form")
+        .skip(1)
+        .flat_map(|rest| {
+            let form = &rest[..rest.find("</form>").expect("a form is closed")];
+            form.split("<input")
+                .skip(1)
+                .map(|tag| &tag[..tag.find('>').expect("an input tag is closed")])
+        })
+        .collect()
+}
+
+/// Whether one of `inputs` carries every attribute in `wanted`, each
+/// written as the templates write it.
+fn has_input(inputs: &[&str], wanted: &[&str]) -> bool {
+    inputs.iter().any(|tag| {
+        let present: Vec<&str> = tag
+            .split_whitespace()
+            .map(|token| token.trim_end_matches('/'))
+            .collect();
+        wanted.iter().all(|attribute| present.contains(attribute))
+    })
+}
+
 // ..... Profile .....
 
 #[sqlx::test(migrations = "../../migrations")]
@@ -1930,4 +1975,59 @@ async fn the_move_form_records_the_move(pool: PgPool) {
     .await
     .expect("delivery queue readable");
     assert_eq!(moves, 1, "the follower must be sent the Move");
+}
+
+// ..... Email address .....
+
+// Known defect: the upgrade page asks for no email address; remove `should_panic` once fixed.
+#[sqlx::test(migrations = "../../migrations")]
+#[ignore = "requires a database; run with --include-ignored"]
+#[should_panic(
+    expected = "known defect: the upgrade page offers no email input to an unverified member"
+)]
+async fn the_upgrade_page_offers_an_email_step_to_a_member_without_a_verified_address(
+    pool: PgPool,
+) {
+    let cookie = member_without_a_verified_address(&pool).await;
+    let page = page_html(&pool, &cookie, "/auth/upgrade").await;
+    let inputs = form_inputs(&page);
+
+    // A scan that cannot see the password inputs would report the defect falsely.
+    assert!(
+        has_input(&inputs, &["type=\"password\""]),
+        "the scan of the upgrade page does not see its password input (a fix that hides the \
+         password step until the address is verified must change this check)"
+    );
+    assert!(
+        has_input(&inputs, &["type=\"email\""]),
+        "known defect: the upgrade page offers no email input to an unverified member"
+    );
+}
+
+// Known defect: the account settings ask for no email address; remove `should_panic` once fixed.
+#[sqlx::test(migrations = "../../migrations")]
+#[ignore = "requires a database; run with --include-ignored"]
+#[should_panic(
+    expected = "known defect: the account settings offer no email input to an unverified member"
+)]
+async fn the_account_settings_offer_an_email_step_to_a_member_without_a_verified_address(
+    pool: PgPool,
+) {
+    let cookie = member_without_a_verified_address(&pool).await;
+    // The settings hub links to the account page, where the verification
+    // link lands: either may carry the step.
+    let hub = page_html(&pool, &cookie, "/settings").await;
+    let account = page_html(&pool, &cookie, "/settings/account").await;
+    let account_inputs = form_inputs(&account);
+
+    // A scan that cannot see the handle input would report the defect falsely.
+    assert!(
+        has_input(&account_inputs, &["type=\"text\"", "name=\"handle\""]),
+        "the scan of the account page does not see its Mastodon handle input"
+    );
+    let inputs = [form_inputs(&hub), account_inputs].concat();
+    assert!(
+        has_input(&inputs, &["type=\"email\""]),
+        "known defect: the account settings offer no email input to an unverified member"
+    );
 }

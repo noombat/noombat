@@ -15,6 +15,10 @@
 //!    public-only skills.
 //! 3. Blocking severed the follow locally and told the peer nothing, so
 //!    the peer kept delivering posts from the blocked account.
+//!
+//! The verified-links tests at the end compare surfaces of the same kind:
+//! the profile page and the links route against the actor document, which
+//! keeps public links only.
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
@@ -430,4 +434,146 @@ async fn blocking_an_account_followed_through_the_route_undoes_that_follow(pool:
         undos, 1,
         "known defect: blocking an account followed through the follow route queues no Undo"
     );
+}
+
+// ..... Verified links and the viewer's tier .....
+
+// Hosts rather than whole URLs, so the checks hold however a response
+// escapes a URL.
+const PUBLIC_HOST: &str = "public.alice.example";
+const FOLLOWERS_HOST: &str = "followers.alice.example";
+const CONNECTIONS_HOST: &str = "connections.alice.example";
+const PRIVATE_HOST: &str = "private.alice.example";
+
+/// Alice, with one verified link at each of the tiers the tests below tell
+/// apart.
+async fn alice_with_links(pool: &PgPool) -> Uuid {
+    let alice = insert_person(pool, "alice").await;
+    for (host, visibility) in [
+        (PUBLIC_HOST, "public"),
+        (FOLLOWERS_HOST, "followers"),
+        (CONNECTIONS_HOST, "connections"),
+        (PRIVATE_HOST, "private"),
+    ] {
+        sqlx::query(
+            "INSERT INTO verified_links (actor_id, url, verified_at, visibility) \
+             VALUES ($1, $2, now(), $3)",
+        )
+        .bind(alice)
+        .bind(format!("https://{host}/"))
+        .bind(visibility)
+        .execute(pool)
+        .await
+        .expect("link fixture");
+    }
+    alice
+}
+
+/// The body `GET /users/{username}/links` answers a visitor with no session.
+async fn links_route_body(pool: PgPool, username: &str) -> String {
+    let response = build_router(test_state(pool))
+        .oneshot(
+            Request::builder()
+                .uri(format!("/users/{username}/links"))
+                .body(Body::empty())
+                .expect("request"),
+        )
+        .await
+        .expect("the router is infallible");
+    assert_eq!(
+        response.status(),
+        StatusCode::OK,
+        "the links route must serve"
+    );
+    let bytes = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+        .await
+        .expect("body read");
+    String::from_utf8_lossy(&bytes).into_owned()
+}
+
+// Known defect: the links route lists every link whatever the link's tier; remove `should_panic` once
+// fixed.
+#[sqlx::test(migrations = "../../migrations")]
+#[ignore = "requires a database; run with --include-ignored"]
+#[should_panic(
+    expected = "known defect: the links route shows a stranger links their owner restricted"
+)]
+async fn a_stranger_gets_only_public_links_from_the_links_route(pool: PgPool) {
+    alice_with_links(&pool).await;
+
+    let body = links_route_body(pool.clone(), "alice").await;
+    assert!(
+        body.contains(PUBLIC_HOST),
+        "the links route must list the public link, or the others' absence proves nothing"
+    );
+    assert!(
+        [FOLLOWERS_HOST, CONNECTIONS_HOST, PRIVATE_HOST]
+            .iter()
+            .all(|host| !body.contains(host)),
+        "known defect: the links route shows a stranger links their owner restricted"
+    );
+}
+
+// Known defect: the profile page lists every link whatever the viewer's tier; remove
+// `should_panic` once fixed.
+#[sqlx::test(migrations = "../../migrations")]
+#[ignore = "requires a database; run with --include-ignored"]
+#[should_panic(
+    expected = "known defect: the profile page shows a stranger links their owner restricted"
+)]
+async fn a_stranger_sees_only_public_links_on_the_profile_page(pool: PgPool) {
+    alice_with_links(&pool).await;
+
+    let page = profile_body(pool.clone(), "alice", None).await;
+    assert!(
+        page.contains(PUBLIC_HOST),
+        "the profile page must show the public link, or the others' absence proves nothing"
+    );
+    assert!(
+        [FOLLOWERS_HOST, CONNECTIONS_HOST, PRIVATE_HOST]
+            .iter()
+            .all(|host| !page.contains(host)),
+        "known defect: the profile page shows a stranger links their owner restricted"
+    );
+}
+
+// Known defect: the profile page lists every link whatever the viewer's tier; remove
+// `should_panic` once fixed.
+#[sqlx::test(migrations = "../../migrations")]
+#[ignore = "requires a database; run with --include-ignored"]
+#[should_panic(
+    expected = "known defect: the profile page shows a follower links beyond the followers tier"
+)]
+async fn a_follower_sees_followers_links_and_no_narrower_ones(pool: PgPool) {
+    let alice = alice_with_links(&pool).await;
+    let carol = insert_person(&pool, "carol").await;
+    noombat_identity::repo::create_follow(&pool, carol, alice, true)
+        .await
+        .expect("follow");
+
+    let token = token_for(&pool, carol, "carol").await;
+    let page = profile_body(pool.clone(), "alice", Some(&token)).await;
+    assert!(
+        page.contains(FOLLOWERS_HOST),
+        "a follower must see a followers-only link"
+    );
+    assert!(
+        !page.contains(CONNECTIONS_HOST) && !page.contains(PRIVATE_HOST),
+        "known defect: the profile page shows a follower links beyond the followers tier"
+    );
+}
+
+#[ignore = "requires a database; run with --include-ignored"]
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_owner_sees_all_their_own_links_on_their_profile_page(pool: PgPool) {
+    let alice = alice_with_links(&pool).await;
+
+    let token = token_for(&pool, alice, "alice").await;
+    let page = profile_body(pool.clone(), "alice", Some(&token)).await;
+    for host in [PUBLIC_HOST, FOLLOWERS_HOST, CONNECTIONS_HOST, PRIVATE_HOST] {
+        assert!(
+            page.contains(host),
+            "an owner must see every link of their own, {host} included"
+        );
+    }
 }
