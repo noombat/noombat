@@ -13,12 +13,12 @@
 //! call, or adding a route after it, silently drops the headers from
 //! whatever it no longer wraps, and every value assertion still passes.
 //!
-//! These tests need no database. `/` and `/auth/login` are template
-//! renders that touch no state, the authentication middleware queries
-//! only once a viewer resolves (no request here carries a token),
-//! and the rate limiter falls back to its in-process governor when
-//! `redis` is `None`. The pool is therefore constructed lazily and
-//! never connects.
+//! These tests need no database. `/`, `/auth/login` and `/auth/register`
+//! are template renders that touch no state, the authentication
+//! middleware queries only once a viewer resolves (no request here
+//! carries a token), and the rate limiter falls back to its in-process
+//! governor when `redis` is `None`. The pool is therefore constructed
+//! lazily and never connects.
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
@@ -381,5 +381,62 @@ async fn a_closed_instance_refuses_password_registration() {
         response.status(),
         StatusCode::FORBIDDEN,
         "closed registration must refuse the password door too"
+    );
+}
+
+/// The text of every `<input>` tag in the form with this id, from after
+/// `<input` to before its `>`.
+///
+/// A string scan rather than a parser: it holds while `<input` and `</form>`
+/// appear in the form only as tags, and no input's attribute value holds a `>`.
+fn form_inputs<'a>(html: &'a str, form_id: &str) -> Vec<&'a str> {
+    let start = html
+        .find(&format!("id=\"{form_id}\""))
+        .unwrap_or_else(|| panic!("the page has no form with id {form_id}"));
+    let form = &html[start..];
+    let form = &form[..form.find("</form>").expect("the form is closed")];
+    form.split("<input")
+        .skip(1)
+        .map(|rest| &rest[..rest.find('>').expect("an input tag is closed")])
+        .collect()
+}
+
+/// Whether one of `inputs` carries every attribute in `wanted`, each
+/// written as the templates write it.
+fn has_input(inputs: &[&str], wanted: &[&str]) -> bool {
+    inputs.iter().any(|tag| {
+        let present: Vec<&str> = tag
+            .split_whitespace()
+            .map(|token| token.trim_end_matches('/'))
+            .collect();
+        wanted.iter().all(|attribute| present.contains(attribute))
+    })
+}
+
+// Known defect: the registration form asks for no email address; remove `should_panic` once fixed.
+#[tokio::test]
+#[should_panic(expected = "known defect: the registration form has no required email input")]
+async fn the_registration_form_asks_for_the_email_address_registration_requires() {
+    // `test_state` is open, so the page renders the form, not the closed notice.
+    let response = get(DOMAIN, "/auth/register").await;
+    assert_eq!(
+        response.status(),
+        StatusCode::OK,
+        "/auth/register did not render"
+    );
+    let body = body_string(response).await;
+    let inputs = form_inputs(&body, "register-form");
+
+    // Written as the email input must be: a scan that cannot see this one
+    // would report the defect falsely.
+    let username = ["name=\"username\"", "type=\"text\"", "required"];
+    assert!(
+        has_input(&inputs, &username),
+        "the scan of the register form does not see its required username input"
+    );
+    let email = ["name=\"email\"", "type=\"email\"", "required"];
+    assert!(
+        has_input(&inputs, &email),
+        "known defect: the registration form has no required email input"
     );
 }

@@ -1,14 +1,18 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // SPDX-FileCopyrightText: 2026 Gabriel Henrique Lopes Gomes Alves Nunes
 
-//! Sessions held by accounts that may not sign in, through the assembled
-//! router.
+//! Sessions and public posts of accounts that may not sign in, through the
+//! assembled router.
 //!
 //! Sign-in admits active and silenced accounts only. A token issued before
 //! a suspension, or held by an account still awaiting admission, must stop
 //! acting for it: its writes are refused and its refresh token buys no new
 //! session. A silenced account keeps both, since silencing withholds reach
 //! and not access.
+//!
+//! A suspension must also take the account's posts out of what anyone can
+//! read, among them the public timeline, each post's own address, the outbox
+//! and the trending hashtags.
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
@@ -612,5 +616,184 @@ async fn a_silenced_accounts_session_still_publishes_and_refreshes(pool: PgPool)
         refresh(&pool, &tokens.refresh_token).await.0,
         StatusCode::OK,
         "a silenced account must still refresh its session"
+    );
+}
+
+const NOTE: &str = "notes from the estuary survey";
+const OTHER_NOTE: &str = "a reading group on Thursday";
+const AP_JSON: &str = "application/activity+json";
+
+/// A public note tagged `tag`, its document stored as the outbox stores it:
+/// inside the `Create` activity that published it.
+async fn insert_post(pool: &PgPool, author: Uuid, username: &str, text: &str, tag: &str) -> Uuid {
+    let id = Uuid::new_v4();
+    let ap_id = format!("https://{DOMAIN}/users/{username}/posts/{id}");
+    let content_html = format!("<p>{text}</p>");
+    let activity = json!({
+        "id": format!("{ap_id}/activity"),
+        "type": "Create",
+        "object": { "id": ap_id, "type": "Note", "content": content_html },
+    });
+    sqlx::query(
+        "INSERT INTO posts (id, actor_id, ap_id, content_html, visibility, ap_object) \
+         VALUES ($1, $2, $3, $4, 'public', $5)",
+    )
+    .bind(id)
+    .bind(author)
+    .bind(&ap_id)
+    .bind(&content_html)
+    .bind(&activity)
+    .execute(pool)
+    .await
+    .expect("post fixture");
+    noombat_identity::hashtags::link_post_hashtags(pool, id, &[tag.to_owned()])
+        .await
+        .expect("hashtag linked");
+    id
+}
+
+/// The status and body served at `uri` to a reader with no session asking
+/// for `accept`.
+async fn read_anonymously(pool: &PgPool, uri: &str, accept: &str) -> (StatusCode, String) {
+    let response = build_router(test_state(pool.clone()))
+        .oneshot(
+            Request::builder()
+                .uri(uri)
+                .header("accept", accept)
+                .body(Body::empty())
+                .expect("request"),
+        )
+        .await
+        .expect("the router is infallible");
+    let status = response.status();
+    let body = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+        .await
+        .expect("response body");
+    (status, String::from_utf8_lossy(&body).into_owned())
+}
+
+/// Whether `response` serves the post written as `text`.
+fn shows(response: &(StatusCode, String), text: &str) -> bool {
+    response.0.is_success() && response.1.contains(text)
+}
+
+/// Whether `tag` trends locally. Computed directly, as the trending worker
+/// does: the route only serves the worker's cache.
+async fn trends(pool: &PgPool, tag: &str) -> bool {
+    noombat_api::trending::compute_trending(pool, 24, 20, noombat_api::trending::Scope::Local)
+        .await
+        .expect("trending computed")
+        .iter()
+        .any(|hashtag| hashtag.name == tag)
+}
+
+// Known defect: the public timeline checks no author's status, and its render
+// step hides only silenced authors; remove `should_panic` once fixed.
+#[sqlx::test(migrations = "../../migrations")]
+#[ignore = "requires a database; run with --include-ignored"]
+#[should_panic(expected = "known defect: a suspended account's post stays on the public timeline")]
+async fn a_suspended_accounts_posts_leave_the_public_timeline(pool: PgPool) {
+    let member = insert_person(&pool, "member", "user", "active").await;
+    let bystander = insert_person(&pool, "bystander", "user", "active").await;
+    insert_post(&pool, member, "member", NOTE, "fieldwork").await;
+    insert_post(&pool, bystander, "bystander", OTHER_NOTE, "seminars").await;
+    let timeline = read_anonymously(&pool, "/feed?page=1", "text/html").await;
+    assert!(
+        shows(&timeline, NOTE),
+        "the post must be on the public timeline before the suspension, or its absence proves \
+         nothing"
+    );
+
+    suspend(&pool, member).await;
+
+    let timeline = read_anonymously(&pool, "/feed?page=1", "text/html").await;
+    assert!(
+        shows(&timeline, OTHER_NOTE),
+        "the public timeline must still serve other members' posts"
+    );
+    assert!(
+        !shows(&timeline, NOTE),
+        "known defect: a suspended account's post stays on the public timeline"
+    );
+}
+
+// Known defect: a post's address serves it, to browsers and to peers alike,
+// whatever its author's status; remove `should_panic` once fixed.
+#[sqlx::test(migrations = "../../migrations")]
+#[ignore = "requires a database; run with --include-ignored"]
+#[should_panic(
+    expected = "known defect: a suspended account's post is still served at its own address"
+)]
+async fn a_suspended_accounts_post_is_not_served_at_its_address(pool: PgPool) {
+    let member = insert_person(&pool, "member", "user", "active").await;
+    let post = insert_post(&pool, member, "member", NOTE, "fieldwork").await;
+    let address = format!("/users/member/posts/{post}");
+    let page = read_anonymously(&pool, &address, "text/html").await;
+    let object = read_anonymously(&pool, &address, AP_JSON).await;
+    assert!(
+        shows(&page, NOTE) && shows(&object, NOTE),
+        "the post must be served to browsers and to peers before the suspension, or its absence \
+         proves nothing"
+    );
+
+    suspend(&pool, member).await;
+
+    let page = read_anonymously(&pool, &address, "text/html").await;
+    let object = read_anonymously(&pool, &address, AP_JSON).await;
+    assert!(
+        !shows(&page, NOTE) && !shows(&object, NOTE),
+        "known defect: a suspended account's post is still served at its own address"
+    );
+}
+
+// Known defect: the outbox lists an account's public posts whatever its status;
+// remove `should_panic` once fixed.
+#[sqlx::test(migrations = "../../migrations")]
+#[ignore = "requires a database; run with --include-ignored"]
+#[should_panic(expected = "known defect: a suspended account's outbox still lists its post")]
+async fn a_suspended_accounts_outbox_lists_none_of_its_posts(pool: PgPool) {
+    let member = insert_person(&pool, "member", "user", "active").await;
+    insert_post(&pool, member, "member", NOTE, "fieldwork").await;
+    let outbox = read_anonymously(&pool, "/users/member/outbox", AP_JSON).await;
+    assert!(
+        shows(&outbox, NOTE),
+        "the outbox must list the post before the suspension, or its absence proves nothing"
+    );
+
+    suspend(&pool, member).await;
+
+    let outbox = read_anonymously(&pool, "/users/member/outbox", AP_JSON).await;
+    assert!(
+        !shows(&outbox, NOTE),
+        "known defect: a suspended account's outbox still lists its post"
+    );
+}
+
+// Known defect: trending counts a suspended author's posts; remove `should_panic`
+// once fixed.
+#[sqlx::test(migrations = "../../migrations")]
+#[ignore = "requires a database; run with --include-ignored"]
+#[should_panic(
+    expected = "known defect: a suspended account's post still counts toward a trending hashtag"
+)]
+async fn a_suspended_accounts_posts_do_not_count_toward_trending(pool: PgPool) {
+    let member = insert_person(&pool, "member", "user", "active").await;
+    let bystander = insert_person(&pool, "bystander", "user", "active").await;
+    insert_post(&pool, member, "member", NOTE, "fieldwork").await;
+    insert_post(&pool, bystander, "bystander", OTHER_NOTE, "seminars").await;
+    assert!(
+        trends(&pool, "fieldwork").await,
+        "the hashtag must trend before the suspension, or its absence proves nothing"
+    );
+
+    suspend(&pool, member).await;
+
+    assert!(
+        trends(&pool, "seminars").await,
+        "trending must still count other members' posts"
+    );
+    assert!(
+        !trends(&pool, "fieldwork").await,
+        "known defect: a suspended account's post still counts toward a trending hashtag"
     );
 }
