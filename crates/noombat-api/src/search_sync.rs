@@ -142,18 +142,18 @@ pub async fn reindex_profile_from_db(
     index_profile(search, actor, &data);
 }
 
-/// Index a post in Meilisearch (fire-and-forget).
-///
-/// Only public posts are indexed; non-public posts are silently skipped.
-/// Articles are indexed with their title and post type to enable
-/// differentiated search results (e.g. displaying article titles in
-/// search hits rather than content snippets).
+/// The attributes the `posts` index is set to filter on. `is_local` is
+/// what the search scope filters on. A filter naming an attribute
+/// Meilisearch was not told about is rejected at query time, so adding the
+/// attribute to the document is only half of it.
+pub const POSTS_FILTERABLE_ATTRIBUTES: [&str; 3] = ["actor_id", "visibility", "is_local"];
+
+/// A post as [`index_post`] indexes it.
 ///
 /// Keyed on the post's primary key. Meilisearch document ids admit only
-/// alphanumerics, hyphens and underscores, so the AP id (a URL) is
+/// alphanumerics, hyphens and underscores, so the AP id (a URL) would be
 /// rejected outright: `add_or_replace` enqueues a task that then fails,
-/// which the fire-and-forget spawn below reports as a warning and
-/// nothing else. Passing the URL here meant no post was ever indexed.
+/// which the fire-and-forget spawn reports as a warning and nothing else.
 ///
 /// `erasure::erase_actor` withdraws documents under this same key. The
 /// two have to agree, so change them together.
@@ -197,6 +197,12 @@ pub fn post_document(post: &IndexedPost<'_>) -> (String, serde_json::Value) {
     )
 }
 
+/// Index a post in Meilisearch (fire-and-forget).
+///
+/// Only public posts are indexed; non-public posts are silently skipped.
+/// Articles are indexed with their title and post type to enable
+/// differentiated search results (e.g. displaying article titles in
+/// search hits rather than content snippets).
 pub fn index_post(search: &Option<Arc<dyn SearchBackend>>, post: &IndexedPost<'_>) {
     if post.visibility != "public" {
         return;

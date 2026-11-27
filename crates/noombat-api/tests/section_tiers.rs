@@ -16,9 +16,9 @@
 //! 3. Blocking severed the follow locally and told the peer nothing, so
 //!    the peer kept delivering posts from the blocked account.
 //!
-//! The verified-links tests at the end compare surfaces of the same kind:
-//! the profile page and the links route against the actor document, which
-//! keeps public links only.
+//! The verified-links tests at the end are another such disagreement: the
+//! actor document keeps public links only, and these tests hold the profile
+//! page to the viewer's tier and the links route to the public tier.
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
@@ -491,8 +491,8 @@ async fn links_route_body(pool: PgPool, username: &str) -> String {
     String::from_utf8_lossy(&bytes).into_owned()
 }
 
-// Known defect: the links route lists every link whatever the link's tier; remove `should_panic` once
-// fixed.
+// Known defect: the links route lists every link whatever the link's tier; remove
+// `should_panic` once fixed.
 #[sqlx::test(migrations = "../../migrations")]
 #[ignore = "requires a database; run with --include-ignored"]
 #[should_panic(

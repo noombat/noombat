@@ -11,16 +11,31 @@
 //! and not access.
 //!
 //! A suspension must also take the account's posts out of what anyone can
-//! read, among them the public timeline, each post's own address, the outbox
-//! and the trending hashtags.
+//! read: the public timeline, the feeds of those following the account or
+//! its hashtags, each post's own address, the outbox, search and the
+//! trending hashtags. Lifting the suspension brings them back. Each of
+//! these tests lifts it after its known-defect check and reads again, so a
+//! fix that hides the posts by changing them or their follows, rather than
+//! by reading the author's status, fails it until the change is undone,
+//! and a plain test checks that lifting it leaves the account's posts,
+//! follows and hashtags exactly as they were.
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use axum::response::Response;
+use meilisearch_sdk::client::Client;
+use meilisearch_sdk::tasks::Task;
 use noombat_api::build_router;
 use noombat_api::rate_limit::FallbackRateLimiter;
+use noombat_api::search_sync::{IndexedPost, POSTS_FILTERABLE_ATTRIBUTES, post_document};
 use noombat_api::state::AppState;
 use noombat_core::actor::InstanceRole;
+use noombat_core::error::NoombatError;
+use noombat_core::extension::SearchBackend;
 use noombat_federation::nodeinfo::NodeInfoFeatures;
 use noombat_identity::session::{SessionConfig, SessionContext, SessionTokens};
 use serde_json::{Value, json};
@@ -126,6 +141,11 @@ async fn sign_in(
 }
 
 async fn post_json(pool: &PgPool, uri: &str, bearer: Option<&str>, body: Value) -> Response {
+    post_json_to(test_state(pool.clone()), uri, bearer, body).await
+}
+
+/// The same, through the router of `state`.
+async fn post_json_to(state: AppState, uri: &str, bearer: Option<&str>, body: Value) -> Response {
     let mut builder = Request::builder()
         .method("POST")
         .uri(uri)
@@ -133,7 +153,7 @@ async fn post_json(pool: &PgPool, uri: &str, bearer: Option<&str>, body: Value) 
     if let Some(token) = bearer {
         builder = builder.header("authorization", format!("Bearer {token}"));
     }
-    build_router(test_state(pool.clone()))
+    build_router(state)
         .oneshot(builder.body(Body::from(body.to_string())).expect("request"))
         .await
         .expect("the router is infallible")
@@ -204,14 +224,28 @@ async fn follows_row(pool: &PgPool, follower: Uuid, target_ap_id: &str) -> bool 
 /// Suspend `target` through the moderation route, as a moderator signed in
 /// for the purpose.
 async fn suspend(pool: &PgPool, target: Uuid) {
-    let moderator = insert_person(pool, "moderator", "moderator", "active").await;
-    let token = sign_in(pool, moderator, "moderator", InstanceRole::Moderator)
+    moderate(test_state(pool.clone()), target, "suspend", "suspended").await;
+}
+
+/// Lift the suspension of `target` the same way.
+async fn unsuspend(pool: &PgPool, target: Uuid) {
+    moderate(test_state(pool.clone()), target, "unsuspend", "active").await;
+}
+
+/// Send `action` for `target` to the moderation route of `state`, as a
+/// moderator signed in for the purpose, and check the status it leaves.
+/// Each action has its own moderator, so one test can take both.
+async fn moderate(state: AppState, target: Uuid, action: &str, status: &str) {
+    let pool = state.pool.clone();
+    let name = format!("{action}_moderator");
+    let moderator = insert_person(&pool, &name, "moderator", "active").await;
+    let token = sign_in(&pool, moderator, &name, InstanceRole::Moderator)
         .await
         .access_token;
 
-    let response = post_json(
-        pool,
-        &format!("/api/v1/admin/actors/{target}/suspend"),
+    let response = post_json_to(
+        state,
+        &format!("/api/v1/admin/actors/{target}/{action}"),
         Some(&token),
         json!({ "reason": "test" }),
     )
@@ -219,18 +253,15 @@ async fn suspend(pool: &PgPool, target: Uuid) {
     assert_eq!(
         response.status(),
         StatusCode::OK,
-        "the moderation route must suspend the account"
+        "the moderation route must {action} the account"
     );
 
-    let status: String = sqlx::query_scalar("SELECT actor_status FROM actors WHERE id = $1")
+    let stored: String = sqlx::query_scalar("SELECT actor_status FROM actors WHERE id = $1")
         .bind(target)
-        .fetch_one(pool)
+        .fetch_one(&pool)
         .await
         .expect("status readable");
-    assert_eq!(
-        status, "suspended",
-        "the suspension must reach the database"
-    );
+    assert_eq!(stored, status, "the new status must reach the database");
 }
 
 #[sqlx::test(migrations = "../../migrations")]
@@ -621,6 +652,7 @@ async fn a_silenced_accounts_session_still_publishes_and_refreshes(pool: PgPool)
 
 const NOTE: &str = "notes from the estuary survey";
 const OTHER_NOTE: &str = "a reading group on Thursday";
+const STRANGER_NOTE: &str = "minutes of the harbour committee";
 const AP_JSON: &str = "application/activity+json";
 
 /// A public note tagged `tag`, its document stored as the outbox stores it:
@@ -655,7 +687,12 @@ async fn insert_post(pool: &PgPool, author: Uuid, username: &str, text: &str, ta
 /// The status and body served at `uri` to a reader with no session asking
 /// for `accept`.
 async fn read_anonymously(pool: &PgPool, uri: &str, accept: &str) -> (StatusCode, String) {
-    let response = build_router(test_state(pool.clone()))
+    read_from(test_state(pool.clone()), uri, accept).await
+}
+
+/// The same, through the router of `state`.
+async fn read_from(state: AppState, uri: &str, accept: &str) -> (StatusCode, String) {
+    let response = build_router(state)
         .oneshot(
             Request::builder()
                 .uri(uri)
@@ -687,6 +724,185 @@ async fn trends(pool: &PgPool, tag: &str) -> bool {
         .any(|hashtag| hashtag.name == tag)
 }
 
+/// The `totalItems` of the collection served as `response`, if it is one.
+fn total_items(response: &(StatusCode, String)) -> Option<i64> {
+    serde_json::from_str::<Value>(&response.1)
+        .ok()
+        .and_then(|collection| collection["totalItems"].as_i64())
+}
+
+/// An accepted follow of `followed` by `follower`.
+async fn insert_follow(pool: &PgPool, follower: Uuid, followed: Uuid) {
+    sqlx::query("INSERT INTO follows (follower_id, following_id, accepted) VALUES ($1, $2, TRUE)")
+        .bind(follower)
+        .bind(followed)
+        .execute(pool)
+        .await
+        .expect("follow fixture");
+}
+
+/// Meilisearch behind the trait the application searches through. Each
+/// write waits until the server has applied it.
+struct Meilisearch {
+    client: Client,
+}
+
+fn search_error(error: meilisearch_sdk::errors::Error) -> NoombatError {
+    NoombatError::Internal(format!("meilisearch: {error}"))
+}
+
+/// A finished Meilisearch task, as the trait reports an error.
+fn applied(outcome: Result<Task, meilisearch_sdk::errors::Error>) -> Result<(), NoombatError> {
+    match outcome {
+        Ok(Task::Succeeded { .. }) => Ok(()),
+        other => Err(NoombatError::Internal(format!(
+            "meilisearch task: {other:?}"
+        ))),
+    }
+}
+
+#[async_trait::async_trait]
+impl SearchBackend for Meilisearch {
+    async fn upsert(&self, index: &str, _id: &str, document: Value) -> Result<(), NoombatError> {
+        let task = self
+            .client
+            .index(index)
+            .add_or_replace(&[document], Some("id"))
+            .await
+            .map_err(search_error)?;
+        applied(task.wait_for_completion(&self.client, None, None).await)
+    }
+
+    async fn delete(&self, index: &str, id: &str) -> Result<(), NoombatError> {
+        let task = self
+            .client
+            .index(index)
+            .delete_document(id)
+            .await
+            .map_err(search_error)?;
+        applied(task.wait_for_completion(&self.client, None, None).await)
+    }
+
+    async fn search(
+        &self,
+        index: &str,
+        query: &str,
+        filters: Option<&str>,
+        limit: usize,
+        offset: usize,
+    ) -> Result<Vec<Value>, NoombatError> {
+        let index = self.client.index(index);
+        let mut search = index.search();
+        search.with_query(query);
+        search.with_limit(limit);
+        search.with_offset(offset);
+        if let Some(filter) = filters {
+            search.with_filter(filter);
+        }
+        let results = search.execute::<Value>().await.map_err(search_error)?;
+        Ok(results.hits.into_iter().map(|hit| hit.result).collect())
+    }
+}
+
+/// The Meilisearch at `MEILI_URL`, as the application's search backend.
+async fn meilisearch() -> Arc<dyn SearchBackend> {
+    let url = std::env::var("MEILI_URL")
+        .expect("this test needs a Meilisearch at MEILI_URL, as the integration job provides");
+    let client = Client::new(url, std::env::var("MEILI_KEY").ok()).expect("a Meilisearch client");
+    // An index already there fails this task, harmlessly.
+    let _ = client
+        .create_index("posts", Some("id"))
+        .await
+        .expect("Meilisearch takes the request for the posts index")
+        .wait_for_completion(&client, None, None)
+        .await;
+    // The server's filterable attributes, which a new Meilisearch lacks: the
+    // search route filters on `is_local` and `search_finds` on `actor_id`.
+    let outcome = client
+        .index("posts")
+        .set_filterable_attributes(POSTS_FILTERABLE_ATTRIBUTES)
+        .await
+        .expect("Meilisearch takes the posts index's settings")
+        .wait_for_completion(&client, None, None)
+        .await;
+    assert!(
+        matches!(outcome, Ok(Task::Succeeded { .. })),
+        "the posts index must be set up: {outcome:?}"
+    );
+    Arc::new(Meilisearch { client })
+}
+
+/// Index the note `post` that `insert_post` stored, as publishing does.
+async fn index_note(
+    search: &Arc<dyn SearchBackend>,
+    author: Uuid,
+    username: &str,
+    post: Uuid,
+    text: &str,
+) {
+    let ap_id = format!("https://{DOMAIN}/users/{username}/posts/{post}");
+    let (id, document) = post_document(&IndexedPost {
+        id: post,
+        ap_id: &ap_id,
+        actor_id: &author.to_string(),
+        content_html: &format!("<p>{text}</p>"),
+        visibility: "public",
+        post_type: "note",
+        title: None,
+        is_local: true,
+    });
+    search
+        .upsert("posts", &id, document)
+        .await
+        .expect("post indexed");
+}
+
+/// Withdraw `member`'s profile once lifting the suspension has indexed it,
+/// which it does in a task of its own.
+async fn withdraw_profile(search: &Arc<dyn SearchBackend>, member: Uuid) {
+    let url = std::env::var("MEILI_URL").expect("MEILI_URL is set");
+    let client = Client::new(url, std::env::var("MEILI_KEY").ok()).expect("a Meilisearch client");
+    let id = member.to_string();
+    for _ in 0..50 {
+        if client
+            .index("profiles")
+            .get_document::<Value>(&id)
+            .await
+            .is_ok()
+        {
+            let _ = search.delete("profiles", &id).await;
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+/// Whether `GET /search` finds `post` among the posts by `author` holding
+/// a word of `NOTE`. The filter on the author keeps out documents earlier
+/// runs left in the index. Asked again until the answer is `expected` or
+/// five seconds pass, since the index can change in a task that outlives
+/// the request that caused it.
+async fn search_finds(state: &AppState, author: Uuid, post: Uuid, expected: bool) -> bool {
+    let filter = urlencoding::encode(&format!("actor_id = \"{author}\"")).into_owned();
+    let uri = format!("/search?index=posts&q=estuary&filter={filter}");
+    let mut found = !expected;
+    for _ in 0..50 {
+        let (status, body) = read_from(state.clone(), &uri, "application/json").await;
+        assert_eq!(status, StatusCode::OK, "search must answer: {body}");
+        let results: Value = serde_json::from_str(&body).expect("search answers JSON");
+        found = results["hits"]
+            .as_array()
+            .expect("search answers a list of hits")
+            .iter()
+            .any(|hit| hit["id"] == post.to_string());
+        if found == expected {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    found
+}
+
 // Known defect: the public timeline checks no author's status, and its render
 // step hides only silenced authors; remove `should_panic` once fixed.
 #[sqlx::test(migrations = "../../migrations")]
@@ -714,6 +930,126 @@ async fn a_suspended_accounts_posts_leave_the_public_timeline(pool: PgPool) {
     assert!(
         !shows(&timeline, NOTE),
         "known defect: a suspended account's post stays on the public timeline"
+    );
+
+    unsuspend(&pool, member).await;
+
+    let timeline = read_anonymously(&pool, "/feed?page=1", "text/html").await;
+    assert!(
+        shows(&timeline, NOTE),
+        "an unsuspended account's post must be back on the public timeline"
+    );
+}
+
+// Known defect: the home feed takes the posts of followed accounts whatever
+// their status; remove `should_panic` once fixed.
+#[sqlx::test(migrations = "../../migrations")]
+#[ignore = "requires a database; run with --include-ignored"]
+#[should_panic(expected = "known defect: a suspended account's post stays in its followers' feeds")]
+async fn a_suspended_accounts_posts_leave_its_followers_feeds(pool: PgPool) {
+    let member = insert_person(&pool, "member", "user", "active").await;
+    let bystander = insert_person(&pool, "bystander", "user", "active").await;
+    let follower = insert_person(&pool, "follower", "user", "active").await;
+    insert_post(&pool, member, "member", NOTE, "fieldwork").await;
+    insert_post(&pool, bystander, "bystander", OTHER_NOTE, "seminars").await;
+    // Following the bystander as well keeps the feed from falling back to
+    // the public timeline once the member's post leaves it.
+    insert_follow(&pool, follower, member).await;
+    insert_follow(&pool, follower, bystander).await;
+    let stranger = insert_person(&pool, "stranger", "user", "active").await;
+    insert_post(&pool, stranger, "stranger", STRANGER_NOTE, "sailing").await;
+    // The feed reads no session, which itself discloses whom a member
+    // follows: a signed-in member's home page asks for this same address.
+    // Once the feed takes its reader from the session, so must these reads,
+    // here and in the hashtag test below.
+    let address = "/feed?page=1&user=follower";
+    let feed = read_anonymously(&pool, address, "text/html").await;
+    assert!(
+        shows(&feed, NOTE),
+        "the post must be in the follower's feed before the suspension, or its absence proves \
+         nothing"
+    );
+    assert!(
+        !shows(&feed, STRANGER_NOTE),
+        "an account the follower does not follow is in the feed, so this read is the public \
+         timeline and proves nothing about the follower's feed"
+    );
+
+    suspend(&pool, member).await;
+
+    let feed = read_anonymously(&pool, address, "text/html").await;
+    assert!(
+        shows(&feed, OTHER_NOTE),
+        "the feed must still serve the posts of other followed accounts"
+    );
+    assert!(
+        !shows(&feed, NOTE),
+        "known defect: a suspended account's post stays in its followers' feeds"
+    );
+
+    unsuspend(&pool, member).await;
+
+    let feed = read_anonymously(&pool, address, "text/html").await;
+    assert!(
+        shows(&feed, NOTE),
+        "an unsuspended account's post must be back in its followers' feeds"
+    );
+}
+
+// Known defect: the home feed takes the posts under followed hashtags whatever
+// their author's status; remove `should_panic` once fixed.
+#[sqlx::test(migrations = "../../migrations")]
+#[ignore = "requires a database; run with --include-ignored"]
+#[should_panic(
+    expected = "known defect: a suspended account's post stays in its hashtag's followers' feeds"
+)]
+async fn a_suspended_accounts_posts_leave_the_feeds_of_its_hashtags_followers(pool: PgPool) {
+    let member = insert_person(&pool, "member", "user", "active").await;
+    let bystander = insert_person(&pool, "bystander", "user", "active").await;
+    let reader = insert_person(&pool, "reader", "user", "active").await;
+    insert_post(&pool, member, "member", NOTE, "fieldwork").await;
+    insert_post(&pool, bystander, "bystander", OTHER_NOTE, "seminars").await;
+    // The reader follows no account, so only the hashtags bring the posts
+    // in, and the second keeps the feed from falling back to the public
+    // timeline once the member's post leaves it.
+    for tag in ["fieldwork", "seminars"] {
+        noombat_identity::hashtags::follow_hashtag(&pool, reader, tag)
+            .await
+            .expect("hashtag followed");
+    }
+    let stranger = insert_person(&pool, "stranger", "user", "active").await;
+    insert_post(&pool, stranger, "stranger", STRANGER_NOTE, "sailing").await;
+    let address = "/feed?page=1&user=reader";
+    let feed = read_anonymously(&pool, address, "text/html").await;
+    assert!(
+        shows(&feed, NOTE),
+        "the post must be in the hashtag's followers' feeds before the suspension, or its absence \
+         proves nothing"
+    );
+    assert!(
+        !shows(&feed, STRANGER_NOTE),
+        "a post under a hashtag the reader does not follow is in the feed, so this read is the \
+         public timeline and proves nothing about the reader's feed"
+    );
+
+    suspend(&pool, member).await;
+
+    let feed = read_anonymously(&pool, address, "text/html").await;
+    assert!(
+        shows(&feed, OTHER_NOTE),
+        "the feed must still serve other members' posts under followed hashtags"
+    );
+    assert!(
+        !shows(&feed, NOTE),
+        "known defect: a suspended account's post stays in its hashtag's followers' feeds"
+    );
+
+    unsuspend(&pool, member).await;
+
+    let feed = read_anonymously(&pool, address, "text/html").await;
+    assert!(
+        shows(&feed, NOTE),
+        "an unsuspended account's post must be back in its hashtag's followers' feeds"
     );
 }
 
@@ -744,28 +1080,51 @@ async fn a_suspended_accounts_post_is_not_served_at_its_address(pool: PgPool) {
         !shows(&page, NOTE) && !shows(&object, NOTE),
         "known defect: a suspended account's post is still served at its own address"
     );
+
+    unsuspend(&pool, member).await;
+
+    let page = read_anonymously(&pool, &address, "text/html").await;
+    let object = read_anonymously(&pool, &address, AP_JSON).await;
+    assert!(
+        shows(&page, NOTE) && shows(&object, NOTE),
+        "an unsuspended account's post must be served at its address again, to browsers and to \
+         peers"
+    );
 }
 
-// Known defect: the outbox lists an account's public posts whatever its status;
-// remove `should_panic` once fixed.
+// Known defect: the outbox lists and counts an account's public posts whatever
+// its status; remove `should_panic` once fixed.
 #[sqlx::test(migrations = "../../migrations")]
 #[ignore = "requires a database; run with --include-ignored"]
-#[should_panic(expected = "known defect: a suspended account's outbox still lists its post")]
+#[should_panic(
+    expected = "known defect: a suspended account's outbox still lists or counts its post"
+)]
 async fn a_suspended_accounts_outbox_lists_none_of_its_posts(pool: PgPool) {
     let member = insert_person(&pool, "member", "user", "active").await;
     insert_post(&pool, member, "member", NOTE, "fieldwork").await;
     let outbox = read_anonymously(&pool, "/users/member/outbox", AP_JSON).await;
     assert!(
-        shows(&outbox, NOTE),
-        "the outbox must list the post before the suspension, or its absence proves nothing"
+        shows(&outbox, NOTE) && total_items(&outbox) == Some(1),
+        "the outbox must list and count the post before the suspension, or its absence proves \
+         nothing"
     );
 
     suspend(&pool, member).await;
 
+    // An outbox still served must count nothing too: a count of one tells
+    // peers the post is there.
     let outbox = read_anonymously(&pool, "/users/member/outbox", AP_JSON).await;
     assert!(
-        !shows(&outbox, NOTE),
-        "known defect: a suspended account's outbox still lists its post"
+        !shows(&outbox, NOTE) && (!outbox.0.is_success() || total_items(&outbox) == Some(0)),
+        "known defect: a suspended account's outbox still lists or counts its post"
+    );
+
+    unsuspend(&pool, member).await;
+
+    let outbox = read_anonymously(&pool, "/users/member/outbox", AP_JSON).await;
+    assert!(
+        shows(&outbox, NOTE) && total_items(&outbox) == Some(1),
+        "an unsuspended account's outbox must list and count its post again"
     );
 }
 
@@ -795,5 +1154,140 @@ async fn a_suspended_accounts_posts_do_not_count_toward_trending(pool: PgPool) {
     assert!(
         !trends(&pool, "fieldwork").await,
         "known defect: a suspended account's post still counts toward a trending hashtag"
+    );
+
+    unsuspend(&pool, member).await;
+
+    assert!(
+        trends(&pool, "fieldwork").await,
+        "an unsuspended account's post must count toward trending again"
+    );
+}
+
+// Known defect: suspension takes only the profile out of search, and search
+// reads no author's status; remove `should_panic` once fixed.
+#[sqlx::test(migrations = "../../migrations")]
+#[ignore = "requires a database and Meilisearch; run with --include-ignored"]
+#[should_panic(expected = "known defect: a suspended account's post is still found by search")]
+async fn a_suspended_accounts_posts_leave_search_until_it_is_unsuspended(pool: PgPool) {
+    let search = meilisearch().await;
+    let state = AppState {
+        search: Some(search.clone()),
+        ..test_state(pool.clone())
+    };
+    let member = insert_person(&pool, "member", "user", "active").await;
+    let bystander = insert_person(&pool, "bystander", "user", "active").await;
+    let post = insert_post(&pool, member, "member", NOTE, "fieldwork").await;
+    let other = insert_post(&pool, bystander, "bystander", NOTE, "seminars").await;
+
+    // The index is the server's own, which a local server may share, so the
+    // checks run apart and what they indexed is withdrawn whatever they find.
+    let unsuspended = Arc::new(AtomicBool::new(false));
+    let checks = tokio::spawn({
+        let (search, unsuspended) = (search.clone(), unsuspended.clone());
+        async move {
+            index_note(&search, member, "member", post, NOTE).await;
+            index_note(&search, bystander, "bystander", other, NOTE).await;
+            assert!(
+                search_finds(&state, member, post, true).await,
+                "search must find the post before the suspension, or its absence proves nothing"
+            );
+
+            moderate(state.clone(), member, "suspend", "suspended").await;
+
+            assert!(
+                search_finds(&state, bystander, other, true).await,
+                "search must still find other members' posts"
+            );
+            assert!(
+                !search_finds(&state, member, post, false).await,
+                "known defect: a suspended account's post is still found by search"
+            );
+
+            moderate(state.clone(), member, "unsuspend", "active").await;
+            unsuspended.store(true, Ordering::SeqCst);
+
+            // A fix that withdraws the posts at suspension must index them again
+            // when the suspension is lifted.
+            assert!(
+                search_finds(&state, member, post, true).await,
+                "an unsuspended account's post must be found by search again"
+            );
+        }
+    })
+    .await;
+    for id in [post, other] {
+        let _ = search.delete("posts", &id.to_string()).await;
+    }
+    if unsuspended.load(Ordering::SeqCst) {
+        withdraw_profile(&search, member).await;
+    }
+    if let Err(failure) = checks {
+        std::panic::resume_unwind(failure.into_panic());
+    }
+}
+
+/// The account's posts, its follows either way and its posts' hashtags,
+/// one line each, sorted: what a suspension and its lifting must leave as
+/// they were.
+async fn account_rows(pool: &PgPool, member: Uuid) -> Vec<String> {
+    let mut rows: Vec<String> = sqlx::query_scalar(
+        "SELECT 'post ' || id || ' ' || visibility || ' ' || content_html FROM posts \
+         WHERE actor_id = $1 \
+         UNION ALL \
+         SELECT 'follow ' || follower_id || ' ' || following_id || ' ' || accepted FROM follows \
+         WHERE follower_id = $1 OR following_id = $1 \
+         UNION ALL \
+         SELECT 'tag ' || ph.post_id || ' ' || ph.hashtag_id FROM post_hashtags ph \
+         JOIN posts p ON p.id = ph.post_id WHERE p.actor_id = $1",
+    )
+    .bind(member)
+    .fetch_all(pool)
+    .await
+    .expect("the account's rows");
+    rows.sort();
+    rows
+}
+
+// Lifting a suspension gives back what it took, so a fix that hides the
+// posts by changing data must restore each row as it was, a followers-only
+// post and a follow still pending included, not reset them all to public
+// and accepted.
+#[sqlx::test(migrations = "../../migrations")]
+#[ignore = "requires a database; run with --include-ignored"]
+async fn lifting_a_suspension_leaves_the_accounts_posts_and_follows_as_they_were(pool: PgPool) {
+    let member = insert_person(&pool, "member", "user", "active").await;
+    let follower = insert_person(&pool, "follower", "user", "active").await;
+    let requester = insert_person(&pool, "requester", "user", "active").await;
+    let followed = insert_person(&pool, "followed", "user", "active").await;
+    insert_post(&pool, member, "member", NOTE, "fieldwork").await;
+    let draft = insert_post(&pool, member, "member", OTHER_NOTE, "seminars").await;
+    sqlx::query("UPDATE posts SET visibility = 'followers' WHERE id = $1")
+        .bind(draft)
+        .execute(&pool)
+        .await
+        .expect("post made followers-only");
+    insert_follow(&pool, follower, member).await;
+    insert_follow(&pool, member, followed).await;
+    sqlx::query("INSERT INTO follows (follower_id, following_id, accepted) VALUES ($1, $2, FALSE)")
+        .bind(requester)
+        .bind(member)
+        .execute(&pool)
+        .await
+        .expect("pending follow");
+    let before = account_rows(&pool, member).await;
+    assert_eq!(
+        before.len(),
+        7,
+        "two posts, three follows and two hashtag links: {before:#?}"
+    );
+
+    suspend(&pool, member).await;
+    unsuspend(&pool, member).await;
+
+    assert_eq!(
+        account_rows(&pool, member).await,
+        before,
+        "lifting a suspension must leave the account's posts, follows and hashtags as they were"
     );
 }

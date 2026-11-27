@@ -368,13 +368,17 @@ jobs:
       DATABASE_URL: postgres://noombat:noombat@localhost/noombat
       NOOMBAT_DOMAIN: localhost
       NOOMBAT_PORT: "8443"
-      # Read by tests/search_index.rs. Absent, those tests skip, so this
-      # is what makes them run rather than quietly pass.
+      # Read by tests/search_index.rs, whose tests skip without it, so this
+      # is what makes them run rather than quietly pass, and by the search
+      # test in tests/suspended_sessions.rs, which fails without it.
       MEILI_URL: http://localhost:7700
       MEILI_KEY: ci-test-key
       # Consumed by compose.yml's `${MEILI_MASTER_KEY:-noombat-dev-key}`,
       # so the key the services start with is the one MEILI_KEY presents.
       MEILI_MASTER_KEY: ci-test-key
+      # Read by the Redis test in tests/security_headers.rs, which skips
+      # without it, as those in tests/search_index.rs do.
+      REDIS_URL: redis://localhost:6379
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Start services (compose.yml, the same images deployments use)

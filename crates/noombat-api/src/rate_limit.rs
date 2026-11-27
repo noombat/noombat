@@ -46,6 +46,14 @@ use tracing::warn;
 
 use crate::state::AppState;
 
+/// The per-address ceiling, in requests per window, when the configuration
+/// names none.
+pub const DEFAULT_RATE_LIMIT: u32 = 120;
+
+/// The window, in seconds, of the per-address and per-domain federation
+/// ceilings when the configuration names none.
+pub const DEFAULT_RATE_WINDOW_SECS: i64 = 60;
+
 /// Lua script that atomically increments the counter, sets the TTL on
 /// first creation, and returns both the current count and the
 /// remaining TTL.

@@ -22,7 +22,7 @@ use tokio::net::TcpListener;
 use tracing::{error, info};
 use tracing_subscriber::EnvFilter;
 
-use noombat_api::rate_limit::FallbackRateLimiter;
+use noombat_api::rate_limit::{DEFAULT_RATE_LIMIT, DEFAULT_RATE_WINDOW_SECS, FallbackRateLimiter};
 use noombat_api::state::AppState;
 use noombat_core::envelope::EnvelopeKey;
 
@@ -252,7 +252,7 @@ fn default_refresh_ttl() -> i64 {
     2_592_000
 }
 fn default_rate_limit() -> u32 {
-    120
+    DEFAULT_RATE_LIMIT
 }
 fn default_media_root() -> String {
     "/var/lib/noombat/media".to_owned()
@@ -264,7 +264,7 @@ fn default_fed_rate_limit() -> u32 {
     300
 }
 fn default_rate_window() -> i64 {
-    60
+    DEFAULT_RATE_WINDOW_SECS
 }
 fn default_cv_download_limit() -> u32 {
     20

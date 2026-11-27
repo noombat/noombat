@@ -14,12 +14,15 @@
 //! a closed loopback port, so a handler that looks something up (a DOI,
 //! a rel="me" page) fails fast rather than depending on the internet.
 
+mod common;
+
 use std::time::Duration;
 
 use axum::body::Body;
 use axum::extract::FromRequest;
 use axum::http::{Request, StatusCode, header};
 use axum::response::IntoResponse;
+use common::{has_input, input_tags};
 use noombat_api::build_router;
 use noombat_api::rate_limit::FallbackRateLimiter;
 use noombat_api::state::AppState;
@@ -349,33 +352,26 @@ async fn member_without_a_verified_address(pool: &PgPool) -> String {
     session_cookie(pool, alice).await
 }
 
-/// The text of every `<input>` tag inside a `<form>` on the page, from
-/// after `<input` to before its `>`.
+/// Whether one of `tags` asks the member for an email address: its `type`
+/// says so, or its `name` on a text input, and it is neither hidden nor
+/// disabled.
 ///
-/// A string scan rather than a parser: it holds while `<form`, `</form>`
-/// and `<input` appear only as tags, and no input's attribute value holds
-/// a `>`.
-fn form_inputs(html: &str) -> Vec<&str> {
-    html.split("<form")
-        .skip(1)
-        .flat_map(|rest| {
-            let form = &rest[..rest.find("</form>").expect("a form is closed")];
-            form.split("<input")
-                .skip(1)
-                .map(|tag| &tag[..tag.find('>').expect("an input tag is closed")])
-        })
-        .collect()
-}
-
-/// Whether one of `inputs` carries every attribute in `wanted`, each
-/// written as the templates write it.
-fn has_input(inputs: &[&str], wanted: &[&str]) -> bool {
-    inputs.iter().any(|tag| {
-        let present: Vec<&str> = tag
-            .split_whitespace()
-            .map(|token| token.trim_end_matches('/'))
-            .collect();
-        wanted.iter().all(|attribute| present.contains(attribute))
+/// Either will do, and no `<form>` is needed: a script can post the
+/// address, as `/auth/upgrade`'s script posts the key it derives from
+/// password inputs that have no `name`, in a form with no `action`.
+fn has_email_input(tags: &[&str]) -> bool {
+    tags.iter().any(|&tag| {
+        let has = |attribute: &str| has_input(&[tag], &[attribute]);
+        let shown = ![
+            "type=\"hidden\"",
+            "hidden",
+            "disabled",
+            "aria-hidden=\"true\"",
+        ]
+        .into_iter()
+        .any(has);
+        let text = has("type=\"text\"") || !tag.contains("type=");
+        shown && (has("type=\"email\"") || (has("name=\"email\"") && text))
     })
 }
 
@@ -1990,7 +1986,7 @@ async fn the_upgrade_page_offers_an_email_step_to_a_member_without_a_verified_ad
 ) {
     let cookie = member_without_a_verified_address(&pool).await;
     let page = page_html(&pool, &cookie, "/auth/upgrade").await;
-    let inputs = form_inputs(&page);
+    let inputs = input_tags(&page);
 
     // A scan that cannot see the password inputs would report the defect falsely.
     assert!(
@@ -1999,7 +1995,7 @@ async fn the_upgrade_page_offers_an_email_step_to_a_member_without_a_verified_ad
          password step until the address is verified must change this check)"
     );
     assert!(
-        has_input(&inputs, &["type=\"email\""]),
+        has_email_input(&inputs),
         "known defect: the upgrade page offers no email input to an unverified member"
     );
 }
@@ -2018,16 +2014,16 @@ async fn the_account_settings_offer_an_email_step_to_a_member_without_a_verified
     // link lands: either may carry the step.
     let hub = page_html(&pool, &cookie, "/settings").await;
     let account = page_html(&pool, &cookie, "/settings/account").await;
-    let account_inputs = form_inputs(&account);
+    let account_inputs = input_tags(&account);
 
     // A scan that cannot see the handle input would report the defect falsely.
     assert!(
         has_input(&account_inputs, &["type=\"text\"", "name=\"handle\""]),
         "the scan of the account page does not see its Mastodon handle input"
     );
-    let inputs = [form_inputs(&hub), account_inputs].concat();
+    let inputs = [input_tags(&hub), account_inputs].concat();
     assert!(
-        has_input(&inputs, &["type=\"email\""]),
+        has_email_input(&inputs),
         "known defect: the account settings offer no email input to an unverified member"
     );
 }

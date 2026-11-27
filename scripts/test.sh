@@ -58,8 +58,10 @@ run cargo clippy --workspace --all-targets -- -D warnings
 
 step "Running tests (cargo test)"
 # Database-backed tests are #[ignore]d so this stays runnable without a
-# PostgreSQL instance. To run them too, start a database, point
-# DATABASE_URL at it, apply migrations, then:
+# PostgreSQL instance. To run them too, start a database and Meilisearch
+# (the search test in crates/noombat-api/tests/suspended_sessions.rs fails
+# without it), point DATABASE_URL, MEILI_URL and MEILI_KEY at them, apply
+# migrations, then:
 #     cargo test --workspace -- --include-ignored
 run cargo test --workspace --no-fail-fast
 

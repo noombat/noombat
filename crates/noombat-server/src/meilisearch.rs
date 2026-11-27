@@ -3,6 +3,7 @@
 //! Meilisearch implementation of the [`SearchBackend`] trait.
 
 use meilisearch_sdk::client::Client;
+use noombat_api::search_sync::POSTS_FILTERABLE_ATTRIBUTES;
 use noombat_core::error::{NoombatError, Result};
 use noombat_core::extension::SearchBackend;
 use serde_json::Value;
@@ -93,11 +94,7 @@ impl MeilisearchBackend {
             let filterable: Vec<&str> = match name {
                 "profiles" => vec!["visibility", "actor_type"],
                 "jobs" => vec!["status", "actor_id", "remote", "org_kind"],
-                // `is_local` is what the search scope filters on. A
-                // filter naming an attribute Meilisearch was not told
-                // about is rejected at query time, so adding the
-                // attribute to the document is only half of it.
-                "posts" => vec!["actor_id", "visibility", "is_local"],
+                "posts" => POSTS_FILTERABLE_ATTRIBUTES.to_vec(),
                 "groups" => vec!["actor_id"],
                 "events" => vec!["actor_id", "group_id", "start_time"],
                 _ => vec![],

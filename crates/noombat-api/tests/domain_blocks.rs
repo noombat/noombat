@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // SPDX-FileCopyrightText: 2026 Gabriel Henrique Lopes Gomes Alves Nunes
 
-//! Instance domain blocks, enforced on signed deliveries to an inbox.
+//! Instance domain blocks, as the domains form stores them and as signed
+//! deliveries to an inbox meet them.
 //!
-//! Each test first shows the peer's signed Follow handled as expected
-//! before the step under test, so a fault in the signature the test builds
-//! cannot pass for a refusal.
+//! Each delivery test first shows the peer's signed Follow handled as
+//! expected before the step under test, so a fault in the signature the
+//! test builds cannot pass for a refusal.
 
 use std::collections::BTreeMap;
 
@@ -118,13 +119,17 @@ async fn block(pool: &PgPool) {
 }
 
 /// Blocks `domain`, url-encoded, through the route the domains page's form
-/// posts to, with the fields it posts, signed in as a moderator. Returns
-/// the answer's status.
+/// posts to, with the fields it posts, signed in as a moderator made on the
+/// first call. Returns the answer's status.
 async fn block_through_the_form(pool: &PgPool, domain: &str) -> StatusCode {
+    // On a later call the update changes only the timestamp a trigger sets;
+    // it makes RETURNING name the moderator already there.
     let moderator: uuid::Uuid = sqlx::query_scalar(
         "INSERT INTO actors (actor_type, ap_id, username, domain, public_key_pem, is_local, \
                              instance_role) \
-         VALUES ('individual', $1, 'mod', $2, 'KEY', TRUE, 'moderator') RETURNING id",
+         VALUES ('individual', $1, 'mod', $2, 'KEY', TRUE, 'moderator') \
+         ON CONFLICT (ap_id) DO UPDATE SET instance_role = EXCLUDED.instance_role \
+         RETURNING id",
     )
     .bind(format!("https://{DOMAIN}/users/mod"))
     .bind(DOMAIN)
@@ -397,6 +402,51 @@ async fn a_domain_block_holds_when_typed_with_capitals_and_a_trailing_space(pool
         "known defect: a block typed with capitals and a trailing space lets the domain in"
     );
     assert_eq!(status, StatusCode::FORBIDDEN, "refused as blocked");
+}
+
+async fn restriction_rows(pool: &PgPool) -> i64 {
+    sqlx::query_scalar("SELECT count(*) FROM domain_restrictions")
+        .fetch_one(pool)
+        .await
+        .expect("restrictions readable")
+}
+
+// Known defect: the domains form stores a domain as typed; remove `should_panic` once fixed.
+#[sqlx::test(migrations = "../../migrations")]
+#[ignore = "requires a database; run with --include-ignored"]
+#[should_panic(
+    expected = "known defect: a domain typed with capitals and a trailing space adds a second row"
+)]
+async fn a_domain_typed_with_capitals_and_a_trailing_space_updates_its_block(pool: PgPool) {
+    assert_eq!(
+        block_through_the_form(&pool, BLOCKED).await,
+        StatusCode::CREATED,
+        "the domains form did not add the block"
+    );
+    // The answer for a domain already restricted, spelt as stored.
+    assert_eq!(
+        block_through_the_form(&pool, BLOCKED).await,
+        StatusCode::OK,
+        "the domains form did not update the block it holds"
+    );
+    assert_eq!(
+        restriction_rows(&pool).await,
+        1,
+        "re-adding the block made a second row"
+    );
+
+    let status = block_through_the_form(&pool, "Blocked.Example%20").await;
+    let rows = restriction_rows(&pool).await;
+
+    assert_eq!(
+        rows, 1,
+        "known defect: a domain typed with capitals and a trailing space adds a second row"
+    );
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "the form must update the block, not refuse the domain as typed"
+    );
 }
 
 // Known defect: a failed block lookup is read as "not blocked"; remove `should_panic` once fixed.

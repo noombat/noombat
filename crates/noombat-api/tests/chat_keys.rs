@@ -1652,6 +1652,63 @@ async fn a_member_elsewhere_is_not_offered_without_the_relay(pool: PgPool) {
     assert_eq!(reply.body, missing.body);
 }
 
+/// Blocks `domain`, url-encoded, through the route the domains page's form
+/// posts to, with the fields it posts, signed in as a moderator. Returns
+/// the answer's status.
+async fn block_through_the_form(pool: &PgPool, domain: &str) -> StatusCode {
+    let moderator: Uuid = sqlx::query_scalar(
+        "INSERT INTO actors (actor_type, ap_id, username, domain, public_key_pem, is_local, \
+                             instance_role) \
+         VALUES ('individual', $1, 'mod', $2, 'KEY', TRUE, 'moderator') RETURNING id",
+    )
+    .bind(format!("https://{DOMAIN}/users/mod"))
+    .bind(DOMAIN)
+    .fetch_one(pool)
+    .await
+    .expect("moderator fixture");
+    // A request's role is read from the account, not from the token.
+    let token = token_for(pool, moderator, "mod").await;
+    let body = format!("domain={domain}&restriction=block&reason=");
+    send_form(pool, "/api/v1/admin/domains", &token, body.as_bytes()).await
+}
+
+// Known defect: the domains form stores a domain as typed; remove `should_panic` once fixed.
+#[sqlx::test(migrations = "../../migrations")]
+#[ignore = "requires a database; run with --include-ignored"]
+#[should_panic(
+    expected = "known defect: a chat key is found on a host blocked with a trailing space"
+)]
+async fn a_chat_key_lookup_by_handle_refuses_a_host_blocked_with_a_trailing_space(pool: PgPool) {
+    noombat_federation::http::set_allow_local_targets(true);
+    let authority = other_instance().await;
+    let client = reqwest::Client::new();
+    let allowlist = vec!["chat.localhost".to_owned()];
+    // The route asks the relay for its allowlist first, over TLS only, which
+    // no test here can serve, so this calls the lookup the route makes.
+    let lookup = || {
+        noombat_federation::remote_chat_key::find_by_handle(
+            &pool, &client, "bob", &authority, &allowlist,
+        )
+    };
+    assert!(
+        lookup().await.expect("looked up").is_some(),
+        "the stand-in instance serves a bindable key"
+    );
+
+    // The stand-in's host; the lookup drops the handle's port.
+    assert_eq!(
+        block_through_the_form(&pool, "localhost%20").await,
+        StatusCode::CREATED,
+        "the domains form did not add the block"
+    );
+    let found = lookup().await.expect("looked up");
+
+    assert!(
+        found.is_none(),
+        "known defect: a chat key is found on a host blocked with a trailing space"
+    );
+}
+
 // ..... Setting chat up again .....
 
 #[ignore = "requires a database; run with --include-ignored"]

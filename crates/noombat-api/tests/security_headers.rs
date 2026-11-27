@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // SPDX-FileCopyrightText: 2026 Gabriel Henrique Lopes Gomes Alves Nunes
 
-//! Response security headers, asserted against the assembled router.
+//! The assembled router without a database: its response security
+//! headers, the registration policy and form, and the per-address rate
+//! limit at the server's defaults.
 //!
 //! The unit tests in `middleware` cover the header *values*: that the
 //! policy denies by default, that `connect-src` names a host rather
@@ -18,17 +20,22 @@
 //! middleware queries only once a viewer resolves (no request here
 //! carries a token), and the rate limiter falls back to its in-process
 //! governor when `redis` is `None`. The pool is therefore constructed
-//! lazily and never connects.
+//! lazily and never connects. The one test that gives the limiter Redis
+//! runs only under `--include-ignored`, and only when `REDIS_URL` names a
+//! server.
 
-use std::net::SocketAddr;
+mod common;
+
+use std::net::{Ipv6Addr, SocketAddr};
 use std::time::{Duration, Instant};
 
 use axum::Router;
 use axum::body::Body;
 use axum::extract::ConnectInfo;
 use axum::http::{Request, StatusCode};
+use common::{has_input, input_tags};
 use noombat_api::build_router;
-use noombat_api::rate_limit::FallbackRateLimiter;
+use noombat_api::rate_limit::{DEFAULT_RATE_LIMIT, DEFAULT_RATE_WINDOW_SECS, FallbackRateLimiter};
 use noombat_api::state::AppState;
 use noombat_federation::nodeinfo::NodeInfoFeatures;
 use sqlx::PgPool;
@@ -390,40 +397,28 @@ async fn a_closed_instance_refuses_password_registration() {
     );
 }
 
-/// The text of every `<input>` tag in the form with this id, from after
-/// `<input` to before its `>`.
+/// The part of `html` from the form with this id to its `</form>`.
 ///
-/// A string scan rather than a parser: it holds while `<input` and `</form>`
-/// appear in the form only as tags, and no input's attribute value holds a `>`.
-fn form_inputs<'a>(html: &'a str, form_id: &str) -> Vec<&'a str> {
+/// A string scan, like those in `common`: it holds while `</form>` appears
+/// in the form only as a tag.
+fn form_with_id<'a>(html: &'a str, form_id: &str) -> &'a str {
     let start = html
         .find(&format!("id=\"{form_id}\""))
         .unwrap_or_else(|| panic!("the page has no form with id {form_id}"));
     let form = &html[start..];
-    let form = &form[..form.find("</form>").expect("the form is closed")];
-    form.split("<input")
-        .skip(1)
-        .map(|rest| &rest[..rest.find('>').expect("an input tag is closed")])
-        .collect()
-}
-
-/// Whether one of `inputs` carries every attribute in `wanted`, each
-/// written as the templates write it.
-fn has_input(inputs: &[&str], wanted: &[&str]) -> bool {
-    inputs.iter().any(|tag| {
-        let present: Vec<&str> = tag
-            .split_whitespace()
-            .map(|token| token.trim_end_matches('/'))
-            .collect();
-        wanted.iter().all(|attribute| present.contains(attribute))
-    })
+    &form[..form.find("</form>").expect("the form is closed")]
 }
 
 // Known defect: the registration form asks for no email address; remove `should_panic` once fixed.
 #[tokio::test]
 #[should_panic(expected = "known defect: the registration form has no required email input")]
 async fn the_registration_form_asks_for_the_email_address_registration_requires() {
-    // `test_state` is open, so the page renders the form, not the closed notice.
+    // The template's input only: the body the form's script posts, and what
+    // it does with a 202, are for a browser test to check.
+    //
+    // `test_state` is open and has no mailer (`mailer: None`), so the page
+    // renders the form, not the closed notice. A fix that shows the OAuth
+    // notice in place of the form when no mailer is set needs a mailer here.
     let response = get(DOMAIN, "/auth/register").await;
     assert_eq!(
         response.status(),
@@ -431,16 +426,17 @@ async fn the_registration_form_asks_for_the_email_address_registration_requires(
         "/auth/register did not render"
     );
     let body = body_string(response).await;
-    let inputs = form_inputs(&body, "register-form");
+    let inputs = input_tags(form_with_id(&body, "register-form"));
 
-    // Written as the email input must be: a scan that cannot see this one
-    // would report the defect falsely.
-    let username = ["name=\"username\"", "type=\"text\"", "required"];
+    // Neither check asks for a `name`: the form's script reads each field
+    // by id, and the password inputs carry none. A scan that cannot see
+    // them would report the defect falsely.
+    let password = ["type=\"password\"", "required"];
     assert!(
-        has_input(&inputs, &username),
-        "the scan of the register form does not see its required username input"
+        has_input(&inputs, &password),
+        "the scan of the register form does not see its required password input"
     );
-    let email = ["name=\"email\"", "type=\"email\"", "required"];
+    let email = ["type=\"email\"", "required"];
     assert!(
         has_input(&inputs, &email),
         "known defect: the registration form has no required email input"
@@ -449,20 +445,15 @@ async fn the_registration_form_asks_for_the_email_address_registration_requires(
 
 // ..... Rate limiting at the default limits .....
 //
-// Here because this harness assembles the real router with `redis: None`,
-// so the limiter is the in-process governor fallback, the only one an
-// instance without Redis has.
-
-// The server's default per-address limit: `default_rate_limit` and
-// `default_rate_window` in `noombat-server`.
-const DEFAULT_RATE_LIMIT: u32 = 120;
-const DEFAULT_RATE_WINDOW_SECS: u32 = 60;
+// Here because this harness assembles the real router. With `redis: None`
+// the limiter is the in-process governor fallback, the only one an
+// instance without Redis has; the last test gives it Redis.
 
 /// A state with the server's default per-address limit.
 fn default_limits_state() -> AppState {
     AppState {
         rate_limit: DEFAULT_RATE_LIMIT.into(),
-        rate_limit_window_secs: DEFAULT_RATE_WINDOW_SECS.into(),
+        rate_limit_window_secs: DEFAULT_RATE_WINDOW_SECS,
         ..test_state(DOMAIN)
     }
 }
@@ -471,17 +462,23 @@ fn default_limits_state() -> AppState {
 /// rather than resetting a fixed window: one request comes back every
 /// window / limit, half a second at the defaults.
 fn restore_interval() -> Duration {
-    Duration::from_secs(DEFAULT_RATE_WINDOW_SECS.into()) / DEFAULT_RATE_LIMIT
+    Duration::from_secs(DEFAULT_RATE_WINDOW_SECS.unsigned_abs()) / DEFAULT_RATE_LIMIT
 }
 
-/// The status of a GET of the login page from one client.
+/// The client of the fallback tests. Each builds its own router, so no two
+/// share a budget.
+fn fallback_client() -> SocketAddr {
+    SocketAddr::from(([203, 0, 113, 7], 50_000))
+}
+
+/// The status of a GET of the login page from `client`.
 ///
 /// The limiter keys on the connecting address, which the server records
 /// for each connection and `oneshot` leaves out, so the request carries it.
-async fn login_page_status(router: &Router) -> StatusCode {
+async fn login_page_status(router: &Router, client: SocketAddr) -> StatusCode {
     let request = Request::builder()
         .uri("/auth/login")
-        .extension(ConnectInfo(SocketAddr::from(([203, 0, 113, 7], 50_000))))
+        .extension(ConnectInfo(client))
         .body(Body::empty())
         .expect("request construction");
     router
@@ -492,51 +489,138 @@ async fn login_page_status(router: &Router) -> StatusCode {
         .status()
 }
 
-/// Spend the default budget, asserting each request is admitted, and
-/// return the status of one request more.
-async fn status_past_the_default_budget(router: &Router) -> StatusCode {
+/// Send requests from `client` until one is refused, and return how many
+/// were admitted before it.
+///
+/// The fallback admits the default budget at once and then one request
+/// per restore interval, so a slow burst earns extra requests. The count
+/// is bounded by the time elapsed rather than expected exactly, and the
+/// bound is checked after every admitted request, so a limiter that admits
+/// too many fails as soon as it does.
+async fn admitted_until_refused(router: &Router, client: SocketAddr) -> u32 {
+    let started = Instant::now();
+    let mut admitted: u32 = 0;
+    loop {
+        let status = login_page_status(router, client).await;
+        if status == StatusCode::TOO_MANY_REQUESTS {
+            return admitted;
+        }
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "request {} was neither admitted nor refused",
+            admitted + 1
+        );
+        admitted += 1;
+        let elapsed = started.elapsed();
+        // A burst over the budget takes well under a second; this ends a
+        // limiter that never refuses.
+        assert!(
+            elapsed < Duration::from_secs(30),
+            "{admitted} requests were admitted in {elapsed:?} and none was refused"
+        );
+        // One request over what the elapsed time earns, for the difference
+        // between this clock and governor's.
+        let earned = elapsed.as_nanos() / restore_interval().as_nanos();
+        assert!(
+            u128::from(admitted) <= u128::from(DEFAULT_RATE_LIMIT) + earned + 1,
+            "{admitted} requests were admitted in {elapsed:?}, more than the default budget \
+             of {DEFAULT_RATE_LIMIT} and one per {:?} since",
+            restore_interval()
+        );
+    }
+}
+
+/// Spend the default budget from `client`, asserting each request is
+/// admitted, and return the status of one request more.
+async fn status_past_the_default_budget(router: &Router, client: SocketAddr) -> StatusCode {
     for n in 1..=DEFAULT_RATE_LIMIT {
         assert_eq!(
-            login_page_status(router).await,
+            login_page_status(router, client).await,
             StatusCode::OK,
             "request {n} of the default budget of {DEFAULT_RATE_LIMIT} was not admitted"
         );
     }
-    login_page_status(router).await
+    login_page_status(router, client).await
 }
 
 #[tokio::test]
 async fn the_request_past_the_default_budget_gets_429() {
     let router = build_router(default_limits_state());
-    let started = Instant::now();
-    let status = status_past_the_default_budget(&router).await;
-    // A burst slower than one restore interval earns the extra request.
-    assert_eq!(
-        status,
-        StatusCode::TOO_MANY_REQUESTS,
-        "request {} was not refused; the burst took {:?}, and one request is restored every {:?}",
-        DEFAULT_RATE_LIMIT + 1,
-        started.elapsed(),
-        restore_interval()
+    let admitted = admitted_until_refused(&router, fallback_client()).await;
+    assert!(
+        admitted >= DEFAULT_RATE_LIMIT,
+        "only {admitted} requests of the default budget of {DEFAULT_RATE_LIMIT} were admitted"
     );
 }
 
 #[tokio::test]
 async fn a_client_past_the_default_budget_is_admitted_again_once_a_request_is_restored() {
+    // Smoothing is the fallback's intended contract: it restores one spent
+    // request every restore interval, where Redis restores the whole budget
+    // when the window ends. So this asserts more than that the next window
+    // admits the client again, and holds for the fallback only.
     let router = build_router(default_limits_state());
-    assert_eq!(
-        status_past_the_default_budget(&router).await,
-        StatusCode::TOO_MANY_REQUESTS,
-        "the request past the default budget was not refused"
-    );
+    admitted_until_refused(&router, fallback_client()).await;
 
-    // The first spent request comes back one interval after the burst
-    // began, long before the window ends; twice that leaves a margin.
+    // A refused client is owed a request within one interval; twice that
+    // leaves a margin.
     let wait = restore_interval() * 2;
     tokio::time::sleep(wait).await;
     assert_eq!(
-        login_page_status(&router).await,
+        login_page_status(&router, fallback_client()).await,
         StatusCode::OK,
-        "a client was still refused {wait:?} after spending the default budget"
+        "a client was still refused {wait:?} after its first refusal"
+    );
+}
+
+/// A connection to the Redis server `REDIS_URL` names, if this run has one.
+async fn redis_connection() -> Option<redis::aio::ConnectionManager> {
+    let url = std::env::var("REDIS_URL").ok()?;
+    let client = redis::Client::open(url).expect("REDIS_URL is a Redis URL");
+    let connection = redis::aio::ConnectionManager::new(client)
+        .await
+        .expect("the Redis server REDIS_URL names accepts a connection");
+    Some(connection)
+}
+
+#[ignore = "requires Redis; run with --include-ignored"]
+#[tokio::test]
+async fn with_redis_the_request_past_the_default_budget_gets_429() {
+    let Some(mut connection) = redis_connection().await else {
+        eprintln!(
+            "SKIPPED with_redis_the_request_past_the_default_budget_gets_429: REDIS_URL unset. \
+             The integration CI job is where this runs."
+        );
+        return;
+    };
+    let router = build_router(AppState {
+        redis: Some(connection.clone()),
+        ..default_limits_state()
+    });
+    // An address no earlier run used: Redis keeps a client's count until its
+    // window ends, across runs.
+    let client = SocketAddr::from((Ipv6Addr::from(uuid::Uuid::new_v4().as_u128()), 50_000));
+
+    // Redis counts a fixed window from a client's first request, so within
+    // it the budget is exact.
+    assert_eq!(
+        status_past_the_default_budget(&router, client).await,
+        StatusCode::TOO_MANY_REQUESTS,
+        "request {} was not refused",
+        DEFAULT_RATE_LIMIT + 1
+    );
+
+    // Counted in Redis, not by the fallback a failed command falls back to,
+    // which can refuse the same request.
+    let counted = redis::cmd("GET")
+        .arg(format!("rl:{}", client.ip()))
+        .query_async::<Option<u32>>(&mut connection)
+        .await
+        .expect("Redis answers GET");
+    assert_eq!(
+        counted,
+        Some(DEFAULT_RATE_LIMIT + 1),
+        "the count Redis holds for this client under rl:<address>"
     );
 }
