@@ -122,12 +122,12 @@ smtpd_recipient_restrictions =
     reject_unauth_destination
 
 # check_sender_access: reject mail from blocked senders (per-pair
-# moderation), then close the inbound half of the federation policy.
-#
-# transport_maps decides where this relay sends; the sender-domain map
-# decides who it accepts from. With only the first, an unlisted domain can
-# deliver here and the reply is refused, which is a dead end rather than a
-# closed federation.
+# moderation), then a first, coarse pass of the inbound federation policy:
+# transport_maps decides where this relay sends, the sender-domain map who
+# it accepts from. Matched against the unauthenticated envelope sender, and
+# admitting the null sender, this pass proves nothing alone: filtermail
+# refuses a message whose From domain is not on the same map, and OpenDKIM
+# behind it passes one only when a signature by that domain verifies.
 #
 # Unconditional, to match `default_transport` above: with no allowlist
 # both maps are empty and the relay is closed in both directions rather
@@ -145,9 +145,9 @@ smtpd_sender_restrictions =
 
 # smtpd_client_restrictions with a check_client_access table can
 # restrict inbound SMTP connections to known Chatmail relay IPs.
-# For domain-level enforcement, the sender restrictions above
-# combined with the transport_maps provide the bidirectional
-# closed federation guarantee.
+# Domain-level enforcement is transport_maps outbound; inbound it is
+# noombat-filtermail's From check with OpenDKIM verifying, as the comment
+# above smtpd_sender_restrictions says.
 
 # ..... DKIM .....
 
@@ -201,6 +201,13 @@ internal_mail_filter_classes = bounce
 # until the hopcount bounces.
 
 # ..... LIMITS .....
+
+# Postfix's default, set here because noombat-filtermail refuses a header
+# longer than this rather than let cleanup cut it short of the From the
+# filter checked. OpenDKIM already defers a message whose headers pass
+# 65536 bytes (its MaximumHeaders default), so this is a second line.
+# Change both together.
+header_size_limit = 102400
 
 # 30 MiB, matching the Chatmail reference relay's `max_message_size`
 # default rather than Postfix's own 10240000. Clients are written

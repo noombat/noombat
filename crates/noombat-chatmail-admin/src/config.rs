@@ -140,7 +140,7 @@ impl Config {
             transport_maps_path: env::var("CHATMAIL_TRANSPORT_MAPS_PATH")
                 .unwrap_or_else(|_| "/etc/postfix/noombat_transport_maps".into()),
             sender_domains_path: env::var("CHATMAIL_SENDER_DOMAINS_PATH")
-                .unwrap_or_else(|_| "/etc/postfix/noombat_sender_domains".into()),
+                .unwrap_or_else(|_| crate::sender_domains::DEFAULT_PATH.into()),
             tls_cert_path: env::var("CHATMAIL_ADMIN_TLS_CERT")
                 .unwrap_or_else(|_| "/etc/ssl/certs/chatmail.pem".into()),
             tls_key_path: env::var("CHATMAIL_ADMIN_TLS_KEY")

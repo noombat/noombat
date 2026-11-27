@@ -27,7 +27,9 @@
 //! known to be encrypted, so a refused message never reaches the second
 //! smtpd. Signing happens there, past this filter, and never here.
 
-use std::collections::HashMap;
+mod sender_domains;
+
+use std::collections::{HashMap, HashSet};
 use std::io::{self, BufRead, BufReader, Write};
 use std::net::{TcpListener, TcpStream};
 use std::process::ExitCode;
@@ -43,9 +45,10 @@ use mailparse::MailHeaderMap as _;
 /// Two, because the checks differ. A submission from one of this
 /// instance's own users must be rate limited and must not claim someone
 /// else's `From`; a message from a peer relay must be aligned with the
-/// signature it carries. Upstream runs a separate process per mode; one
-/// process with a listener per mode keeps the supervision simpler and
-/// makes the same distinction.
+/// signature it carries, and its `From` domain be on the allowlist.
+/// Upstream runs a separate process per mode; one process with a
+/// listener per mode keeps the supervision simpler and makes the same
+/// distinction.
 const DEFAULT_OUTGOING_LISTEN: &str = "127.0.0.1:10026";
 const DEFAULT_INCOMING_LISTEN: &str = "127.0.0.1:10027";
 /// The re-injection smtpd each direction hands accepted mail to.
@@ -198,6 +201,10 @@ fn main() -> ExitCode {
         .unwrap_or_else(|_| DEFAULT_FORWARD_OUTGOING.to_string());
     let forward_incoming = std::env::var("FILTERMAIL_FORWARD_INCOMING")
         .unwrap_or_else(|_| DEFAULT_FORWARD_INCOMING.to_string());
+    let peers_path = Arc::new(
+        std::env::var("CHATMAIL_SENDER_DOMAINS_PATH")
+            .unwrap_or_else(|_| sender_domains::DEFAULT_PATH.to_string()),
+    );
 
     let limiter = Arc::new(RateLimiter::new(
         env_number("FILTERMAIL_RATE_PER_MINUTE", DEFAULT_RATE_PER_MINUTE),
@@ -229,8 +236,9 @@ fn main() -> ExitCode {
     for (mode, listener, forward) in listeners {
         let limiter = Arc::clone(&limiter);
         let live = Arc::clone(&live);
+        let peers_path = Arc::clone(&peers_path);
         threads.push(thread::spawn(move || {
-            accept_loop(mode, listener, forward, limiter, live)
+            accept_loop(mode, listener, forward, limiter, live, peers_path)
         }));
     }
     for handle in threads {
@@ -253,6 +261,7 @@ fn accept_loop(
     forward: Arc<String>,
     limiter: Arc<RateLimiter>,
     live: Arc<AtomicUsize>,
+    peers_path: Arc<String>,
 ) {
     for incoming in listener.incoming() {
         let stream = match incoming {
@@ -277,12 +286,13 @@ fn accept_loop(
 
         let forward = Arc::clone(&forward);
         let limiter = Arc::clone(&limiter);
+        let peers_path = Arc::clone(&peers_path);
         let counter = Arc::clone(&live);
         live.fetch_add(1, Ordering::Relaxed);
         let spawned = thread::Builder::new()
             .name(format!("filtermail-{}", mode.label()))
             .spawn(move || {
-                serve(mode, stream, &forward, &limiter);
+                serve(mode, stream, &forward, &limiter, &peers_path);
                 counter.fetch_sub(1, Ordering::Relaxed);
             });
         if let Err(e) = spawned {
@@ -418,7 +428,7 @@ impl Envelope {
     }
 }
 
-fn serve(mode: Mode, stream: TcpStream, forward: &str, limiter: &RateLimiter) {
+fn serve(mode: Mode, stream: TcpStream, forward: &str, limiter: &RateLimiter, peers_path: &str) {
     let mut up = match Wire::new(stream) {
         Ok(w) => w,
         Err(e) => {
@@ -454,7 +464,7 @@ fn serve(mode: Mode, stream: TcpStream, forward: &str, limiter: &RateLimiter) {
 
     // A peer that goes away is ordinary SMTP. Logging it as a fault,
     // once per message, trains the reader to skip the lines that are.
-    if let Err(e) = converse(mode, &mut up, &mut down, limiter)
+    if let Err(e) = converse(mode, &mut up, &mut down, limiter, peers_path)
         && !is_disconnect(&e)
     {
         eprintln!("filtermail: session ended: {e}");
@@ -470,6 +480,7 @@ fn converse(
     up: &mut Wire,
     down: &mut Option<Wire>,
     limiter: &RateLimiter,
+    peers_path: &str,
 ) -> io::Result<()> {
     let mut envelope = Envelope::default();
 
@@ -548,11 +559,22 @@ fn converse(
                     Body::Message(raw) => raw,
                 };
 
+                // Read for every message, so a list the admin sidecar
+                // rewrites applies from the next one with nothing to reload.
+                let peers = match mode {
+                    Mode::Incoming => read_peers(peers_path),
+                    Mode::Outgoing => Ok(HashSet::new()),
+                };
+                if let Err(e) = &peers {
+                    eprintln!("filtermail: cannot read the allowlist at {peers_path}: {e}");
+                }
+
                 match inspect(
                     mode,
                     &raw,
                     envelope.mail_from.as_deref().unwrap_or(""),
                     &envelope.recipients,
+                    &peers,
                 ) {
                     Verdict::Refuse(reply) => {
                         eprintln!(
@@ -659,8 +681,15 @@ enum Verdict {
     Refuse(String),
 }
 
-/// Every content check, in one place, so the order is visible.
-fn inspect(mode: Mode, raw: &[u8], mail_from: &str, recipients: &[String]) -> Verdict {
+/// Every content check, in one place, so the order is visible. `peers`
+/// is read for incoming mail only.
+fn inspect(
+    mode: Mode,
+    raw: &[u8],
+    mail_from: &str,
+    recipients: &[String],
+    peers: &Peers,
+) -> Verdict {
     let parsed = match mailparse::parse_mail(raw) {
         Ok(p) => p,
         // Unparseable is refused rather than passed on: the encryption
@@ -704,6 +733,13 @@ fn inspect(mode: Mode, raw: &[u8], mail_from: &str, recipients: &[String]) -> Ve
             }
         }
         Mode::Incoming => {
+            // These checks read the headers through mailparse, and
+            // OpenDKIM gets them from Postfix. Where the two could
+            // disagree, the From checked here may not be the one OpenDKIM
+            // reads, if it reads one at all.
+            if !postfix_reads_these_headers(raw) {
+                return Verdict::Refuse("550 5.7.1 the message header is malformed".to_string());
+            }
             // OpenDKIM accepts, unverified, a message whose From its own
             // parser cannot read, whatever it is told to do with unsigned
             // mail, so such a From never reaches it.
@@ -732,9 +768,31 @@ fn inspect(mode: Mode, raw: &[u8], mail_from: &str, recipients: &[String]) -> Ve
             // is set to reject unsigned mail and bad signatures
             // (`opendkim-verify.conf`). OpenDKIM accepts a message when
             // any one signature verifies, so all of them are checked.
-            if !signatures_align(&parsed, &domain_of(&from).unwrap_or_default()) {
+            let from_domain = domain_of(&from).unwrap_or_default();
+            if !signatures_align(&parsed, &from_domain) {
                 return Verdict::Refuse(
                     "550 5.7.1 the DKIM signature does not match the From domain".to_string(),
+                );
+            }
+            // The allowlist is checked against the From domain, the one
+            // OpenDKIM reads given the checks above, and the one alignment
+            // makes it verify a signature by. The envelope sender proves
+            // nothing: nobody authenticates it, and Postfix's sender map
+            // admits it when it is null. A peer's own bounce, from its
+            // mailer daemon and signed by it, passes like the rest of its
+            // mail. What this authenticates is the message, not the host
+            // delivering it: anyone can replay a listed peer's signed mail.
+            //
+            // Deferred rather than refused when the list cannot be read,
+            // so a fault here holds mail in the peer's queue.
+            let Ok(peers) = peers else {
+                return Verdict::Refuse(
+                    "451 4.3.5 the relay cannot read its allowlist".to_string(),
+                );
+            };
+            if !peers.contains(&from_domain) {
+                return Verdict::Refuse(
+                    "550 5.7.1 the From domain is not on this relay's allowlist".to_string(),
                 );
             }
             // Not refused: a mismatch here would make this relay bounce
@@ -746,6 +804,71 @@ fn inspect(mode: Mode, raw: &[u8], mail_from: &str, recipients: &[String]) -> Ve
             }
         }
     }
+}
+
+/// The peer domains incoming mail may come from, as read for one message.
+type Peers = io::Result<HashSet<String>>;
+
+/// The domains the admin sidecar's sender-domain map admits, read by the
+/// same code that writes it.
+fn read_peers(path: &str) -> Peers {
+    Ok(sender_domains::parse(&std::fs::read_to_string(path)?))
+}
+
+/// Postfix's `header_size_limit`, which `main.cf` sets to this value: how
+/// much of one header, continuation lines included, cleanup keeps. A longer
+/// one is refused rather than cut. OpenDKIM defers a message whose headers
+/// pass 65536 bytes before that, so this is a second line.
+const POSTFIX_HEADER_BYTES: usize = 102_400;
+
+/// Whether Postfix hands OpenDKIM the headers mailparse reads here.
+///
+/// mailparse reads a line that is not a header field as one more header
+/// and goes on; Postfix ends the headers at that line and reads the rest as
+/// body. Postfix's field is a name of printable ASCII other than the colon,
+/// then optional spaces or tabs, then the colon, and a line starting with a
+/// space or tab continues the field above it. It also cuts a header longer
+/// than it keeps, and the milter protocol ends a value at a NUL, so either
+/// leaves OpenDKIM a different header than the one checked here.
+fn postfix_reads_these_headers(raw: &[u8]) -> bool {
+    // Bytes of the field being read, continuations included; 0 before the
+    // first, where a leading space or tab continues nothing.
+    let mut field = 0;
+    for line in raw.split_inclusive(|&byte| byte == b'\n') {
+        let text = trim_eol(line);
+        if text.is_empty() {
+            return true;
+        }
+        let continues = field > 0 && matches!(text[0], b' ' | b'\t');
+        if text.contains(&0) || !(continues || is_field_line(text)) {
+            return false;
+        }
+        field = if continues {
+            field + line.len()
+        } else {
+            line.len()
+        };
+        if field > POSTFIX_HEADER_BYTES {
+            return false;
+        }
+    }
+    true
+}
+
+/// A header field's first line, as Postfix reads one.
+fn is_field_line(line: &[u8]) -> bool {
+    let Some(colon) = line.iter().position(|&byte| byte == b':') else {
+        return false;
+    };
+    let before = &line[..colon];
+    before
+        .iter()
+        .rposition(|&byte| byte != b' ' && byte != b'\t')
+        .is_some_and(|last| {
+            before[..=last]
+                .iter()
+                .all(|byte| (b'!'..=b'~').contains(byte))
+        })
 }
 
 /// The address of the one mailbox a header names, lowercased, or `None`
@@ -1181,6 +1304,7 @@ fn is_delivery_report(parsed: &mailparse::ParsedMail<'_>) -> bool {
 mod tests {
     use super::*;
 
+    use std::fs;
     use std::io::Cursor;
     use std::net::{Shutdown, TcpListener};
     use std::sync::mpsc;
@@ -1616,11 +1740,21 @@ z4kgkIr9mFRf1cyPyxaFkcBr7LOiGrzzkNxh5AutO3g=
         format!("{headers}{body}").into_bytes()
     }
 
+    fn peers(domains: &[&str]) -> Peers {
+        Ok(domains.iter().map(|&domain| domain.to_owned()).collect())
+    }
+
+    /// Every domain the content checks here accept mail from, so that the
+    /// allowlist decides none of them.
+    fn listed() -> Peers {
+        peers(&["peer.example", "atk.example", "victim.example"])
+    }
+
     #[test]
     fn outgoing_refuses_a_from_that_is_not_the_envelope_sender() {
         let raw = message("From: <someone.else@chat.example>\r\n", true);
         assert_eq!(
-            inspect(Mode::Outgoing, &raw, "user@chat.example", &[]),
+            inspect(Mode::Outgoing, &raw, "user@chat.example", &[], &listed()),
             Verdict::Refuse("550 5.7.1 the From header must match the envelope sender".to_string())
         );
     }
@@ -1629,7 +1763,7 @@ z4kgkIr9mFRf1cyPyxaFkcBr7LOiGrzzkNxh5AutO3g=
     fn outgoing_accepts_a_matching_from() {
         let raw = message("From: \"A User\" <user@chat.example>\r\n", true);
         assert_eq!(
-            inspect(Mode::Outgoing, &raw, "user@chat.example", &[]),
+            inspect(Mode::Outgoing, &raw, "user@chat.example", &[], &listed()),
             Verdict::Accept {
                 strip_sender: false
             }
@@ -1647,7 +1781,7 @@ z4kgkIr9mFRf1cyPyxaFkcBr7LOiGrzzkNxh5AutO3g=
             true,
         );
         assert_eq!(
-            inspect(Mode::Incoming, &raw, "bounce@peer.example", &[]),
+            inspect(Mode::Incoming, &raw, "bounce@peer.example", &[], &listed()),
             Verdict::Accept { strip_sender: true }
         );
     }
@@ -1660,7 +1794,7 @@ z4kgkIr9mFRf1cyPyxaFkcBr7LOiGrzzkNxh5AutO3g=
             true,
         );
         assert!(matches!(
-            inspect(Mode::Incoming, &raw, "someone@victim.example", &[]),
+            inspect(Mode::Incoming, &raw, "someone@victim.example", &[], &listed()),
             Verdict::Refuse(reply) if reply.contains("does not match the From domain")
         ));
     }
@@ -1672,7 +1806,7 @@ z4kgkIr9mFRf1cyPyxaFkcBr7LOiGrzzkNxh5AutO3g=
         // can, decides whether unsigned mail is acceptable.
         let raw = message("From: <someone@peer.example>\r\n", true);
         assert_eq!(
-            inspect(Mode::Incoming, &raw, "someone@peer.example", &[]),
+            inspect(Mode::Incoming, &raw, "someone@peer.example", &[], &listed()),
             Verdict::Accept {
                 strip_sender: false
             }
@@ -1687,7 +1821,7 @@ z4kgkIr9mFRf1cyPyxaFkcBr7LOiGrzzkNxh5AutO3g=
             true,
         );
         assert_eq!(
-            inspect(Mode::Incoming, &raw, "someone@peer.example", &[]),
+            inspect(Mode::Incoming, &raw, "someone@peer.example", &[], &listed()),
             Verdict::Accept {
                 strip_sender: false
             }
@@ -1698,11 +1832,11 @@ z4kgkIr9mFRf1cyPyxaFkcBr7LOiGrzzkNxh5AutO3g=
     fn a_member_cannot_send_from_the_null_sender() {
         let raw = message("From: <user@chat.example>\r\n", true);
         assert!(matches!(
-            inspect(Mode::Outgoing, &raw, "", &[]),
+            inspect(Mode::Outgoing, &raw, "", &[], &listed()),
             Verdict::Refuse(_)
         ));
         assert!(matches!(
-            inspect(Mode::Outgoing, &raw, "user", &[]),
+            inspect(Mode::Outgoing, &raw, "user", &[], &listed()),
             Verdict::Refuse(_)
         ));
     }
@@ -1716,7 +1850,7 @@ z4kgkIr9mFRf1cyPyxaFkcBr7LOiGrzzkNxh5AutO3g=
             true,
         );
         assert_eq!(
-            inspect(Mode::Incoming, &raw, "", &[]),
+            inspect(Mode::Incoming, &raw, "", &[], &listed()),
             Verdict::Accept {
                 strip_sender: false
             }
@@ -1733,7 +1867,7 @@ z4kgkIr9mFRf1cyPyxaFkcBr7LOiGrzzkNxh5AutO3g=
         for mode in [Mode::Outgoing, Mode::Incoming] {
             assert!(
                 matches!(
-                    inspect(mode, &raw, "user@chat.example", &[]),
+                    inspect(mode, &raw, "user@chat.example", &[], &listed()),
                     Verdict::Refuse(_)
                 ),
                 "{mode:?} accepted plaintext"
@@ -1748,7 +1882,7 @@ z4kgkIr9mFRf1cyPyxaFkcBr7LOiGrzzkNxh5AutO3g=
         for from in ["", "From: <user@chat.example>, <victim@dom.example>\r\n"] {
             let raw = message(from, true);
             assert_eq!(
-                inspect(Mode::Outgoing, &raw, "user@chat.example", &[]),
+                inspect(Mode::Outgoing, &raw, "user@chat.example", &[], &listed()),
                 refused,
                 "{from}"
             );
@@ -1763,7 +1897,7 @@ z4kgkIr9mFRf1cyPyxaFkcBr7LOiGrzzkNxh5AutO3g=
                 true,
             );
             assert_eq!(
-                inspect(Mode::Incoming, &raw, "someone@peer.example", &[]),
+                inspect(Mode::Incoming, &raw, "someone@peer.example", &[], &listed()),
                 refused,
                 "{from}"
             );
@@ -1777,7 +1911,7 @@ z4kgkIr9mFRf1cyPyxaFkcBr7LOiGrzzkNxh5AutO3g=
         };
         let raw = message("From: \"<x@y.example>\" <user@chat.example>\r\n", true);
         assert_eq!(
-            inspect(Mode::Outgoing, &raw, "user@chat.example", &[]),
+            inspect(Mode::Outgoing, &raw, "user@chat.example", &[], &listed()),
             accepted
         );
         let raw = message(
@@ -1786,7 +1920,7 @@ z4kgkIr9mFRf1cyPyxaFkcBr7LOiGrzzkNxh5AutO3g=
             true,
         );
         assert_eq!(
-            inspect(Mode::Incoming, &raw, "attacker@atk.example", &[]),
+            inspect(Mode::Incoming, &raw, "attacker@atk.example", &[], &listed()),
             accepted
         );
     }
@@ -1799,7 +1933,7 @@ z4kgkIr9mFRf1cyPyxaFkcBr7LOiGrzzkNxh5AutO3g=
             true,
         );
         assert_eq!(
-            inspect(Mode::Incoming, &raw, "", &[]),
+            inspect(Mode::Incoming, &raw, "", &[], &listed()),
             Verdict::Accept {
                 strip_sender: false
             }
@@ -1826,7 +1960,7 @@ z4kgkIr9mFRf1cyPyxaFkcBr7LOiGrzzkNxh5AutO3g=
             let raw = message(&format!("{from}{sigs}"), true);
             assert!(
                 matches!(
-                    inspect(Mode::Incoming, &raw, "someone@victim.example", &[]),
+                    inspect(Mode::Incoming, &raw, "someone@victim.example", &[], &listed()),
                     Verdict::Refuse(reply) if reply.contains("does not match the From domain")
                 ),
                 "{sigs}"
@@ -1834,7 +1968,13 @@ z4kgkIr9mFRf1cyPyxaFkcBr7LOiGrzzkNxh5AutO3g=
         }
         let raw = message(&format!("{from}{ours}{ours}"), true);
         assert_eq!(
-            inspect(Mode::Incoming, &raw, "someone@victim.example", &[]),
+            inspect(
+                Mode::Incoming,
+                &raw,
+                "someone@victim.example",
+                &[],
+                &listed()
+            ),
             Verdict::Accept {
                 strip_sender: false
             }
@@ -1855,7 +1995,7 @@ z4kgkIr9mFRf1cyPyxaFkcBr7LOiGrzzkNxh5AutO3g=
         ] {
             let raw = message(&format!("From: {value}\r\n"), true);
             assert_eq!(
-                inspect(Mode::Incoming, &raw, "victim@dom.example", &[]),
+                inspect(Mode::Incoming, &raw, "victim@dom.example", &[], &listed()),
                 Verdict::Refuse("550 5.7.1 the From header cannot be read".to_string()),
                 "{value}"
             );
@@ -1876,7 +2016,7 @@ z4kgkIr9mFRf1cyPyxaFkcBr7LOiGrzzkNxh5AutO3g=
                 true,
             );
             assert_eq!(
-                inspect(Mode::Incoming, &raw, "alice@peer.example", &[]),
+                inspect(Mode::Incoming, &raw, "alice@peer.example", &[], &listed()),
                 Verdict::Accept {
                     strip_sender: false
                 },
@@ -1930,6 +2070,211 @@ z4kgkIr9mFRf1cyPyxaFkcBr7LOiGrzzkNxh5AutO3g=
             Some("a@b.example")
         );
         assert_eq!(domain_of("a@b.example").as_deref(), Some("b.example"));
+    }
+
+    // ..... THE INBOUND ALLOWLIST .....
+
+    const NOT_LISTED: &str = "550 5.7.1 the From domain is not on this relay's allowlist";
+    const UNREADABLE: &str = "451 4.3.5 the relay cannot read its allowlist";
+
+    /// An encrypted message from `from`, signed for its domain.
+    fn signed_by(from: &str) -> Vec<u8> {
+        let domain = domain_of(from).unwrap();
+        message(
+            &format!(
+                "From: <{from}>\r\n\
+                 DKIM-Signature: v=1; a=rsa-sha256; d={domain}; s=sel; b=xx\r\n"
+            ),
+            true,
+        )
+    }
+
+    /// A delivery report from `domain`'s mailer daemon, signed for it.
+    fn bounce_from(domain: &str) -> Vec<u8> {
+        format!(
+            "From: MAILER-DAEMON@{domain} (Mail Delivery System)\r\n\
+             Auto-Submitted: auto-replied\r\n\
+             DKIM-Signature: v=1; a=rsa-sha256; d={domain}; s=sel; b=xx\r\n\
+             Content-Type: multipart/report; report-type=delivery-status; boundary=r\r\n\r\n\
+             --r\r\nContent-Type: text/plain\r\n\r\nUndeliverable\r\n--r--\r\n"
+        )
+        .into_bytes()
+    }
+
+    #[test]
+    fn incoming_refuses_a_from_domain_off_the_allowlist() {
+        // Each signed for its own From domain, as anyone holding a domain
+        // can sign for it.
+        let only_peer = peers(&["peer.example"]);
+        for (name, sender, raw) in [
+            ("null sender", "", signed_by("someone@elsewhere.example")),
+            (
+                "null sender, a report",
+                "",
+                bounce_from("elsewhere.example"),
+            ),
+            (
+                "a listed peer's envelope sender",
+                "someone@peer.example",
+                signed_by("someone@elsewhere.example"),
+            ),
+            (
+                "a subdomain of a peer",
+                "someone@peer.example",
+                signed_by("someone@chat.peer.example"),
+            ),
+        ] {
+            assert_eq!(
+                inspect(Mode::Incoming, &raw, sender, &[], &only_peer),
+                Verdict::Refuse(NOT_LISTED.to_string()),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn incoming_accepts_a_listed_peer_and_its_own_bounce() {
+        let only_peer = peers(&["peer.example"]);
+        let accepted = Verdict::Accept {
+            strip_sender: false,
+        };
+        let raw = signed_by("someone@peer.example");
+        assert_eq!(
+            inspect(
+                Mode::Incoming,
+                &raw,
+                "someone@peer.example",
+                &[],
+                &only_peer
+            ),
+            accepted
+        );
+        let bounce = bounce_from("peer.example");
+        assert_eq!(
+            inspect(Mode::Incoming, &bounce, "", &[], &only_peer),
+            accepted
+        );
+    }
+
+    #[test]
+    fn a_missing_or_empty_allowlist_admits_no_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = |name: &str| dir.path().join(name).to_str().unwrap().to_owned();
+        let peer = signed_by("someone@peer.example");
+        let bounce = bounce_from("peer.example");
+        let decide = |peers: &Peers| {
+            [("someone@peer.example", &peer), ("", &bounce)]
+                .map(|(sender, raw)| inspect(Mode::Incoming, raw, sender, &[], peers))
+        };
+
+        // Deferred, so the peer's queue holds the mail until it is fixed.
+        let missing = read_peers(&path("never-written"));
+        assert!(missing.is_err());
+        for verdict in decide(&missing) {
+            assert_eq!(verdict, Verdict::Refuse(UNREADABLE.to_string()));
+        }
+
+        // Empty as the container creates it, and holding only the null
+        // sender as the sidecar writes an empty allowlist.
+        fs::write(path("empty"), "").unwrap();
+        fs::write(
+            path("null-sender-only"),
+            sender_domains::render(Vec::<String>::new()),
+        )
+        .unwrap();
+        for name in ["empty", "null-sender-only"] {
+            let read = read_peers(&path(name));
+            assert_eq!(read.as_ref().ok(), Some(&HashSet::new()), "{name}");
+            for verdict in decide(&read) {
+                assert_eq!(verdict, Verdict::Refuse(NOT_LISTED.to_string()), "{name}");
+            }
+        }
+    }
+
+    // ..... THE HEADERS OPENDKIM SEES .....
+
+    const MALFORMED: &str = "550 5.7.1 the message header is malformed";
+
+    #[test]
+    fn incoming_refuses_headers_postfix_ends_above_the_from() {
+        // Listed and unsigned, so every check but this one accepts each.
+        // Postfix ends the headers at the line above the From and reads
+        // the rest as body, so the From checked here is not one OpenDKIM
+        // reads.
+        let from = "From: <alice@peer.example>\r\n";
+        for above in [
+            // A Resent-From, so that Postfix adds no From of its own.
+            "Resent-From: <x@evil.example>\r\nX-Junk\r\n",
+            "X Junk: x\r\n",
+            "X-Junk\x01: x\r\n",
+            "X-J\u{e9}nk: x\r\n",
+            ": x\r\n",
+            // A continuation with no field above it.
+            "\tX-Junk: x\r\n",
+        ] {
+            let raw = message(&format!("{above}{from}"), true);
+            assert_eq!(
+                inspect(Mode::Incoming, &raw, "", &[], &listed()),
+                Verdict::Refuse(MALFORMED.to_string()),
+                "{above:?}"
+            );
+        }
+        // What Postfix reads as fields passes: space before the colon, an
+        // empty value, and a folded one.
+        let raw = message(
+            &format!("X-Spaced : x\r\nX-Empty:\r\nSubject: a\r\n\tb\r\n c\r\n{from}"),
+            true,
+        );
+        assert_eq!(
+            inspect(Mode::Incoming, &raw, "", &[], &listed()),
+            Verdict::Accept {
+                strip_sender: false
+            }
+        );
+    }
+
+    #[test]
+    fn incoming_refuses_a_header_postfix_would_not_pass_whole() {
+        // OpenDKIM gets a value up to its first NUL, which would leave it
+        // an unclosed quote it cannot read, and then it verifies nothing.
+        // Postfix keeps only the first `POSTFIX_HEADER_BYTES` of a header,
+        // continuation lines included, the third case shows; OpenDKIM's
+        // own header limit defers both long cases first, so they are a
+        // second line.
+        let long = "x".repeat(POSTFIX_HEADER_BYTES);
+        let folded = " x\r\n".repeat(POSTFIX_HEADER_BYTES / 4);
+        for (case, headers) in [
+            (
+                "a NUL",
+                "From: \"a\0b\" <alice@peer.example>\r\n".to_owned(),
+            ),
+            (
+                "a long line",
+                format!("From: \"{long}\" <alice@peer.example>\r\n"),
+            ),
+            (
+                "short lines, folded",
+                format!("X-Long: x\r\n{folded}From: <alice@peer.example>\r\n"),
+            ),
+        ] {
+            let raw = message(&headers, true);
+            assert_eq!(
+                inspect(Mode::Incoming, &raw, "", &[], &listed()),
+                Verdict::Refuse(MALFORMED.to_string()),
+                "{case}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_header_limit_is_the_one_postfix_is_given() {
+        // A lower limit in Postfix would cut a header this filter passed.
+        let main_cf = include_str!("../../../chatmail-config/main.cf");
+        let setting = format!("header_size_limit = {POSTFIX_HEADER_BYTES}");
+        assert!(
+            main_cf.lines().any(|line| line == setting),
+            "main.cf must hold `{setting}`, the limit this filter enforces"
+        );
     }
 
     // ..... THE PROXY, END TO END .....
@@ -2012,10 +2357,11 @@ z4kgkIr9mFRf1cyPyxaFkcBr7LOiGrzzkNxh5AutO3g=
     }
 
     fn start_proxy(forward: String) -> String {
-        start_proxy_in(Mode::Outgoing, forward)
+        // Outgoing mail never reads the allowlist.
+        start_proxy_in(Mode::Outgoing, forward, String::new())
     }
 
-    fn start_proxy_in(mode: Mode, forward: String) -> String {
+    fn start_proxy_in(mode: Mode, forward: String, peers_path: String) -> String {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap().to_string();
         // Effectively no limit: these tests are about the proxy, and a
@@ -2025,8 +2371,9 @@ z4kgkIr9mFRf1cyPyxaFkcBr7LOiGrzzkNxh5AutO3g=
             for stream in listener.incoming() {
                 let Ok(stream) = stream else { continue };
                 let forward = forward.clone();
+                let peers_path = peers_path.clone();
                 let limiter = Arc::clone(&limiter);
-                thread::spawn(move || serve(mode, stream, &forward, &limiter));
+                thread::spawn(move || serve(mode, stream, &forward, &limiter, &peers_path));
             }
         });
         addr
@@ -2071,8 +2418,11 @@ z4kgkIr9mFRf1cyPyxaFkcBr7LOiGrzzkNxh5AutO3g=
 
     #[test]
     fn dot_stuffing_survives_the_round_trip() {
+        let dir = tempfile::tempdir().unwrap();
+        let map = dir.path().join("sender_domains");
+        fs::write(&map, sender_domains::render(["peer.example"])).unwrap();
         let (fake, delivered) = fake_reinjection_listener();
-        let proxy = start_proxy_in(Mode::Incoming, fake);
+        let proxy = start_proxy_in(Mode::Incoming, fake, map.to_str().unwrap().to_owned());
 
         // A body line starting with a dot, which SMTP stuffs on the
         // wire and which must arrive unstuffed and unchanged. Ciphertext
@@ -2098,6 +2448,54 @@ z4kgkIr9mFRf1cyPyxaFkcBr7LOiGrzzkNxh5AutO3g=
         assert!(
             text.contains("\r\n.dotted line\r\n"),
             "dot-stuffing was not undone exactly once: {text:?}"
+        );
+    }
+
+    #[test]
+    fn incoming_mail_meets_the_allowlist_as_it_stands_for_each_message() {
+        let dir = tempfile::tempdir().unwrap();
+        let map = dir.path().join("sender_domains");
+        fs::write(&map, sender_domains::render(["other.example"])).unwrap();
+        let (fake, delivered) = fake_reinjection_listener();
+        let proxy = start_proxy_in(Mode::Incoming, fake, map.to_str().unwrap().to_owned());
+        let body = format!("From: <someone@peer.example>\n{}", pgp_mime("\n"));
+
+        let (verdict, stream) = submit_through_proxy(&proxy, &body);
+        assert!(verdict.starts_with(NOT_LISTED), "verdict was {verdict}");
+        let _ = stream.shutdown(Shutdown::Both);
+        let got = delivered.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(got.is_none(), "mail off the allowlist reached the queue");
+
+        // Rewritten as the sidecar rewrites it when the allowlist changes.
+        fs::write(
+            &map,
+            sender_domains::render(["other.example", "peer.example"]),
+        )
+        .unwrap();
+        let (verdict, stream) = submit_through_proxy(&proxy, &body);
+        assert!(verdict.starts_with("250"), "verdict was {verdict}");
+        let _ = stream.shutdown(Shutdown::Both);
+        let got = delivered.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(got.is_some(), "a listed peer's mail was not delivered");
+    }
+
+    #[test]
+    fn incoming_mail_waits_while_the_allowlist_cannot_be_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("never-written");
+        let (fake, delivered) = fake_reinjection_listener();
+        let proxy = start_proxy_in(Mode::Incoming, fake, missing.to_str().unwrap().to_owned());
+
+        let (verdict, stream) = submit_through_proxy(
+            &proxy,
+            &format!("From: <someone@peer.example>\n{}", pgp_mime("\n")),
+        );
+        assert!(verdict.starts_with(UNREADABLE), "verdict was {verdict}");
+        let _ = stream.shutdown(Shutdown::Both);
+        let got = delivered.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(
+            got.is_none(),
+            "mail reached the queue with no allowlist read"
         );
     }
 
