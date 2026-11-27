@@ -63,8 +63,9 @@ fn present(command: &str, flag: &str) -> bool {
 }
 
 /// Whether the test can run: the tools it names are present. Where
-/// NOOMBAT_REQUIRE_TYPST is set, as CI's typst job sets it after
-/// installing them, a missing one fails the test rather than skipping it.
+/// NOOMBAT_REQUIRE_TYPST is set, as CI's typst and integration jobs set it
+/// after installing them, a missing one fails the test rather than
+/// skipping it.
 fn tools_present(test: &str, tools: &[(&str, &str)]) -> bool {
     let missing: Vec<&str> = tools
         .iter()
@@ -77,9 +78,9 @@ fn tools_present(test: &str, tools: &[(&str, &str)]) -> bool {
     assert!(
         std::env::var_os("NOOMBAT_REQUIRE_TYPST").is_none(),
         "{missing:?} missing, but NOOMBAT_REQUIRE_TYPST is set: {test} did not run. \
-         The typst-injection job installs them before running it."
+         CI installs them before running it."
     );
-    eprintln!("SKIPPED {test}: {missing:?} missing. The typst-injection CI job runs it.");
+    eprintln!("SKIPPED {test}: {missing:?} missing. CI's integration and typst jobs run it.");
     false
 }
 

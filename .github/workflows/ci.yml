@@ -13,11 +13,13 @@
 # Postgres, Redis and Meilisearch from them. Leaving them out meant a
 # compose-only change ran neither, so the one gate written for that
 # drift never fired on the commits that cause it, and the pull request
-# went green having exercised nothing.
+# went green having exercised nothing. The Dockerfile is in the list for
+# the same reason: `integration` installs the Typst binary its typst
+# stage names.
 #
 # All jobs run on GitHub-hosted runners (`ubuntu-latest`). The
 # `integration` job additionally uses PostgreSQL, Redis and Meilisearch
-# service containers.
+# service containers, and installs Typst and pdftotext for the CV tests.
 #
 # Related workflows:
 #   ci-reuse.yml            REUSE licence compliance (unconditional).
@@ -55,6 +57,7 @@ on:
       - "tests/chat-interop/fixture-credential.sh"
       - "scripts/e2e-stack.sh"
       - "templates/**"
+      - "Dockerfile"
       - ".github/workflows/**"
   pull_request:
     branches: [main]
@@ -83,6 +86,7 @@ on:
       - "tests/chat-interop/fixture-credential.sh"
       - "scripts/e2e-stack.sh"
       - "templates/**"
+      - "Dockerfile"
       - ".github/workflows/**"
   workflow_dispatch:
     inputs:
@@ -429,10 +433,32 @@ jobs:
               --no-default-features --features postgres,rustls
       - name: Run migrations
         run: sqlx migrate run --source migrations
+      # The CV tests typeset real PDFs and read them back, so this job has
+      # the Typst the server image ships and pdftotext, installed as
+      # typst.yml installs them.
+      - name: Install the pinned typst binary
+        run: |
+          image=$(sed -n 's/^FROM \(ghcr\.io\/typst\/typst:[^ ]*\) AS typst$/\1/p' Dockerfile)
+          [ -n "$image" ] || { echo "no typst stage in Dockerfile" >&2; exit 1; }
+          cid=$(docker create "$image")
+          docker cp "$cid:/bin/typst" /usr/local/bin/typst
+          docker rm "$cid"
+          typst --version
+      - name: Install pdftotext
+        run: |
+          command -v pdftotext || {
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends poppler-utils
+          }
+          pdftotext -v
       # `--include-ignored` picks up the `#[sqlx::test]` tests that the
       # DB-less `test` job skips. Without it they would never run
-      # anywhere, and would rot unnoticed.
-      - run: cargo test --workspace --no-fail-fast -- --include-ignored
+      # anywhere, and would rot unnoticed. NOOMBAT_REQUIRE_TYPST makes a
+      # test that needs Typst fail rather than skip if the steps above
+      # did not leave it in place.
+      - env:
+          NOOMBAT_REQUIRE_TYPST: "1"
+        run: cargo test --workspace --no-fail-fast -- --include-ignored
       - name: Dump the service logs on failure
         if: failure()
         run: docker compose -f compose.yml -f compose.dev.yml logs --no-color db redis meilisearch

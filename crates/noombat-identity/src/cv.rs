@@ -511,10 +511,10 @@ mod tests {
     /// A compilation that outlives the deadline is killed, and the
     /// process really does go away.
     ///
-    /// Ignored by default because it needs the `typst` binary, which is
-    /// absent from CI and from the build image;
-    /// `scripts/check-typst-injection.sh` is where the compiler-backed
-    /// checks run. Kept here rather than there because it is about this
+    /// Ignored by default because it needs the `typst` binary, which the
+    /// build image lacks; CI's integration and typst-injection jobs install
+    /// it and run this. Kept here rather than in
+    /// `scripts/check-typst-injection.sh` because it is about this
     /// function's behaviour, not about generated markup.
     ///
     /// The assertion is deliberately not "the call returned quickly". A
@@ -523,11 +523,10 @@ mod tests {
     #[ignore = "requires the typst binary; run with --include-ignored"]
     #[tokio::test]
     async fn a_slow_compile_is_killed_not_merely_abandoned() {
-        // `--include-ignored` runs this everywhere, including the
-        // integration job and the build image, neither of which has
-        // typst. Skipping is the only alternative to failing there, so
-        // it is skipped loudly and the `typst-injection` CI job installs
-        // the binary and runs it for real.
+        // `--include-ignored` runs this everywhere, including the build
+        // image, which has no typst. Skipping is the only alternative to
+        // failing there, so it is skipped loudly, and CI's integration and
+        // typst-injection jobs install the binary and run it for real.
         //
         // Where the binary is supposed to be present, a skip is a failure
         // instead, which is what stops this becoming an assertion that runs
@@ -535,10 +534,10 @@ mod tests {
         // somewhere off PATH, or the job could be dropped, and either way
         // every run would stay green while nothing measured the timeout.
         //
-        // Keyed on NOOMBAT_REQUIRE_TYPST rather than on CI, because CI is
-        // set in the integration job too, and that job legitimately has no
-        // typst. Only the job that installs the binary asks to be held to
-        // it. The interop suites apply the same rule to their own skips.
+        // Keyed on NOOMBAT_REQUIRE_TYPST rather than on CI, because a CI job
+        // may legitimately have no typst. Only the jobs that install the
+        // binary ask to be held to it. The interop suites apply the same
+        // rule to their own skips.
         if std::process::Command::new("typst")
             .arg("--version")
             .output()
@@ -547,12 +546,12 @@ mod tests {
             assert!(
                 std::env::var_os("NOOMBAT_REQUIRE_TYPST").is_none(),
                 "no typst on PATH, but NOOMBAT_REQUIRE_TYPST is set: this assertion did not \
-                 run. The typst-injection job installs the binary before running it; if that \
-                 step moved or was dropped, the timeout is unmeasured rather than measured."
+                 run. CI installs the binary before running it; if that step moved or was \
+                 dropped, the timeout is unmeasured rather than measured."
             );
             eprintln!(
                 "SKIPPED a_slow_compile_is_killed_not_merely_abandoned: no typst on PATH. \
-                 The typst-injection CI job is where this runs."
+                 CI's integration and typst-injection jobs run it."
             );
             return;
         }

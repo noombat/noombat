@@ -17,16 +17,22 @@
 //! and a test that only compared status codes would keep passing if the
 //! path were renamed out from under it.
 //!
-//! Only denials are driven end to end. A permitted request would reach
-//! `generate_cv_pdf`, which shells out to the `typst` CLI, and typst is
-//! not installed on the CI runners.
+//! Permitted downloads are driven end to end too, through the `typst` CLI
+//! and back out with `pdftotext`, which CI's integration job installs.
+//! Without them `a_public_cv_downloads_as_the_owners_pdf` skips and the
+//! known-defect test, which cannot skip, fails.
+
+use std::io::Write;
+use std::path::Path;
+use std::process::{Command, Stdio};
+use std::sync::Once;
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use noombat_api::build_router;
 use noombat_api::rate_limit::FallbackRateLimiter;
 use noombat_api::state::AppState;
-use noombat_core::privacy::{ActorPrivacy, CvDownload};
+use noombat_core::privacy::{ActorPrivacy, CvDownload, SectionVisibility};
 use noombat_federation::nodeinfo::NodeInfoFeatures;
 use sqlx::PgPool;
 use tower::ServiceExt;
@@ -40,6 +46,7 @@ const OWNER: &str = "owner";
 /// `redis: None` sends the rate limiter to its in-process fallback, and
 /// the ceilings are high because throttling is not what these probe.
 fn test_state(pool: PgPool) -> AppState {
+    at_the_repository_root();
     AppState {
         pool,
         domain: DOMAIN.to_owned(),
@@ -77,18 +84,19 @@ fn test_state(pool: PgPool) -> AppState {
     }
 }
 
-async fn insert_actor(pool: &PgPool, username: &str, cv_download: CvDownload) {
+async fn insert_actor(pool: &PgPool, username: &str, cv_download: CvDownload) -> Uuid {
     let privacy = ActorPrivacy {
         cv_download,
         ..ActorPrivacy::default()
     };
+    let id = Uuid::new_v4();
 
     sqlx::query(
         r#"INSERT INTO actors
                (id, actor_type, ap_id, username, domain, public_key_pem, is_local, actor_privacy)
            VALUES ($1, 'individual', $2, $3, $4, 'PEM', TRUE, $5)"#,
     )
-    .bind(Uuid::new_v4())
+    .bind(id)
     .bind(format!("https://{DOMAIN}/users/{username}"))
     .bind(username)
     .bind(DOMAIN)
@@ -96,6 +104,7 @@ async fn insert_actor(pool: &PgPool, username: &str, cv_download: CvDownload) {
     .execute(pool)
     .await
     .expect("actor fixture inserted");
+    id
 }
 
 /// Anonymous `GET /users/{username}/cv` through the whole stack.
@@ -153,5 +162,187 @@ async fn a_refused_cv_looks_exactly_like_a_missing_one(pool: PgPool) {
         refused_body.replace(OWNER, "_"),
         missing_body.replace("nobody", "_"),
         "the two responses must differ only in the echoed username"
+    );
+}
+
+/// The tools a typeset CV needs that are not on PATH.
+fn missing_tools() -> Vec<&'static str> {
+    [("typst", "--version"), ("pdftotext", "-v")]
+        .into_iter()
+        .filter(|(command, flag)| Command::new(command).arg(flag).output().is_err())
+        .map(|(command, _)| command)
+        .collect()
+}
+
+/// Whether `test` can run, or skips: where NOOMBAT_REQUIRE_TYPST is set,
+/// as CI sets it after installing the tools, a missing one fails it.
+fn tools_present(test: &str) -> bool {
+    let missing = missing_tools();
+    if missing.is_empty() {
+        return true;
+    }
+    assert!(
+        std::env::var_os("NOOMBAT_REQUIRE_TYPST").is_none(),
+        "{missing:?} missing, but NOOMBAT_REQUIRE_TYPST is set: {test} did not run"
+    );
+    eprintln!("SKIPPED {test}: {missing:?} missing. CI's integration job runs it.");
+    false
+}
+
+/// The route reads its Typst templates from `templates/` in the working
+/// directory, which the image sets to the folder holding them. A test
+/// binary starts in its crate's folder, so every router built here moves
+/// the binary to the repository root first, once, and all of them see the
+/// same directory whichever test runs first.
+fn at_the_repository_root() {
+    static MOVED: Once = Once::new();
+    MOVED.call_once(|| {
+        std::env::set_current_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/../.."))
+            .expect("the repository root");
+    });
+}
+
+/// Anonymous `GET /users/{username}/cv`: the status, the content type and
+/// the bytes.
+async fn download_cv(pool: PgPool, username: &str) -> (StatusCode, Option<String>, Vec<u8>) {
+    let request = Request::builder()
+        .uri(format!("/users/{username}/cv"))
+        .body(Body::empty())
+        .expect("request construction");
+    let response = build_router(test_state(pool))
+        .oneshot(request)
+        .await
+        .expect("the router is infallible");
+    let status = response.status();
+    let content_type = response
+        .headers()
+        .get("content-type")
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_owned);
+    let body = axum::body::to_bytes(response.into_body(), 16 * 1024 * 1024)
+        .await
+        .expect("body within limit");
+    (status, content_type, body.to_vec())
+}
+
+/// Why `owner`'s CV could not be typeset, asked of `generate_cv_pdf`
+/// directly: the route's own answer to a failure says only that one
+/// happened.
+async fn why_no_cv(pool: &PgPool, owner: Uuid) -> String {
+    let templates = concat!(env!("CARGO_MANIFEST_DIR"), "/../../templates");
+    let typeset = noombat_identity::cv::generate_cv_pdf(
+        pool,
+        owner,
+        &SectionVisibility::Public,
+        Path::new(templates),
+        "default",
+        "apa",
+    )
+    .await;
+    match typeset {
+        Ok(_) => "it typesets when asked directly, so the route refused it".to_owned(),
+        Err(error) => error.to_string(),
+    }
+}
+
+/// A PDF's text as `pdftotext` reads it.
+fn text_of(pdf: &[u8]) -> String {
+    let mut child = Command::new("pdftotext")
+        .args(["-", "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("pdftotext runs");
+    child
+        .stdin
+        .take()
+        .expect("pdftotext's stdin")
+        .write_all(pdf)
+        .expect("the PDF reaches pdftotext");
+    let output = child.wait_with_output().expect("pdftotext finishes");
+    assert!(output.status.success(), "pdftotext failed on the CV");
+    String::from_utf8_lossy(&output.stdout).into_owned()
+}
+
+/// A permitted download is the owner's CV, typeset: the path every
+/// refusal above stops short of.
+#[ignore = "requires a database, typst and pdftotext; run with --include-ignored"]
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_public_cv_downloads_as_the_owners_pdf(pool: PgPool) {
+    if !tools_present("a_public_cv_downloads_as_the_owners_pdf") {
+        return;
+    }
+    let owner = insert_actor(&pool, OWNER, CvDownload::Public).await;
+
+    let (status, content_type, pdf) = download_cv(pool.clone(), OWNER).await;
+
+    if status != StatusCode::OK {
+        panic!(
+            "the CV did not download ({status}): {}",
+            why_no_cv(&pool, owner).await
+        );
+    }
+    assert_eq!(content_type.as_deref(), Some("application/pdf"));
+    assert!(
+        text_of(&pdf).contains(OWNER),
+        "the PDF must be the owner's CV"
+    );
+}
+
+// Each link is printed as its URL; the host is the part that tells the
+// tiers apart.
+const PUBLIC_HOST: &str = "public.owner.example";
+const RESTRICTED_HOSTS: [&str; 3] = [
+    "followers.owner.example",
+    "connections.owner.example",
+    "private.owner.example",
+];
+
+// Known defect: the CV lists every verified link whatever its visibility;
+// remove `should_panic` once fixed.
+#[ignore = "requires a database, typst and pdftotext; run with --include-ignored"]
+#[sqlx::test(migrations = "../../migrations")]
+#[should_panic(
+    expected = "known defect: a CV downloaded anonymously lists links its owner restricted"
+)]
+async fn a_cv_downloaded_anonymously_lists_only_public_links(pool: PgPool) {
+    let missing = missing_tools();
+    assert!(
+        missing.is_empty(),
+        "{missing:?} missing: this test reads a typeset CV"
+    );
+    let owner = insert_actor(&pool, OWNER, CvDownload::Public).await;
+    let tiers = ["followers", "connections", "private"];
+    for (host, visibility) in
+        std::iter::once((PUBLIC_HOST, "public")).chain(RESTRICTED_HOSTS.into_iter().zip(tiers))
+    {
+        sqlx::query(
+            "INSERT INTO verified_links (actor_id, url, verified_at, visibility) \
+             VALUES ($1, $2, now(), $3)",
+        )
+        .bind(owner)
+        .bind(format!("https://{host}/"))
+        .bind(visibility)
+        .execute(&pool)
+        .await
+        .expect("link fixture");
+    }
+
+    let (status, _, pdf) = download_cv(pool.clone(), OWNER).await;
+    if status != StatusCode::OK {
+        panic!(
+            "the CV did not download ({status}): {}",
+            why_no_cv(&pool, owner).await
+        );
+    }
+    let text = text_of(&pdf);
+
+    assert!(
+        text.contains(PUBLIC_HOST),
+        "the CV must list the public link, or the others' absence proves nothing: {text}"
+    );
+    assert!(
+        !RESTRICTED_HOSTS.iter().any(|host| text.contains(host)),
+        "known defect: a CV downloaded anonymously lists links its owner restricted"
     );
 }

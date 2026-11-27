@@ -76,8 +76,8 @@ jobs:
       - name: "Assert hostile CV markup compiles to inert text"
         run: scripts/check-typst-injection.sh
       # The compile bounds need typst on PATH inside the test process,
-      # which the script's container cannot provide. This is the only
-      # job where that test actually runs: everywhere else it skips.
+      # which the script's container cannot provide. CI's integration job
+      # installs it the same way and runs the test too.
       - name: Install the pinned typst binary
         id: typst
         if: ${{ !cancelled() }}
@@ -91,11 +91,10 @@ jobs:
           docker rm "$cid"
           typst --version
       # The test skips itself when typst is absent, because
-      # `--include-ignored` also runs it in the integration job and in the
-      # build image, neither of which has the binary. This is the one job
-      # that installs it, so this is the one job that refuses the skip:
-      # without the variable, a broken install step above would leave the
-      # timeout unmeasured and the job green.
+      # `--include-ignored` also runs it in the build image, which has no
+      # binary. This job and the integration job install it, so both
+      # refuse the skip: without the variable, a broken install step above
+      # would leave the timeout unmeasured and the job green.
       - name: "Assert a slow compilation is killed, not abandoned"
         if: ${{ !cancelled() && steps.typst.outcome == 'success' }}
         env:

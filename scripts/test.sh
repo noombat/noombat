@@ -61,7 +61,8 @@ step "Running tests (cargo test)"
 # PostgreSQL instance. To run them too, start a database and Meilisearch
 # (the search test in crates/noombat-api/tests/suspended_sessions.rs fails
 # without it), point DATABASE_URL, MEILI_URL and MEILI_KEY at them, apply
-# migrations, then:
+# migrations, put typst and pdftotext on PATH (the CV tests typeset and read
+# PDFs; the known-defect one fails without them), then:
 #     cargo test --workspace -- --include-ignored
 run cargo test --workspace --no-fail-fast
 
