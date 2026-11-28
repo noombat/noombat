@@ -232,8 +232,6 @@ async fn login(
         noombat_identity::session::SessionContext::sign_in(),
     )
     .await?;
-    let tokens =
-        noombat_identity::session::keep_only_if_admitted(&state.pool, actor_id, tokens).await?;
 
     // Fetch the encrypted credential blob, and the setup it belongs to,
     // which a write of it must name.

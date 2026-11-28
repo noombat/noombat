@@ -4,7 +4,9 @@
 //!
 //! Resolves the authenticated viewer from the request (a JWT session
 //! token, carried either as a bearer header or as the session cookie)
-//! and inserts it as a request extension for downstream handlers.
+//! and inserts it as a request extension for downstream handlers. A
+//! database error while resolving the viewer answers 503 rather than
+//! serving the request as anonymous.
 //!
 //! Authorisation is **not** performed here, with one exception: a viewer
 //! whose account may not sign in, suspended or awaiting admission, is
@@ -23,6 +25,7 @@ use axum::extract::State;
 use axum::http::{HeaderName, HeaderValue, Request, header, header::AUTHORIZATION};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
+use noombat_core::error::NoombatError;
 use tower_http::set_header::SetResponseHeaderLayer;
 use tracing::{debug, error};
 
@@ -98,26 +101,40 @@ pub async fn authentication(
     // stops satisfying `Service`.
     let token = bearer_or_cookie_token(&request).map(|(token, cookie)| (token.to_owned(), cookie));
 
-    if let Some((token, from_cookie)) = token
-        && let Some((viewer, session_id)) = resolve_viewer(&state, &token).await
-    {
-        // Reads go on while the token lasts, so the pages telling the
-        // member why still render.
-        if !viewer.is_active() && (acts_as_viewer(&request) || administers(&request)) {
-            debug!(username = %viewer.username, "write refused: the account may not sign in");
-            return crate::error::ApiError(noombat_core::error::NoombatError::Forbidden)
-                .into_response();
-        }
-        debug!(username = %viewer.username, "viewer resolved");
-        if from_cookie {
-            request
-                .extensions_mut()
-                .insert(crate::csrf::CookieSession { session_id });
-        }
-        request.extensions_mut().insert(viewer);
+    let resolved = match &token {
+        Some((token, _)) => resolve_viewer(&state, token).await,
+        None => Resolution::Unusable,
+    };
+    let (viewer, session_id) = match resolved {
+        Resolution::Resolved(viewer, session_id) => (viewer, session_id),
+        Resolution::Unavailable => return unavailable(),
+        Resolution::Unusable => return next.run(request).await,
+    };
+    let from_cookie = token.is_some_and(|(_, cookie)| cookie);
+
+    // Reads go on while the token lasts for an account that may not sign
+    // in, so the pages telling the member why still render.
+    if !viewer.is_active() && (acts_as_viewer(&request) || administers(&request)) {
+        debug!(username = %viewer.username, "write refused: the account may not sign in");
+        return crate::error::ApiError(NoombatError::Forbidden).into_response();
     }
+    debug!(username = %viewer.username, "viewer resolved");
+    if from_cookie {
+        request
+            .extensions_mut()
+            .insert(crate::csrf::CookieSession { session_id });
+    }
+    request.extensions_mut().insert(viewer);
 
     next.run(request).await
+}
+
+/// The answer to a request whose session could not be read.
+fn unavailable() -> Response {
+    crate::error::ApiError(NoombatError::ServiceUnavailable(
+        "sessions cannot be read just now; try again shortly".into(),
+    ))
+    .into_response()
 }
 
 /// Whether the request is a write that may act as the signed-in account:
@@ -184,20 +201,37 @@ fn bearer_or_cookie_token(request: &Request<Body>) -> Option<(&str, bool)> {
         .or(token_from_cookie.map(|token| (token, true)))
 }
 
+/// What an access token comes to.
+enum Resolution {
+    /// The viewer, and the session the token was issued with when it names
+    /// one.
+    Resolved(Viewer, Option<uuid::Uuid>),
+    /// Not a valid token, or one whose actor no longer exists.
+    Unusable,
+    /// The database could not say.
+    Unavailable,
+}
+
 /// Turn a session token into the viewer it names, and the session it was
 /// issued with when it names one.
 ///
 /// A valid token whose actor no longer exists resolves to nothing, so a
 /// session outlives its account by one request at most.
-async fn resolve_viewer(state: &AppState, token: &str) -> Option<(Viewer, Option<uuid::Uuid>)> {
+async fn resolve_viewer(state: &AppState, token: &str) -> Resolution {
     // A JWT session token is the only thing that identifies a caller.
-    let session_config = state.session_config.as_ref()?;
-    let claims = noombat_identity::session::verify_access_token(token, session_config).ok()?;
-    let actor_id = uuid::Uuid::parse_str(&claims.sub).ok()?;
+    let Some(session_config) = state.session_config.as_ref() else {
+        return Resolution::Unusable;
+    };
+    let Ok(claims) = noombat_identity::session::verify_access_token(token, session_config) else {
+        return Resolution::Unusable;
+    };
+    let Ok(actor_id) = uuid::Uuid::parse_str(&claims.sub) else {
+        return Resolution::Unusable;
+    };
 
     // One indexed lookup, on the id rather than the username, because
     // the id is what the token asserts and a username can be reissued.
-    let (instance_role, actor_status) = sqlx::query_as::<
+    let found = sqlx::query_as::<
         _,
         (
             noombat_core::actor::InstanceRole,
@@ -208,14 +242,21 @@ async fn resolve_viewer(state: &AppState, token: &str) -> Option<(Viewer, Option
     )
     .bind(actor_id)
     .fetch_optional(&state.pool)
-    .await
-    .ok()??;
+    .await;
+    let (instance_role, actor_status) = match found {
+        Ok(Some(row)) => row,
+        Ok(None) => return Resolution::Unusable,
+        Err(e) => {
+            error!(error = %e, "viewer resolution failed");
+            return Resolution::Unavailable;
+        }
+    };
 
     let session_id = claims
         .sid
         .as_deref()
         .and_then(|sid| uuid::Uuid::parse_str(sid).ok());
-    Some((
+    Resolution::Resolved(
         Viewer {
             actor_id,
             username: claims.username,
@@ -223,7 +264,7 @@ async fn resolve_viewer(state: &AppState, token: &str) -> Option<(Viewer, Option
             actor_status,
         },
         session_id,
-    ))
+    )
 }
 
 // ..... Response security headers .....

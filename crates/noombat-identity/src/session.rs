@@ -4,16 +4,39 @@
 //! refresh-token lifecycle.
 //!
 //! Access tokens are short-lived JWTs (HS256) verified statelessly by
-//! the middleware. Refresh tokens are opaque random strings persisted
-//! in the `sessions` table, enabling explicit revocation.
+//! the middleware. Refresh tokens are opaque random strings, of which
+//! the `sessions` table keeps only the hex SHA-256, enabling explicit
+//! revocation.
+//!
+//! Every issuing transaction admits the account before it writes a row: a
+//! sign-in takes the actor row's lock through its `UPDATE`, a rotation
+//! through `FOR SHARE`. A suspension sets the status and then revokes in
+//! one transaction, so it either waits for an issuance and then revokes
+//! its row, or the issuance sees the new status and stores nothing.
 
-use chrono::{TimeDelta, Utc};
+use chrono::{DateTime, TimeDelta, Utc};
 use jsonwebtoken::{DecodingKey, EncodingKey, Header, Validation, decode, encode};
 use noombat_core::actor::InstanceRole;
 use noombat_core::error::{NoombatError, Result};
 use serde::{Deserialize, Serialize};
-use sqlx::PgPool;
+use sqlx::{PgConnection, PgPool};
 use uuid::Uuid;
+
+/// How long past its `exp` an access token still verifies, allowing for
+/// clocks that disagree.
+pub const ACCESS_TOKEN_LEEWAY_SECS: u64 = 60;
+
+/// The accounts that may hold a session.
+macro_rules! admitted {
+    ($alias:literal) => {
+        concat!(
+            $alias,
+            ".is_local AND ",
+            $alias,
+            ".actor_status IN ('active', 'silenced')"
+        )
+    };
+}
 
 /// Claims encoded in the JWT access token.
 #[derive(Debug, Serialize, Deserialize)]
@@ -55,6 +78,9 @@ pub struct SessionTokens {
     /// the sign-in answer.
     #[serde(skip)]
     pub csrf_token: String,
+    /// The row the access token names.
+    #[serde(skip)]
+    pub session_id: Uuid,
 }
 
 /// Configuration for session token lifetimes.
@@ -146,7 +172,9 @@ impl<'a> SessionContext<'a> {
     }
 }
 
-/// Issue a new access/refresh token pair for the given actor.
+/// Issue a new access/refresh token pair for the given actor, in one
+/// transaction that admits the account before it writes the row.
+/// `Forbidden`, with nothing stored, for an account that may not sign in.
 pub async fn create_session(
     pool: &PgPool,
     config: &SessionConfig,
@@ -155,30 +183,64 @@ pub async fn create_session(
     role: InstanceRole,
     context: SessionContext<'_>,
 ) -> Result<SessionTokens> {
-    let now = Utc::now();
-    let access_exp = now + TimeDelta::seconds(config.access_ttl_secs);
-    let refresh_exp = now + TimeDelta::seconds(config.refresh_ttl_secs);
+    let mut tx = pool.begin().await?;
+    admit(&mut tx, actor_id, &context).await?;
+    let tokens = insert(&mut tx, config, actor_id, username, role, &context).await?;
+    tx.commit().await?;
+    Ok(tokens)
+}
 
-    let role_str = match role {
-        InstanceRole::User => "user",
-        InstanceRole::Moderator => "moderator",
-        InstanceRole::Admin => "admin",
+/// `Forbidden` unless the account may hold the session `context`
+/// describes, holding the actor row's lock until the transaction ends. It
+/// comes before any write to `sessions`, so the lock order is always
+/// actors, then sessions, as the suspension's.
+async fn admit(
+    conn: &mut PgConnection,
+    actor_id: Uuid,
+    context: &SessionContext<'_>,
+) -> Result<()> {
+    let admitted = match context.origin {
+        // The UPDATE takes the row lock: two sign-ins that each held
+        // FOR SHARE and then updated the row would deadlock.
+        SessionOrigin::SignIn => sqlx::query_scalar::<_, Uuid>(concat!(
+            "UPDATE actors a SET last_sign_in_at = now() WHERE a.id = $1 AND ",
+            admitted!("a"),
+            " RETURNING a.id"
+        ))
+        .bind(actor_id)
+        .fetch_optional(&mut *conn)
+        .await?
+        .is_some(),
+        SessionOrigin::Refresh => sqlx::query_scalar::<_, Uuid>(concat!(
+            "SELECT a.id FROM actors a WHERE a.id = $1 AND ",
+            admitted!("a"),
+            " FOR SHARE"
+        ))
+        .bind(actor_id)
+        .fetch_optional(&mut *conn)
+        .await?
+        .is_some(),
     };
+    if admitted {
+        Ok(())
+    } else {
+        Err(NoombatError::Forbidden)
+    }
+}
 
+/// Write a new row for an admitted account, on `conn`.
+async fn insert(
+    conn: &mut PgConnection,
+    config: &SessionConfig,
+    actor_id: Uuid,
+    username: &str,
+    role: InstanceRole,
+    context: &SessionContext<'_>,
+) -> Result<SessionTokens> {
+    let now = Utc::now();
     // The row's id is made here so the access token can name it.
     let session_id = Uuid::new_v4();
-    let claims = AccessClaims {
-        sub: actor_id.to_string(),
-        username: username.to_owned(),
-        role: role_str.to_owned(),
-        aud: config.domain.clone(),
-        iat: now.timestamp(),
-        exp: access_exp.timestamp(),
-        sid: Some(session_id.to_string()),
-    };
-
-    let access_token = encode_access_token(&claims, config)?;
-
+    let access_token = mint_access_token(config, actor_id, username, role, session_id, now)?;
     let refresh_token = random_token();
     let csrf_token = context.csrf_token.map_or_else(random_token, str::to_owned);
 
@@ -189,20 +251,13 @@ pub async fn create_session(
     )
     .bind(session_id)
     .bind(actor_id)
-    .bind(&refresh_token)
+    .bind(crate::email::hash_token(&refresh_token))
     .bind(context.user_agent)
     .bind(context.ip_addr)
-    .bind(refresh_exp)
+    .bind(now + TimeDelta::seconds(config.refresh_ttl_secs))
     .bind(&csrf_token)
-    .execute(pool)
+    .execute(&mut *conn)
     .await?;
-
-    if context.origin == SessionOrigin::SignIn {
-        sqlx::query("UPDATE actors SET last_sign_in_at = now() WHERE id = $1")
-            .bind(actor_id)
-            .execute(pool)
-            .await?;
-    }
 
     Ok(SessionTokens {
         access_token,
@@ -211,7 +266,36 @@ pub async fn create_session(
         actor_id,
         username: username.to_owned(),
         csrf_token,
+        session_id,
     })
+}
+
+/// An access token for `session_id`, lasting `access_ttl_secs` from `now`.
+fn mint_access_token(
+    config: &SessionConfig,
+    actor_id: Uuid,
+    username: &str,
+    role: InstanceRole,
+    session_id: Uuid,
+    now: DateTime<Utc>,
+) -> Result<String> {
+    let role = match role {
+        InstanceRole::User => "user",
+        InstanceRole::Moderator => "moderator",
+        InstanceRole::Admin => "admin",
+    };
+    encode_access_token(
+        &AccessClaims {
+            sub: actor_id.to_string(),
+            username: username.to_owned(),
+            role: role.to_owned(),
+            aud: config.domain.clone(),
+            iat: now.timestamp(),
+            exp: (now + TimeDelta::seconds(config.access_ttl_secs)).timestamp(),
+            sid: Some(session_id.to_string()),
+        },
+        config,
+    )
 }
 
 /// The CSRF token of the session an access token names, while that session
@@ -244,6 +328,7 @@ pub fn verify_access_token(token: &str, config: &SessionConfig) -> Result<Access
     let mut validation = Validation::default();
     validation.set_required_spec_claims(&["sub", "exp", "iat", "aud"]);
     validation.set_audience(&[&config.domain]);
+    validation.leeway = ACCESS_TOKEN_LEEWAY_SECS;
 
     // An empty secret is no key: nothing verifies against it.
     let key = DecodingKey::from_secret(config.jwt_secret.as_bytes())
@@ -254,75 +339,48 @@ pub fn verify_access_token(token: &str, config: &SessionConfig) -> Result<Access
     Ok(data.claims)
 }
 
-/// Refresh an expired access token using a valid refresh token.
-///
-/// Returns a new access/refresh token pair. The old refresh token is
-/// revoked (single-use rotation).
+/// Rotate a session through the API: a new access/refresh token pair, and
+/// the old refresh token revoked, once. One transaction finds the row,
+/// admits the account, revokes the row and inserts a successor with the
+/// same CSRF token; a second use of the token finds it revoked and mints
+/// nothing.
 pub async fn refresh_session(
     pool: &PgPool,
     config: &SessionConfig,
     old_refresh_token: &str,
 ) -> Result<SessionTokens> {
-    // Find the session and verify it is not revoked or expired, and that
-    // its account may still sign in, as login requires.
-    let row = sqlx::query_as::<_, (Uuid, Uuid, String, InstanceRole, String)>(
-        r#"SELECT s.id, s.actor_id, a.username, a.instance_role, s.csrf_token
-           FROM sessions s
-           JOIN actors a ON a.id = s.actor_id
-           WHERE s.refresh_token = $1
-             AND s.revoked_at IS NULL
-             AND s.expires_at > now()
-             AND a.actor_status IN ('active', 'silenced')"#,
-    )
-    .bind(old_refresh_token)
-    .fetch_optional(pool)
+    let mut tx = pool.begin().await?;
+    let row = sqlx::query_as::<_, (Uuid, Uuid, String, InstanceRole, String)>(concat!(
+        "SELECT s.id, s.actor_id, a.username, a.instance_role, s.csrf_token \
+         FROM sessions s JOIN actors a ON a.id = s.actor_id \
+         WHERE s.refresh_token = $1 AND s.revoked_at IS NULL AND s.expires_at > now() AND ",
+        admitted!("a")
+    ))
+    .bind(crate::email::hash_token(old_refresh_token))
+    .fetch_optional(&mut *tx)
     .await?
     .ok_or(NoombatError::Forbidden)?;
-
     let (session_id, actor_id, username, role, csrf_token) = row;
 
-    // Revoke the old refresh token (rotation), once: a second use of it
-    // finds it revoked and mints nothing.
-    let rotated =
+    let context = SessionContext::refresh(&csrf_token);
+    admit(&mut tx, actor_id, &context).await?;
+    let revoked =
         sqlx::query("UPDATE sessions SET revoked_at = now() WHERE id = $1 AND revoked_at IS NULL")
             .bind(session_id)
-            .execute(pool)
+            .execute(&mut *tx)
             .await?;
-    if rotated.rows_affected() == 0 {
+    if revoked.rows_affected() == 0 {
         return Err(NoombatError::Forbidden);
     }
-
-    let tokens = create_session(
-        pool,
-        config,
-        actor_id,
-        &username,
-        role,
-        SessionContext::refresh(&csrf_token),
-    )
-    .await?;
-    keep_only_if_admitted(pool, actor_id, tokens).await
-}
-
-/// `tokens`, unless the account was suspended while they were made: a
-/// suspension sets the status before it revokes, so a session made after
-/// its revocation is found here, and revoked.
-pub async fn keep_only_if_admitted(
-    pool: &PgPool,
-    actor_id: Uuid,
-    tokens: SessionTokens,
-) -> Result<SessionTokens> {
-    if crate::login::may_sign_in(pool, actor_id).await.is_err() {
-        revoke_session(pool, &tokens.refresh_token).await?;
-        return Err(NoombatError::Forbidden);
-    }
+    let tokens = insert(&mut tx, config, actor_id, &username, role, &context).await?;
+    tx.commit().await?;
     Ok(tokens)
 }
 
 /// Revoke a session (logout).
 pub async fn revoke_session(pool: &PgPool, refresh_token: &str) -> Result<()> {
     sqlx::query("UPDATE sessions SET revoked_at = now() WHERE refresh_token = $1")
-        .bind(refresh_token)
+        .bind(crate::email::hash_token(refresh_token))
         .execute(pool)
         .await?;
     Ok(())
@@ -534,5 +592,183 @@ mod tests {
                 .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
         );
         assert!(token.len() >= 40); // 32 bytes → ~43 base64url chars
+    }
+
+    // ..... Leeway .....
+
+    fn claims_expiring(config: &SessionConfig, secs_ago: i64) -> AccessClaims {
+        let now = Utc::now();
+        AccessClaims {
+            sub: Uuid::new_v4().to_string(),
+            username: "alice".to_owned(),
+            role: "user".to_owned(),
+            aud: config.domain.clone(),
+            iat: (now - TimeDelta::seconds(secs_ago + 60)).timestamp(),
+            exp: (now - TimeDelta::seconds(secs_ago)).timestamp(),
+            sid: Some(Uuid::new_v4().to_string()),
+        }
+    }
+
+    #[test]
+    fn the_leeway_is_the_published_constant() {
+        let config = test_config();
+        let leeway = i64::try_from(ACCESS_TOKEN_LEEWAY_SECS).unwrap();
+        let within = encode_access_token(&claims_expiring(&config, leeway - 5), &config).unwrap();
+        let past = encode_access_token(&claims_expiring(&config, leeway + 5), &config).unwrap();
+        assert!(
+            verify_access_token(&within, &config).is_ok(),
+            "a token {} s past its expiry is within the leeway",
+            leeway - 5
+        );
+        assert!(
+            verify_access_token(&past, &config).is_err(),
+            "a token {} s past its expiry is beyond the leeway",
+            leeway + 5
+        );
+    }
+
+    // ..... The session store .....
+
+    async fn insert_actor(pool: &PgPool, username: &str, status: &str) -> Uuid {
+        let id = Uuid::new_v4();
+        sqlx::query(
+            "INSERT INTO actors \
+                 (id, actor_type, ap_id, username, domain, public_key_pem, is_local, actor_status) \
+             VALUES ($1, 'individual', $2, $3, 'local.test', 'PEM', TRUE, $4)",
+        )
+        .bind(id)
+        .bind(format!("https://local.test/users/{username}"))
+        .bind(username)
+        .bind(status)
+        .execute(pool)
+        .await
+        .expect("actor fixture");
+        id
+    }
+
+    async fn sign_in(pool: &PgPool, config: &SessionConfig, actor: Uuid) -> SessionTokens {
+        create_session(
+            pool,
+            config,
+            actor,
+            "member",
+            InstanceRole::User,
+            SessionContext::sign_in(),
+        )
+        .await
+        .expect("signed in")
+    }
+
+    /// Rows of `actor`'s sessions, and how many are not revoked.
+    async fn rows(pool: &PgPool, actor: Uuid) -> (i64, i64) {
+        sqlx::query_as(
+            "SELECT COUNT(*), COUNT(*) FILTER (WHERE revoked_at IS NULL) \
+             FROM sessions WHERE actor_id = $1",
+        )
+        .bind(actor)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+    }
+
+    #[ignore = "requires a database; run with --include-ignored"]
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn the_stored_refresh_token_is_its_digest(pool: PgPool) {
+        let config = test_config();
+        let alice = insert_actor(&pool, "alice", "active").await;
+        let tokens = sign_in(&pool, &config, alice).await;
+
+        let stored: String = sqlx::query_scalar("SELECT refresh_token FROM sessions WHERE id = $1")
+            .bind(tokens.session_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_ne!(stored, tokens.refresh_token, "stored in the clear");
+        assert_eq!(stored, crate::email::hash_token(&tokens.refresh_token));
+
+        refresh_session(&pool, &config, &tokens.refresh_token)
+            .await
+            .expect("the token refreshes");
+    }
+
+    #[ignore = "requires a database; run with --include-ignored"]
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn an_account_that_may_not_sign_in_gets_no_session(pool: PgPool) {
+        let config = test_config();
+        for status in ["suspended", "pending"] {
+            let actor = insert_actor(&pool, status, status).await;
+            let made = create_session(
+                &pool,
+                &config,
+                actor,
+                status,
+                InstanceRole::User,
+                SessionContext::sign_in(),
+            )
+            .await;
+            assert!(
+                matches!(made, Err(NoombatError::Forbidden)),
+                "{status}: {made:?}"
+            );
+            assert_eq!(rows(&pool, actor).await, (0, 0), "{status}: nothing stored");
+        }
+        let quiet = insert_actor(&pool, "quiet", "silenced").await;
+        sign_in(&pool, &config, quiet).await;
+    }
+
+    /// A sign-in that reaches the account while a suspension holds it is
+    /// refused once the suspension commits, and stores nothing.
+    #[ignore = "requires a database; run with --include-ignored"]
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn a_sign_in_waiting_on_a_suspension_is_refused(pool: PgPool) {
+        let config = test_config();
+        let alice = insert_actor(&pool, "alice", "active").await;
+
+        let mut suspension = pool.begin().await.unwrap();
+        sqlx::query("SELECT 1 FROM actors WHERE id = $1 FOR UPDATE")
+            .bind(alice)
+            .execute(&mut *suspension)
+            .await
+            .unwrap();
+        let waiting = {
+            let pool = pool.clone();
+            let config = config.clone();
+            tokio::spawn(async move {
+                create_session(
+                    &pool,
+                    &config,
+                    alice,
+                    "alice",
+                    InstanceRole::User,
+                    SessionContext::sign_in(),
+                )
+                .await
+            })
+        };
+        let mut blocked = false;
+        for _ in 0..100 {
+            blocked = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM pg_stat_activity \
+                 WHERE datname = current_database() AND wait_event_type = 'Lock')",
+            )
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            if blocked {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        assert!(blocked, "the sign-in never waited on the suspension's lock");
+        sqlx::query("UPDATE actors SET actor_status = 'suspended' WHERE id = $1")
+            .bind(alice)
+            .execute(&mut *suspension)
+            .await
+            .unwrap();
+        suspension.commit().await.unwrap();
+
+        let made = waiting.await.unwrap();
+        assert!(matches!(made, Err(NoombatError::Forbidden)), "{made:?}");
+        assert_eq!(rows(&pool, alice).await, (0, 0), "nothing stored");
     }
 }

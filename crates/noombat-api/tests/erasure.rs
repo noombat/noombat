@@ -372,3 +372,37 @@ async fn erasing_a_recruiter_spares_the_applicants(pool: PgPool) {
         "the posting must leave the search index too"
     );
 }
+
+/// Erasure ends every session at once.
+#[ignore = "requires a database; run with --include-ignored"]
+#[sqlx::test(migrations = "../../migrations")]
+async fn erasure_ends_every_session_for_good(pool: PgPool) {
+    let actor_id = insert_actor(&pool, "leaver", Some(GRACE_DAYS + 1)).await;
+    let config = noombat_identity::session::SessionConfig {
+        jwt_secret: "test-secret-that-is-at-least-32-bytes-long".to_owned(),
+        domain: DOMAIN.to_owned(),
+        access_ttl_secs: 900,
+        refresh_ttl_secs: 2_592_000,
+    };
+    noombat_identity::session::create_session(
+        &pool,
+        &config,
+        actor_id,
+        "leaver",
+        noombat_core::actor::InstanceRole::User,
+        noombat_identity::session::SessionContext::sign_in(),
+    )
+    .await
+    .expect("session created");
+
+    noombat_api::erasure::sweep(&pool, &no_search(), &test_media(), GRACE_DAYS).await;
+
+    let live: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM sessions WHERE actor_id = $1 AND revoked_at IS NULL",
+    )
+    .bind(actor_id)
+    .fetch_one(&pool)
+    .await
+    .expect("sessions countable");
+    assert_eq!(live, 0, "erasure left a session live");
+}

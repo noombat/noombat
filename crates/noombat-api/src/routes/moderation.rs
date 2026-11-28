@@ -80,22 +80,26 @@ pub struct SuspendRequest {
 /// in chat-report resolution, ensuring both code paths federate the
 /// `Delete` activity and perform all sidecar steps.
 async fn execute_suspension(state: &AppState, actor_id: Uuid) -> Result<(), ApiError> {
-    // Step 1: set actor_status to suspended, and in the same statement
-    // forget what followers were last sent: the `Delete` below takes the
-    // account from them, so the push after a lifted suspension sends the
-    // document whatever it last carried. Nothing is pushed meanwhile.
-    // Every refresh token ends in the same statement, so no new session
-    // comes of one, and none comes back when the suspension is lifted; an
-    // access token reads on until it expires, and writes nothing.
+    // Step 1: set actor_status to suspended, and forget what followers
+    // were last sent: the `Delete` below takes the account from them, so
+    // the push after a lifted suspension sends the document whatever it
+    // last carried. Nothing is pushed meanwhile.
+    //
+    // Then every session ends, in a second statement of the same
+    // transaction: its snapshot is taken after the first statement has
+    // waited out any sign-in holding the actor row, so it sees the session
+    // that sign-in committed, and a sign-in reading the row afterwards
+    // finds the account suspended and stores nothing. None comes back when
+    // the suspension is lifted; an access token reads on until it expires,
+    // and writes nothing.
+    let mut tx = state.pool.begin().await.map_err(NoombatError::from)?;
     let suspended = sqlx::query(
-        "WITH revoked AS ( \
-             UPDATE sessions SET revoked_at = now() WHERE actor_id = $1 AND revoked_at IS NULL) \
-         UPDATE actors SET actor_status = $2, federated_digest = NULL, updated_at = now() \
+        "UPDATE actors SET actor_status = $2, federated_digest = NULL, updated_at = now() \
          WHERE id = $1 AND is_local = TRUE",
     )
     .bind(actor_id)
     .bind(ActorStatus::Suspended.as_str())
-    .execute(&state.pool)
+    .execute(&mut *tx)
     .await
     .map_err(NoombatError::from)?;
     if suspended.rows_affected() == 0 {
@@ -104,6 +108,14 @@ async fn execute_suspension(state: &AppState, actor_id: Uuid) -> Result<(), ApiE
             id: actor_id,
         }));
     }
+    sqlx::query(
+        "UPDATE sessions SET revoked_at = now() WHERE actor_id = $1 AND revoked_at IS NULL",
+    )
+    .bind(actor_id)
+    .execute(&mut *tx)
+    .await
+    .map_err(NoombatError::from)?;
+    tx.commit().await.map_err(NoombatError::from)?;
     let actor = noombat_identity::repo::find_by_id(&state.pool, actor_id).await?;
 
     // Remove from search index.
@@ -770,7 +782,11 @@ async fn resolve_report(
         ApReportAction::Suspend => {
             if let Some(actor_id) = target_actor_id {
                 execute_suspension(&state, actor_id).await?;
-                info!(report_id = %report_id, actor_id = %actor_id, "actor suspended via AP report");
+                info!(
+                    report_id = %report_id,
+                    actor_id = %actor_id,
+                    "actor suspended via AP report"
+                );
             }
         }
     }

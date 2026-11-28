@@ -53,8 +53,9 @@ pub struct Challenge {
 ///
 /// A hash rather than a comparison of the token itself: the lookup is by
 /// unique index on the hash, so an attacker with a database copy holds
-/// preimages of nothing usable.
-fn hash_token(token: &str) -> String {
+/// preimages of nothing usable. Sessions' refresh tokens are stored the
+/// same way.
+pub(crate) fn hash_token(token: &str) -> String {
     let digest = Sha256::digest(token.as_bytes());
     digest.iter().map(|b| format!("{b:02x}")).collect()
 }

@@ -26,7 +26,9 @@ use noombat_api::rate_limit::FallbackRateLimiter;
 use noombat_api::state::AppState;
 use noombat_federation::nodeinfo::NodeInfoFeatures;
 use noombat_identity::oauth_orcid::OrcidConfig;
-use noombat_identity::session::{SessionConfig, SessionContext, create_session};
+use noombat_identity::session::{
+    ACCESS_TOKEN_LEEWAY_SECS, SessionConfig, SessionContext, create_session,
+};
 use sqlx::PgPool;
 use std::time::{Duration, Instant};
 use tower::ServiceExt;
@@ -468,8 +470,13 @@ async fn a_start_saying_nothing_of_its_origin_is_refused(pool: PgPool) {
 #[ignore = "requires a database; run with --include-ignored"]
 #[sqlx::test(migrations = "../../migrations")]
 async fn a_browser_holding_a_suspended_session_can_start_a_sign_in(pool: PgPool) {
-    let mallory = account(&pool, "mallory", "suspended").await;
+    let mallory = account(&pool, "mallory", "active").await;
     let session = signed_in_as(&pool, mallory, "mallory").await;
+    sqlx::query("UPDATE actors SET actor_status = 'suspended' WHERE id = $1")
+        .bind(mallory)
+        .execute(&pool)
+        .await
+        .expect("suspended after signing in");
     let app = test_state(pool.clone()).await;
     let response = post_start(&app, "/api/v1/auth/orcid", "", "same-origin", &session).await;
     assert_eq!(response.status(), StatusCode::OK);
@@ -752,10 +759,8 @@ async fn an_orcid_link_finished_with_another_flows_cookies_links_nothing(pool: P
 
 // ..... Who a linked identity may sign in .....
 
-// Known defect: a linked account signs in whatever its status; remove `should_panic` once fixed.
 #[sqlx::test(migrations = "../../migrations")]
 #[ignore = "requires a database; run with --include-ignored"]
-#[should_panic(expected = "known defect: a suspended account signs in through its linked ORCID iD")]
 async fn a_suspended_account_is_refused_at_the_orcid_callback(pool: PgPool) {
     let suspended = linked_account(&pool, "suspended_user", "suspended").await;
     let app = test_state(pool.clone()).await;
@@ -765,7 +770,7 @@ async fn a_suspended_account_is_refused_at_the_orcid_callback(pool: PgPool) {
 
     assert!(
         !sets_a_session(&response),
-        "known defect: a suspended account signs in through its linked ORCID iD"
+        "a suspended account signs in through its linked ORCID iD"
     );
     assert_eq!(
         sessions_of(&pool, suspended).await,
@@ -774,10 +779,8 @@ async fn a_suspended_account_is_refused_at_the_orcid_callback(pool: PgPool) {
     );
 }
 
-// Known defect: a linked account signs in whatever its status; remove `should_panic` once fixed.
 #[sqlx::test(migrations = "../../migrations")]
 #[ignore = "requires a database; run with --include-ignored"]
-#[should_panic(expected = "known defect: a pending account signs in through its linked ORCID iD")]
 async fn a_pending_account_is_refused_at_the_orcid_callback(pool: PgPool) {
     // A check that refuses only suspended accounts would let an account still
     // awaiting approval in.
@@ -789,7 +792,7 @@ async fn a_pending_account_is_refused_at_the_orcid_callback(pool: PgPool) {
 
     assert!(
         !sets_a_session(&response),
-        "known defect: a pending account signs in through its linked ORCID iD"
+        "a pending account signs in through its linked ORCID iD"
     );
     assert_eq!(sessions_of(&pool, pending).await, 0, "no session is stored");
 }
@@ -1032,17 +1035,13 @@ async fn short_lived(pool: PgPool) -> AppState {
     }
 }
 
-/// How long past its expiry the server still accepts an access token: its
-/// verifier keeps the JWT library's default leeway of a minute.
-const ACCEPTED_LATE_SECS: i64 = 60;
-
 /// Wait until the server refuses an access token a [`short_lived`] instance
-/// has just issued: the token's lifetime and [`ACCEPTED_LATE_SECS`], and a
+/// has just issued: the token's lifetime and the verifier's leeway, and a
 /// second more, as the token's expiry and the server's clock are whole
 /// seconds.
 async fn outlast_the_access_token() {
-    let secs = SHORT_TTL_SECS + ACCEPTED_LATE_SECS + 1;
-    tokio::time::sleep(Duration::from_secs(secs.unsigned_abs())).await;
+    let secs = SHORT_TTL_SECS.unsigned_abs() + ACCESS_TOKEN_LEEWAY_SECS + 1;
+    tokio::time::sleep(Duration::from_secs(secs)).await;
 }
 
 /// A browser's cookies, each with when its `Max-Age` runs out (these

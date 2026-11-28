@@ -247,6 +247,8 @@ struct UserEntry {
     instance_role: String,
     actor_status: String,
     created_at: String,
+    /// An erased account, which no one may unsuspend.
+    erased: bool,
 }
 
 #[derive(Template, WebTemplate)]
@@ -277,6 +279,7 @@ struct UserRow {
     instance_role: String,
     actor_status: String,
     created_at: chrono::DateTime<chrono::Utc>,
+    erased: bool,
 }
 
 async fn users_page(
@@ -299,7 +302,7 @@ async fn users_page(
     // Build a dynamic query with optional filters.
     let mut query = String::from(
         "SELECT id, username, COALESCE(display_name, username) AS display_name, \
-         instance_role, actor_status, created_at \
+         instance_role, actor_status, created_at, erased_at IS NOT NULL AS erased \
          FROM actors WHERE is_local = TRUE",
     );
     let mut binds: Vec<String> = Vec::new();
@@ -331,6 +334,7 @@ async fn users_page(
             instance_role: row.instance_role,
             actor_status: row.actor_status,
             created_at: row.created_at.format("%Y-%m-%d").to_string(),
+            erased: row.erased,
         })
         .collect();
 

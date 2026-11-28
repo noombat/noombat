@@ -227,6 +227,16 @@ async fn suspend(pool: &PgPool, target: Uuid) {
     moderate(test_state(pool.clone()), target, "suspend", "suspended").await;
 }
 
+/// Put `target` back to awaiting admission, as no route does: the state a
+/// token taken before must not act from.
+async fn set_pending(pool: &PgPool, target: Uuid) {
+    sqlx::query("UPDATE actors SET actor_status = 'pending' WHERE id = $1")
+        .bind(target)
+        .execute(pool)
+        .await
+        .expect("pending again");
+}
+
 /// Lift the suspension of `target` the same way.
 async fn unsuspend(pool: &PgPool, target: Uuid) {
     moderate(test_state(pool.clone()), target, "unsuspend", "active").await;
@@ -337,16 +347,16 @@ async fn a_suspended_accounts_refresh_token_is_refused(pool: PgPool) {
     );
 }
 
-/// No route issues a pending account a session today; a token one got
-/// anyway, through an OAuth sign-up creating pending accounts say, must
-/// still be refused.
+/// No route issues a pending account a session; a token taken while the
+/// account was admitted, and held once it is pending again, must still be
+/// refused.
 #[sqlx::test(migrations = "../../migrations")]
 #[ignore = "requires a database; run with --include-ignored"]
 async fn a_pending_accounts_access_token_may_not_publish_or_follow(pool: PgPool) {
     // The twin is admitted and otherwise identical, so only the status
     // differs between its requests and the pending account's.
     let admitted = insert_person(&pool, "admitted", "user", "active").await;
-    let waiting = insert_person(&pool, "waiting", "user", "pending").await;
+    let waiting = insert_person(&pool, "waiting", "user", "active").await;
     let target = insert_remote(&pool, "target").await;
     let admitted_token = sign_in(&pool, admitted, "admitted", InstanceRole::User)
         .await
@@ -354,6 +364,7 @@ async fn a_pending_accounts_access_token_may_not_publish_or_follow(pool: PgPool)
     let waiting_token = sign_in(&pool, waiting, "waiting", InstanceRole::User)
         .await
         .access_token;
+    set_pending(&pool, waiting).await;
 
     assert_eq!(
         (
@@ -393,9 +404,10 @@ async fn a_pending_accounts_access_token_may_not_publish_or_follow(pool: PgPool)
 #[ignore = "requires a database; run with --include-ignored"]
 async fn a_pending_accounts_refresh_token_is_refused(pool: PgPool) {
     let admitted = insert_person(&pool, "admitted", "user", "active").await;
-    let waiting = insert_person(&pool, "waiting", "user", "pending").await;
+    let waiting = insert_person(&pool, "waiting", "user", "active").await;
     let admitted_tokens = sign_in(&pool, admitted, "admitted", InstanceRole::User).await;
     let waiting_tokens = sign_in(&pool, waiting, "waiting", InstanceRole::User).await;
+    set_pending(&pool, waiting).await;
 
     assert_eq!(
         refresh(&pool, &admitted_tokens.refresh_token).await.0,
@@ -605,15 +617,22 @@ async fn a_suspended_token_does_not_stop_another_account_or_the_theme(pool: PgPo
     assert_ne!(theme, StatusCode::FORBIDDEN, "the theme");
 }
 
-/// A session made while its account was being suspended is revoked as
-/// soon as it is made, so the suspension's own revocation cannot miss it.
+/// A suspended account is refused a session, and nothing is stored: its
+/// status is read inside the transaction that would write the row.
 #[sqlx::test(migrations = "../../migrations")]
 #[ignore = "requires a database; run with --include-ignored"]
 async fn a_session_made_during_a_suspension_is_not_kept(pool: PgPool) {
     let member = insert_person(&pool, "member", "user", "suspended").await;
-    let tokens = sign_in(&pool, member, "member", InstanceRole::User).await;
-    let kept = noombat_identity::session::keep_only_if_admitted(&pool, member, tokens).await;
-    assert!(kept.is_err());
+    let made = noombat_identity::session::create_session(
+        &pool,
+        &session_config(),
+        member,
+        "member",
+        InstanceRole::User,
+        SessionContext::sign_in(),
+    )
+    .await;
+    assert!(matches!(made, Err(NoombatError::Forbidden)));
     let open: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM sessions WHERE actor_id = $1 AND revoked_at IS NULL",
     )
@@ -621,7 +640,116 @@ async fn a_session_made_during_a_suspension_is_not_kept(pool: PgPool) {
     .fetch_one(&pool)
     .await
     .expect("sessions countable");
-    assert_eq!(open, 0);
+    assert_eq!(open, 0, "a refused session must leave no row");
+}
+
+async fn open_sessions(pool: &PgPool, member: Uuid) -> i64 {
+    sqlx::query_scalar("SELECT COUNT(*) FROM sessions WHERE actor_id = $1 AND revoked_at IS NULL")
+        .bind(member)
+        .fetch_one(pool)
+        .await
+        .expect("sessions countable")
+}
+
+/// A sign-in waiting on the actor row while a suspension holds it is
+/// refused once the suspension commits, and stores nothing.
+#[sqlx::test(migrations = "../../migrations")]
+#[ignore = "requires a database; run with --include-ignored"]
+async fn a_sign_in_waiting_on_a_suspension_is_refused(pool: PgPool) {
+    let member = insert_person(&pool, "member", "user", "active").await;
+    let mut held = pool.begin().await.expect("a transaction");
+    sqlx::query("SELECT 1 FROM actors WHERE id = $1 FOR UPDATE")
+        .bind(member)
+        .execute(&mut *held)
+        .await
+        .expect("row locked");
+    let signing_in = tokio::spawn({
+        let pool = pool.clone();
+        async move {
+            noombat_identity::session::create_session(
+                &pool,
+                &session_config(),
+                member,
+                "member",
+                InstanceRole::User,
+                SessionContext::sign_in(),
+            )
+            .await
+        }
+    });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(
+        !signing_in.is_finished(),
+        "the sign-in did not wait on the row"
+    );
+    sqlx::query("UPDATE actors SET actor_status = 'suspended' WHERE id = $1")
+        .bind(member)
+        .execute(&mut *held)
+        .await
+        .expect("suspended");
+    held.commit().await.expect("committed");
+    let made = signing_in.await.expect("the sign-in finished");
+    assert!(matches!(made, Err(NoombatError::Forbidden)));
+    assert_eq!(open_sessions(&pool, member).await, 0);
+}
+
+/// A suspension that waits on a sign-in holding the actor row still ends
+/// the session that sign-in commits meanwhile.
+#[sqlx::test(migrations = "../../migrations")]
+#[ignore = "requires a database; run with --include-ignored"]
+async fn a_suspension_misses_no_session_made_while_it_waits(pool: PgPool) {
+    let member = insert_person(&pool, "member", "user", "active").await;
+    let state = test_state(pool.clone());
+    // The moderator signs in before the row is held.
+    let moderator = insert_person(&pool, "suspend_moderator", "moderator", "active").await;
+    let token = sign_in(
+        &pool,
+        moderator,
+        "suspend_moderator",
+        InstanceRole::Moderator,
+    )
+    .await
+    .access_token;
+
+    let mut issuing = pool.begin().await.expect("a transaction");
+    sqlx::query("SELECT 1 FROM actors WHERE id = $1 FOR SHARE")
+        .bind(member)
+        .execute(&mut *issuing)
+        .await
+        .expect("row held");
+    let suspending = tokio::spawn(async move {
+        post_json_to(
+            state,
+            &format!("/api/v1/admin/actors/{member}/suspend"),
+            Some(&token),
+            json!({ "reason": "test" }),
+        )
+        .await
+        .status()
+    });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(
+        !suspending.is_finished(),
+        "the suspension did not wait on the row"
+    );
+    sqlx::query(
+        "INSERT INTO sessions (actor_id, refresh_token, expires_at, csrf_token) \
+         VALUES ($1, 'digest-of-a-new-session', now() + interval '1 day', 'csrf')",
+    )
+    .bind(member)
+    .execute(&mut *issuing)
+    .await
+    .expect("session written");
+    issuing.commit().await.expect("committed");
+    assert_eq!(
+        suspending.await.expect("suspension finished"),
+        StatusCode::OK
+    );
+    assert_eq!(
+        open_sessions(&pool, member).await,
+        0,
+        "the session made while the suspension waited is still live"
+    );
 }
 
 /// Silencing withholds reach, not access: whatever refuses suspended and

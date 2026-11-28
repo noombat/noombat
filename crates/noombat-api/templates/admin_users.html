@@ -76,7 +76,7 @@
                                     {{ i18n.t("admin_users_suspend") }}
                                 </button>
                             </form>
-                            {% else if user.actor_status == "suspended" %}
+                            {% else if user.actor_status == "suspended" && !user.erased %}
                             <form hx-post="/api/v1/admin/actors/{{ user.id }}/unsuspend"
                                   hx-swap="none" class="inline">
                                 <button type="submit"

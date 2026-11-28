@@ -114,6 +114,7 @@ mod tests {
             actor_id: uuid::Uuid::nil(),
             username: "alice".to_owned(),
             csrf_token: "token".to_owned(),
+            session_id: uuid::Uuid::nil(),
         };
         for (header, name, max_age) in [
             (set_session_cookie(&tokens), COOKIE_NAME, "Max-Age=900"),

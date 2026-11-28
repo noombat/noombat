@@ -244,11 +244,13 @@ CREATE TABLE actor_aliases (
 -- ..... SESSIONS .....
 
 -- Server-side session metadata. The access token itself is a short-lived
--- JWT verified statelessly; this table records the refresh token and
--- provides an audit trail of active sessions.
+-- JWT verified statelessly; this table records each refresh token's hash
+-- and provides an audit trail of active sessions.
 CREATE TABLE sessions (
     id              UUID PRIMARY KEY DEFAULT gen_random_uuid(),
     actor_id        UUID NOT NULL REFERENCES actors(id) ON DELETE CASCADE,
+    -- The refresh token's hex SHA-256, never the token: a copy of this
+    -- table holds no usable session.
     refresh_token   TEXT NOT NULL UNIQUE,
     user_agent      TEXT,
     ip_addr         TEXT,

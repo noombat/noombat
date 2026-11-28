@@ -967,7 +967,8 @@ pub async fn find_by_id(pool: &PgPool, id: Uuid) -> Result<Actor> {
 
 // ..... ACTOR STATUS .....
 
-/// Update a local actor's moderation status.
+/// Update a local actor's moderation status. `NotFound` for an erased
+/// account.
 ///
 /// The caller owns the search index, because this crate has no dependency
 /// on the search backend: `Silenced` or `Suspended` **must** be followed
@@ -981,9 +982,11 @@ pub async fn set_actor_status(pool: &PgPool, actor_id: Uuid, status: ActorStatus
     // and clears it on approval.
     let status_str = status.as_str();
 
+    // An erased account keeps its row only to answer for its tombstone, and
+    // no status brings it back.
     let result = sqlx::query(
         "UPDATE actors SET actor_status = $1, updated_at = now() \
-         WHERE id = $2 AND is_local = TRUE",
+         WHERE id = $2 AND is_local = TRUE AND erased_at IS NULL",
     )
     .bind(status_str)
     .bind(actor_id)
@@ -1030,9 +1033,9 @@ pub async fn set_org_kind(pool: &PgPool, actor_id: Uuid, kind: OrgKind) -> Resul
 // ..... ACTOR DELETE .....
 
 /// Tombstone a local actor: clear the personal data, record the tombstone
-/// for federation consistency, and delete the dependent rows. Returns the
-/// actor as it was immediately before, so the caller can broadcast the
-/// `Delete` and purge search indices.
+/// for federation consistency, end every session, and delete the dependent
+/// rows. Returns the actor as it was immediately before, so the caller can
+/// broadcast the `Delete` and purge search indices.
 ///
 /// Does **not** broadcast that `Delete`. The caller must fetch follower
 /// inboxes with [`get_follower_inboxes`] *before* calling this, which
@@ -1102,6 +1105,16 @@ pub async fn tombstone_actor(pool: &PgPool, actor_id: Uuid) -> Result<Actor> {
                                  "chatmail_visible":false,"show_followers_count":false,
                                  "cv_download":"self"}'
            WHERE id = $1"#,
+    )
+    .bind(actor_id)
+    .execute(&mut *tx)
+    .await?;
+
+    // After the status is written, so a session issued meanwhile is either
+    // refused or revoked here. Through the grace period before erasure
+    // the member's sessions stand, so the request can be cancelled.
+    sqlx::query(
+        "UPDATE sessions SET revoked_at = now() WHERE actor_id = $1 AND revoked_at IS NULL",
     )
     .bind(actor_id)
     .execute(&mut *tx)
@@ -1910,5 +1923,47 @@ mod tests {
             actors, 1,
             "the actor row must come back with everything else the rollback restored"
         );
+    }
+
+    /// Erasure ends every session of the account, and no status change
+    /// brings the erased account back.
+    #[ignore = "requires a database; run with --include-ignored"]
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn erasure_ends_every_session_for_good(pool: PgPool) {
+        let actor_id = local_actor_with_a_job_posting(&pool).await;
+        for n in 0..2 {
+            sqlx::query(
+                "INSERT INTO sessions (actor_id, refresh_token, expires_at, csrf_token) \
+                 VALUES ($1, $2, now() + interval '1 day', $3)",
+            )
+            .bind(actor_id)
+            .bind(format!("digest-{n}"))
+            .bind(format!("csrf-{n}"))
+            .execute(&pool)
+            .await
+            .expect("session fixture");
+        }
+
+        tombstone_actor(&pool, actor_id).await.expect("erased");
+        let live: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM sessions WHERE actor_id = $1 AND revoked_at IS NULL",
+        )
+        .bind(actor_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(live, 0, "a session outlived the erasure");
+
+        let revived = set_actor_status(&pool, actor_id, ActorStatus::Active).await;
+        assert!(
+            matches!(revived, Err(NoombatError::NotFound { .. })),
+            "an erased account's status was changed: {revived:?}"
+        );
+        let status: String = sqlx::query_scalar("SELECT actor_status FROM actors WHERE id = $1")
+            .bind(actor_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(status, "suspended");
     }
 }
