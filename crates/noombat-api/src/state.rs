@@ -36,9 +36,9 @@ pub struct AppState {
     pub search: Option<Arc<dyn noombat_core::extension::SearchBackend>>,
     /// Instance-level feature flags exposed via NodeInfo.
     pub nodeinfo_features: NodeInfoFeatures,
-    /// Redis connection (optional). Used for rate limiting and
-    /// session storage. `None` when `NOOMBAT_REDIS_URL` is not
-    /// configured.
+    /// Redis connection (optional), where the rate-limit counters are
+    /// shared across server processes. `None` when `NOOMBAT_REDIS_URL` is
+    /// not configured.
     pub redis: Option<ConnectionManager>,
     /// Session (JWT) configuration. `None` when the JWT secret is
     /// not configured (disables session-based auth).

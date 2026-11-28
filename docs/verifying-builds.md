@@ -149,8 +149,9 @@ A clean result therefore rules out a change sent to everyone, such as by a compr
 
 Most of these pages need you to be logged in.
 Set `COOKIE` to `__Host-noombat_session=` followed by that cookie's value, which your browser's developer tools show under Storage or Application, then Cookies.
-The cookie lasts as long as the instance's sessions, 15 minutes unless its operator changed that, so copy it just before running the check.
+The cookie lasts as long as one access token, 15 minutes unless the instance's operator changed that, and your browser gets a new one on its next page load, so copy it just before running the check.
 It is a credential: anyone who has it is logged in as you.
+Copy only `__Host-noombat_session`, never `__Host-noombat_refresh`, which keeps a browser signed in for 30 days.
 
 ```sh
 COOKIE=''  # __Host-noombat_session=..., for the pages behind a login

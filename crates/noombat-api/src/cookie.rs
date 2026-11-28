@@ -1,15 +1,23 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // SPDX-FileCopyrightText: 2026 Gabriel Henrique Lopes Gomes Alves Nunes
-//! Session cookie helpers.
+//! The cookies the server sets, and reading them back.
 //!
-//! Provides functions to build `Set-Cookie` headers for setting and
-//! clearing the session cookie. The cookie carries the JWT access token
-//! so that server-rendered page loads and HTMX partial requests are
-//! automatically authenticated (browsers send cookies with every
-//! same-origin request).
+//! - `__Host-noombat_session`: the access token, for as long as it lasts.
+//!   Page loads and htmx requests are authenticated by it.
+//! - `__Host-noombat_refresh`: the refresh token, for as long as the
+//!   session lasts. A request without a usable access token renews from it
+//!   ([`crate::middleware::authentication`]).
+//! - `__Host-noombat_oauth`: an ORCID or Mastodon flow's state.
+//! - `noombat_theme` and `noombat_contrast`: display preferences
+//!   ([`crate::theme`]).
+//!
+//! The session and refresh cookies always travel together: every answer
+//! that sets or clears one does the same to the other, so the two always
+//! name one session.
 
-use axum::http::header::COOKIE;
+use axum::http::header::{CACHE_CONTROL, COOKIE, SET_COOKIE};
 use axum::http::{HeaderMap, HeaderValue};
+use axum::response::Response;
 use noombat_identity::oauth_util::STATE_LIFETIME_SECS;
 use noombat_identity::session::SessionTokens;
 
@@ -21,31 +29,74 @@ use noombat_identity::session::SessionTokens;
 /// its own session under a longer path for this one to send.
 pub const COOKIE_NAME: &str = "__Host-noombat_session";
 
-/// Build a `Set-Cookie` header value that sets the session cookie.
-///
-/// Attributes:
-/// - `HttpOnly`: prevents JavaScript access (the token is also
-///   stored in `sessionStorage` for API `fetch` calls, but the
-///   cookie path is the authoritative source for page loads).
+/// Build a `Set-Cookie` header value that clears the session cookie.
+pub fn clear_session_cookie() -> HeaderValue {
+    cookie(COOKIE_NAME, "", 0)
+}
+
+/// A `Set-Cookie` value with the attributes every cookie here carries,
+/// and its lifetime (`Max-Age`):
+/// - `HttpOnly`: no script reads it.
 /// - `SameSite=Lax`: sent on top-level navigations and same-origin
-///   requests, allowing OAuth redirects; forged writes are refused by
-///   [`crate::csrf`].
+///   requests, so a provider's redirect back and a link in mail, which
+///   are top-level navigations from another site, carry it; forged writes
+///   are refused by [`crate::csrf`].
 /// - `Secure` and `Path=/`, with no `Domain`: what the `__Host-` prefix
 ///   requires. Browsers treat `localhost` as secure, so development over
 ///   plain HTTP keeps the cookie.
-/// - `Max-Age`: matches the access-token TTL.
-pub fn set_session_cookie(tokens: &SessionTokens) -> HeaderValue {
-    let value = format!(
-        "{COOKIE_NAME}={}; HttpOnly; SameSite=Lax; Secure; Path=/; Max-Age={}",
-        tokens.access_token, tokens.expires_in,
-    );
+fn cookie(name: &str, value: &str, max_age: i64) -> HeaderValue {
+    let value =
+        format!("{name}={value}; HttpOnly; SameSite=Lax; Secure; Path=/; Max-Age={max_age}");
     HeaderValue::from_str(&value).unwrap_or_else(|_| HeaderValue::from_static(""))
 }
 
-/// Build a `Set-Cookie` header value that clears the session cookie.
-pub fn clear_session_cookie() -> HeaderValue {
-    let value = format!("{COOKIE_NAME}=; HttpOnly; SameSite=Lax; Secure; Path=/; Max-Age=0");
-    HeaderValue::from_str(&value).unwrap_or_else(|_| HeaderValue::from_static(""))
+/// Cookie name for the refresh token, which outlives the access token: a
+/// browser holding only it is renewed on its next request.
+pub const REFRESH_COOKIE_NAME: &str = "__Host-noombat_refresh";
+
+/// Append both session cookies to `response`: the access token for its
+/// lifetime and the refresh token until the session's expiry.
+pub fn set_session_cookies(
+    response: &mut Response,
+    access_token: &str,
+    expires_in: i64,
+    refresh_token: &str,
+    refresh_expires_in: i64,
+) {
+    let headers = response.headers_mut();
+    headers.append(SET_COOKIE, cookie(COOKIE_NAME, access_token, expires_in));
+    headers.append(
+        SET_COOKIE,
+        cookie(REFRESH_COOKIE_NAME, refresh_token, refresh_expires_in),
+    );
+}
+
+/// Append both session cookies for a session just issued, and mark the
+/// answer for no cache to keep: it carries a new refresh token, in the
+/// cookie and, for an API client, in the body too.
+pub fn set_issued_cookies(response: &mut Response, tokens: &SessionTokens) {
+    set_session_cookies(
+        response,
+        &tokens.access_token,
+        tokens.expires_in,
+        &tokens.refresh_token,
+        tokens.refresh_expires_in,
+    );
+    response
+        .headers_mut()
+        .insert(CACHE_CONTROL, HeaderValue::from_static("private, no-store"));
+}
+
+/// Append the clearing of both session cookies to `response`.
+pub fn clear_session_cookies(response: &mut Response) {
+    let headers = response.headers_mut();
+    headers.append(SET_COOKIE, clear_session_cookie());
+    headers.append(SET_COOKIE, cookie(REFRESH_COOKIE_NAME, "", 0));
+}
+
+/// The refresh token the browser's one refresh cookie holds.
+pub fn refresh_token(headers: &HeaderMap) -> Option<&str> {
+    single(headers, REFRESH_COOKIE_NAME)
 }
 
 /// Cookie name tying an OAuth flow to the browser that started it: it
@@ -54,20 +105,14 @@ pub fn clear_session_cookie() -> HeaderValue {
 pub const OAUTH_COOKIE_NAME: &str = "__Host-noombat_oauth";
 
 /// Build a `Set-Cookie` header value holding `state`, for as long as the
-/// state lasts. `SameSite=Lax`, since the provider's redirect back is a
-/// top-level navigation from another site; the rest as for the session.
+/// state lasts.
 pub fn set_oauth_cookie(state: &str) -> HeaderValue {
-    let max_age = STATE_LIFETIME_SECS;
-    let value = format!(
-        "{OAUTH_COOKIE_NAME}={state}; HttpOnly; SameSite=Lax; Secure; Path=/; Max-Age={max_age}"
-    );
-    HeaderValue::from_str(&value).unwrap_or_else(|_| HeaderValue::from_static(""))
+    cookie(OAUTH_COOKIE_NAME, state, STATE_LIFETIME_SECS)
 }
 
 /// Build a `Set-Cookie` header value that clears the OAuth flow's cookie.
 pub fn clear_oauth_cookie() -> HeaderValue {
-    let value = format!("{OAUTH_COOKIE_NAME}=; HttpOnly; SameSite=Lax; Secure; Path=/; Max-Age=0");
-    HeaderValue::from_str(&value).unwrap_or_else(|_| HeaderValue::from_static(""))
+    cookie(OAUTH_COOKIE_NAME, "", 0)
 }
 
 /// The value of the one cookie named `name`, read from every `Cookie`
@@ -115,10 +160,43 @@ mod tests {
             username: "alice".to_owned(),
             csrf_token: "token".to_owned(),
             session_id: uuid::Uuid::nil(),
+            refresh_expires_in: 2_592_000,
         };
+        let mut issued = Response::new(axum::body::Body::empty());
+        set_issued_cookies(&mut issued, &tokens);
+        let mut cleared = Response::new(axum::body::Body::empty());
+        clear_session_cookies(&mut cleared);
+        let pair = |response: &Response| -> Vec<HeaderValue> {
+            response
+                .headers()
+                .get_all(SET_COOKIE)
+                .iter()
+                .cloned()
+                .collect()
+        };
+        assert_eq!(
+            issued.headers().get(CACHE_CONTROL),
+            Some(&HeaderValue::from_static("private, no-store")),
+            "no cache may keep an answer that issues a refresh token"
+        );
+        let (issued, cleared) = (pair(&issued), pair(&cleared));
+        assert_eq!((issued.len(), cleared.len()), (2, 2));
+        assert!(
+            issued[0]
+                .to_str()
+                .is_ok_and(|v| v.starts_with("__Host-noombat_session=jwt;"))
+        );
+        assert!(
+            issued[1]
+                .to_str()
+                .is_ok_and(|v| v.starts_with("__Host-noombat_refresh=refresh;"))
+        );
         for (header, name, max_age) in [
-            (set_session_cookie(&tokens), COOKIE_NAME, "Max-Age=900"),
             (clear_session_cookie(), COOKIE_NAME, "Max-Age=0"),
+            (issued[0].clone(), COOKIE_NAME, "Max-Age=900"),
+            (issued[1].clone(), REFRESH_COOKIE_NAME, "Max-Age=2592000"),
+            (cleared[0].clone(), COOKIE_NAME, "Max-Age=0"),
+            (cleared[1].clone(), REFRESH_COOKIE_NAME, "Max-Age=0"),
             (set_oauth_cookie("state"), OAUTH_COOKIE_NAME, "Max-Age=600"),
             (clear_oauth_cookie(), OAUTH_COOKIE_NAME, "Max-Age=0"),
         ] {

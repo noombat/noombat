@@ -13,9 +13,11 @@
 // as her own. grace reads his message, signed, as it arrives, and her
 // reply reaches him. Connected again, her page asks only for messages
 // newer than it holds; told the mailbox's UIDs were assigned again, it
-// asks for all of them; either way it shows each message once.
+// asks for all of them; either way it shows each message once. Signed out
+// in another tab, frank's open chat stops at his next message.
 
 import { expect, test, type Browser, type Page, type WebSocketRoute } from "@playwright/test";
+import { signOut } from "../session";
 
 const DOMAIN = process.env.NOOMBAT_DOMAIN ?? "test.local";
 const CHAT_DOMAIN = process.env.CHAT_DOMAIN ?? "chat.test.local";
@@ -218,4 +220,20 @@ test("first contact on a published key, with its fingerprint, and a reply", asyn
   await expect(shown(grace, "Hello grace, from frank.")).toHaveCount(1);
   await expect(shown(grace, "Hello again, grace.")).toHaveCount(1);
   expect(graceSocket.validities().every((v) => typeof v === "number")).toBe(true);
+
+  // frank signs out in a second tab while his chat is open. His next
+  // message is refused because the session has ended, the page says so,
+  // and it does not connect again.
+  const tab = await frank.context().newPage();
+  await tab.goto("/");
+  await signOut(tab);
+  const reopened: unknown[] = [];
+  frank.on("websocket", (socket) => reopened.push(socket));
+  await send(frank, GRACE, "Sent after signing out.");
+  await expect(
+    frank.getByText("Your session has ended. Sign in again to keep chatting."),
+  ).toBeVisible(SLOW);
+  // Long enough for the first reconnection, a second or so after a close.
+  await frank.waitForEvent("websocket", { timeout: 5_000 }).catch(() => undefined);
+  expect(reopened, "the page connected again after its session ended").toHaveLength(0);
 });

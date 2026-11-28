@@ -4,24 +4,24 @@
 /**
  * The CSRF token on the front end's writes: htmx's, `fetch`'s, and the chat
  * calls', which carry it only when the session cookie authenticates them.
- * The suites run without a DOM, so the page's meta tag and session storage
- * are stubbed.
+ * The suites run without a DOM, so the page's meta tag is stubbed.
  */
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { addCsrfHeader, refusalMessage, withCsrf } from "./csrf";
-import { authHeaders } from "./chat/session";
+import { authHeaders, holdBearer } from "./chat/session";
 
-/** A page carrying `token` in its meta tag, or none, with `bearer` stored. */
+/** A page carrying `token` in its meta tag, or none, holding `bearer`. */
 function page(token: string | null, bearer: string | null = null): void {
   vi.stubGlobal("document", {
     querySelector: (selector: string) =>
       selector === 'meta[name="csrf-token"]' && token !== null ? { content: token } : null,
   });
-  vi.stubGlobal("sessionStorage", { getItem: () => bearer });
+  holdBearer(bearer);
 }
 
 afterEach(() => {
   vi.unstubAllGlobals();
+  holdBearer(null);
 });
 
 describe("the CSRF token", () => {

@@ -79,11 +79,29 @@
         </details>
         <div class="flex max-lg:[nav:not(:has(>details[open]))>&]:hidden basis-full lg:basis-auto flex-col lg:flex-row flex-wrap items-start lg:items-center gap-3 lg:gap-4">
             {% block nav_links %}
+            {% if !csrf.signed_in() %}
             <a href="/auth/login"
                class="text-sm text-text-secondary no-underline hover:text-text-primary">
                 {{ i18n.t("auth_login_title") }}
             </a>
+            {% endif %}
             {% endblock %}
+            <!--
+              Sign out, for any page a browser's own session renders,
+              including a suspended member's, whose ended session carries
+              no token and needs none.
+            -->
+            {% if csrf.signed_in() %}
+            <form method="post" action="/api/v1/auth/logout">
+                {% if let Some(token) = csrf.value() %}
+                <input type="hidden" name="csrf_token" value="{{ token }}">
+                {% endif %}
+                <button type="submit"
+                        class="text-sm text-text-secondary hover:text-text-primary">
+                    {{ i18n.t("auth_sign_out") }}
+                </button>
+            </form>
+            {% endif %}
             <!--
               Theme control. A form, so it works with no script at all: the
               server records the choice and redirects back.

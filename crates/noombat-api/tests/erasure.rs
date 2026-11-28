@@ -373,7 +373,9 @@ async fn erasing_a_recruiter_spares_the_applicants(pool: PgPool) {
     );
 }
 
-/// Erasure ends every session at once.
+/// Erasure ends every session at once, and none comes back even if the
+/// account's status is set to active again: its refresh token renews
+/// nothing and its access token reads nothing.
 #[ignore = "requires a database; run with --include-ignored"]
 #[sqlx::test(migrations = "../../migrations")]
 async fn erasure_ends_every_session_for_good(pool: PgPool) {
@@ -384,7 +386,7 @@ async fn erasure_ends_every_session_for_good(pool: PgPool) {
         access_ttl_secs: 900,
         refresh_ttl_secs: 2_592_000,
     };
-    noombat_identity::session::create_session(
+    let tokens = noombat_identity::session::create_session(
         &pool,
         &config,
         actor_id,
@@ -405,4 +407,19 @@ async fn erasure_ends_every_session_for_good(pool: PgPool) {
     .await
     .expect("sessions countable");
     assert_eq!(live, 0, "erasure left a session live");
+
+    sqlx::query("UPDATE actors SET actor_status = 'active' WHERE id = $1")
+        .bind(actor_id)
+        .execute(&pool)
+        .await
+        .expect("status set back");
+    let renewed =
+        noombat_identity::session::renew_session(&pool, &config, &tokens.refresh_token, true)
+            .await
+            .expect("renewal readable");
+    assert!(renewed.is_none(), "an erased account's session renewed");
+    let reads = noombat_identity::session::resolve_access(&pool, actor_id, tokens.session_id)
+        .await
+        .expect("access readable");
+    assert!(reads.is_none(), "an erased account's access token reads");
 }

@@ -134,8 +134,12 @@ pub enum ErrorCode {
     SendFailed,
     /// Messages could not be fetched from the mailbox.
     FetchFailed,
-    /// A reply the server could not serialise.
+    /// A fault on the server's side: a reply it could not serialise, or a
+    /// web session it could not read.
     Internal,
+    /// The web session the socket was opened with has ended: signed out or
+    /// suspended.
+    SessionEnded,
 }
 
 /// Configuration for the chat relay.

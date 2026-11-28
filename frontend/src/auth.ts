@@ -15,10 +15,14 @@
  *    blob.
  *
  * The raw password is never transmitted to the server.
+ *
+ * The session itself is the server's: signing in sets cookies the script
+ * cannot read, and the server renews them on page loads, so nothing here
+ * stores a token or refreshes one.
  */
 
 import { provisionChat } from "./chat/provision";
-import { ACCESS_TOKEN_KEY } from "./chat/session";
+import { holdBearer } from "./chat/session";
 import { showFormAlert as showError } from "./ui/alert";
 
 const PBKDF2_ITERATIONS = 600_000;
@@ -177,9 +181,6 @@ function setupLoginForm(): void {
       });
 
       if (resp.ok) {
-        const data = await resp.json();
-        sessionStorage.setItem(ACCESS_TOKEN_KEY, data.access_token);
-        sessionStorage.setItem("noombat_refresh_token", data.refresh_token);
         window.location.href = "/";
       } else if (resp.status === 400) {
         const data = await resp.json();
@@ -258,8 +259,9 @@ function setupRegisterForm(): void {
 
       if (resp.ok || resp.status === 201) {
         const data = await resp.json();
-        sessionStorage.setItem(ACCESS_TOKEN_KEY, data.access_token);
-        sessionStorage.setItem("noombat_refresh_token", data.refresh_token);
+        // This page carries no CSRF token, so setting chat up below
+        // authenticates with the access token the answer carries.
+        holdBearer(typeof data.access_token === "string" ? data.access_token : null);
 
         // Provision the Chatmail account and generate the
         // credential blob. This is best-effort: if it fails
@@ -280,72 +282,9 @@ function setupRegisterForm(): void {
   });
 }
 
-// ..... Token refresh .....
-
-/** Interval handle for the session refresh heartbeat. */
-let refreshTimer: ReturnType<typeof setInterval> | undefined;
-
-/**
- * Attempt to refresh the session using the refresh token stored in
- * sessionStorage. On success, the server sets a new session cookie
- * (via Set-Cookie) and returns fresh tokens.
- *
- * Returns `true` if the refresh succeeded.
- */
-async function refreshSession(): Promise<boolean> {
-  const refreshToken = sessionStorage.getItem("noombat_refresh_token");
-  if (!refreshToken) return false;
-
-  try {
-    const resp = await fetch("/api/v1/auth/refresh", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ refresh_token: refreshToken }),
-    });
-
-    if (resp.ok) {
-      const data = await resp.json();
-      sessionStorage.setItem(ACCESS_TOKEN_KEY, data.access_token);
-      sessionStorage.setItem("noombat_refresh_token", data.refresh_token);
-      return true;
-    }
-
-    // Refresh token is expired or revoked: clear stored tokens.
-    sessionStorage.removeItem(ACCESS_TOKEN_KEY);
-    sessionStorage.removeItem("noombat_refresh_token");
-    return false;
-  } catch {
-    return false;
-  }
-}
-
-/**
- * Start a periodic heartbeat that refreshes the session before the
- * access token (and cookie) expires.
- *
- * The heartbeat fires at 80% of the access-token TTL. If the TTL
- * is unknown, a conservative default of 12 minutes is used (80% of
- * the default 900-second TTL).
- */
-function startRefreshHeartbeat(): void {
-  if (refreshTimer !== undefined) return;
-
-  const DEFAULT_INTERVAL_MS = 12 * 60 * 1000; // 12 minutes
-  refreshTimer = setInterval(() => {
-    void refreshSession();
-  }, DEFAULT_INTERVAL_MS);
-}
-
 // ..... Initialisation .....
 
-// Initialise on DOMContentLoaded.
 document.addEventListener("DOMContentLoaded", () => {
   setupLoginForm();
   setupRegisterForm();
-
-  // If the user has a refresh token, start the heartbeat so the
-  // session cookie is renewed before it expires.
-  if (sessionStorage.getItem("noombat_refresh_token")) {
-    startRefreshHeartbeat();
-  }
 });

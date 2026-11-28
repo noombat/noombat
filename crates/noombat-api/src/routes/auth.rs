@@ -5,14 +5,23 @@
 //! Provides endpoints for local registration, login, session
 //! management, TOTP 2FA, OAuth (Mastodon, ORCID), and password
 //! set/change (OAuth account upgrade).
+//!
+//! Every sign-in (registration, the password form and an OAuth callback's
+//! sign-in) first ends the session the browser's cookies name, then sets
+//! both session cookies, so a browser holds one session at a time. The API
+//! refresh sets them too, but ends the session the cookies name only when
+//! it is not the one refreshed, and only once the token presented has been
+//! rotated.
 
 use axum::Json;
 use axum::Router;
 use axum::extract::{Query, State};
+use axum::http::header::SET_COOKIE;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Redirect, Response};
 use axum::routing::{delete, get, post};
 use noombat_core::error::NoombatError;
+use noombat_identity::session::{SessionConfig, Standing};
 use serde::{Deserialize, Serialize};
 use subtle::ConstantTimeEq;
 
@@ -56,6 +65,72 @@ fn require_actor(viewer: &Option<axum::Extension<Viewer>>) -> Result<uuid::Uuid,
         .as_ref()
         .map(|p| p.actor_id)
         .ok_or(ApiError(NoombatError::Forbidden))
+}
+
+/// The session configuration, or 503.
+fn session_config(state: &AppState) -> Result<&SessionConfig, ApiError> {
+    state.session_config.as_ref().ok_or_else(|| {
+        ApiError(NoombatError::ServiceUnavailable(
+            "sessions not configured".into(),
+        ))
+    })
+}
+
+/// The session a browser's cookies name.
+enum HeldSession<'a> {
+    /// The access cookie's, when its token verifies.
+    Id(uuid::Uuid),
+    /// Otherwise the refresh cookie's.
+    Refresh(&'a str),
+}
+
+/// The session the request's cookies name: the access cookie's if its
+/// token verifies, else the refresh cookie's. Bearer headers are ignored.
+fn held_session<'a>(state: &AppState, headers: &'a HeaderMap) -> Option<HeldSession<'a>> {
+    let config = state.session_config.as_ref()?;
+    let sid = crate::cookie::single(headers, crate::cookie::COOKIE_NAME)
+        .and_then(|token| noombat_identity::session::verify_access_token(token, config).ok())
+        .and_then(|claims| claims.sid)
+        .and_then(|sid| uuid::Uuid::parse_str(&sid).ok());
+    match sid {
+        Some(sid) => Some(HeldSession::Id(sid)),
+        None => crate::cookie::refresh_token(headers).map(HeldSession::Refresh),
+    }
+}
+
+/// End the session the browser's cookies name, if any: every sign-in does
+/// this before it issues one, so the browser never holds two.
+async fn end_held_session(state: &AppState, headers: &HeaderMap) -> Result<(), ApiError> {
+    match held_session(state, headers) {
+        Some(HeldSession::Id(sid)) => {
+            noombat_identity::session::revoke_session_by_id(&state.pool, sid).await?;
+        }
+        Some(HeldSession::Refresh(token)) => {
+            noombat_identity::session::revoke_session(&state.pool, token).await?;
+        }
+        None => {}
+    }
+    Ok(())
+}
+
+/// The session the browser's cookies name, standing or not.
+async fn held_standing(
+    state: &AppState,
+    headers: &HeaderMap,
+) -> Result<Option<Standing>, ApiError> {
+    Ok(match held_session(state, headers) {
+        Some(HeldSession::Id(sid)) => noombat_identity::session::standing(&state.pool, sid).await?,
+        Some(HeldSession::Refresh(token)) => {
+            noombat_identity::session::standing_by_token(&state.pool, token).await?
+        }
+        None => None,
+    })
+}
+
+/// Whether a browser's fetch sent the request: its answer must not carry
+/// the refresh token, which only the HttpOnly cookie holds.
+fn from_browser(headers: &HeaderMap) -> bool {
+    headers.contains_key("sec-fetch-site")
 }
 
 #[derive(Deserialize)]
@@ -138,6 +213,7 @@ async fn verify_email(
 
 async fn register(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Json(req): Json<noombat_identity::registration::RegisterRequest>,
 ) -> Result<Response, ApiError> {
     if !state.open_registrations {
@@ -184,12 +260,8 @@ async fn register(
             .into_response());
     }
 
-    let session_config = state.session_config.as_ref().ok_or_else(|| {
-        ApiError(NoombatError::ServiceUnavailable(
-            "sessions not configured".into(),
-        ))
-    })?;
-
+    let session_config = session_config(&state)?;
+    end_held_session(&state, &headers).await?;
     let tokens = noombat_identity::session::create_session(
         &state.pool,
         session_config,
@@ -200,11 +272,15 @@ async fn register(
     )
     .await?;
 
-    let cookie = crate::cookie::set_session_cookie(&tokens);
-    let mut response = (StatusCode::CREATED, Json(&tokens)).into_response();
-    response
-        .headers_mut()
-        .insert(axum::http::header::SET_COOKIE, cookie);
+    let mut body = serde_json::to_value(&tokens)
+        .map_err(|e| ApiError(NoombatError::Internal(format!("session not encoded: {e}"))))?;
+    if from_browser(&headers)
+        && let Some(fields) = body.as_object_mut()
+    {
+        fields.remove("refresh_token");
+    }
+    let mut response = (StatusCode::CREATED, Json(body)).into_response();
+    crate::cookie::set_issued_cookies(&mut response, &tokens);
     Ok(response)
 }
 
@@ -212,17 +288,14 @@ async fn register(
 
 async fn login(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Json(req): Json<noombat_identity::login::LoginRequest>,
 ) -> Result<Response, ApiError> {
     let (actor_id, username, role, _has_totp) =
         noombat_identity::login::verify_credentials(&state.pool, &req).await?;
 
-    let session_config = state.session_config.as_ref().ok_or_else(|| {
-        ApiError(NoombatError::ServiceUnavailable(
-            "sessions not configured".into(),
-        ))
-    })?;
-
+    let session_config = session_config(&state)?;
+    end_held_session(&state, &headers).await?;
     let tokens = noombat_identity::session::create_session(
         &state.pool,
         session_config,
@@ -246,19 +319,18 @@ async fn login(
     use base64::Engine as _;
     let blob_b64 = blob.map(|b| base64::engine::general_purpose::STANDARD.encode(b));
 
-    let body = serde_json::json!({
+    let mut body = serde_json::json!({
         "access_token": tokens.access_token,
-        "refresh_token": tokens.refresh_token,
         "expires_in": tokens.expires_in,
         "chatmail_cred": blob_b64,
         "chat_setup": chat_setup,
     });
+    if !from_browser(&headers) {
+        body["refresh_token"] = serde_json::Value::from(tokens.refresh_token.as_str());
+    }
 
-    let cookie = crate::cookie::set_session_cookie(&tokens);
     let mut response = Json(body).into_response();
-    response
-        .headers_mut()
-        .insert(axum::http::header::SET_COOKIE, cookie);
+    crate::cookie::set_issued_cookies(&mut response, &tokens);
     Ok(response)
 }
 
@@ -269,25 +341,38 @@ struct RefreshRequest {
     refresh_token: String,
 }
 
+/// `POST /api/v1/auth/refresh`: single use. A browser holding another
+/// session's cookies has that session ended once the token presented has
+/// been rotated; a refused token changes nothing.
 async fn refresh(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Json(req): Json<RefreshRequest>,
 ) -> Result<Response, ApiError> {
-    let session_config = state.session_config.as_ref().ok_or_else(|| {
-        ApiError(NoombatError::ServiceUnavailable(
-            "sessions not configured".into(),
-        ))
-    })?;
+    let session_config = session_config(&state)?;
 
+    // Read before the rotation, which spends the token presented.
+    let held_elsewhere = match held_standing(&state, &headers).await? {
+        Some(held) => {
+            let presented =
+                noombat_identity::session::standing_by_token(&state.pool, &req.refresh_token)
+                    .await?;
+            !presented.is_some_and(|presented| {
+                presented.actor_id == held.actor_id && presented.csrf_token == held.csrf_token
+            })
+        }
+        None => false,
+    };
     let tokens =
         noombat_identity::session::refresh_session(&state.pool, session_config, &req.refresh_token)
             .await?;
+    // Another lineage's row: revoking it leaves the successor just made.
+    if held_elsewhere {
+        end_held_session(&state, &headers).await?;
+    }
 
-    let cookie = crate::cookie::set_session_cookie(&tokens);
     let mut response = Json(&tokens).into_response();
-    response
-        .headers_mut()
-        .insert(axum::http::header::SET_COOKIE, cookie);
+    crate::cookie::set_issued_cookies(&mut response, &tokens);
     Ok(response)
 }
 
@@ -295,19 +380,57 @@ async fn refresh(
 
 #[derive(Deserialize)]
 struct LogoutRequest {
-    refresh_token: String,
+    refresh_token: Option<String>,
+    csrf_token: Option<String>,
 }
 
+/// `POST /api/v1/auth/logout`: end a whole session.
+///
+/// A JSON body carrying `refresh_token` ends that session and sets no
+/// cookie; JSON cannot come from another site, since there is no CORS
+/// layer. Anything else, a form above all whatever it carries, ends the
+/// session the browser's cookies name: from this instance's own pages
+/// only, and while it stands, with the page's token. A request whose
+/// cookies name no session changes nothing, so another site's post, which
+/// carries no cookie, clears nothing; no refusal sets a cookie.
 async fn logout(
     State(state): State<AppState>,
-    Json(req): Json<LogoutRequest>,
+    headers: HeaderMap,
+    JsonOrForm {
+        value: req,
+        from_form,
+    }: JsonOrForm<LogoutRequest>,
 ) -> Result<Response, ApiError> {
-    noombat_identity::session::revoke_session(&state.pool, &req.refresh_token).await?;
-    let cookie = crate::cookie::clear_session_cookie();
-    let mut response = StatusCode::NO_CONTENT.into_response();
-    response
-        .headers_mut()
-        .insert(axum::http::header::SET_COOKIE, cookie);
+    if !from_form && let Some(token) = req.refresh_token.as_deref() {
+        noombat_identity::session::revoke_session(&state.pool, token).await?;
+        return Ok(StatusCode::NO_CONTENT.into_response());
+    }
+    let done = || {
+        if from_form {
+            Redirect::to("/").into_response()
+        } else {
+            StatusCode::NO_CONTENT.into_response()
+        }
+    };
+    let Some(held) = held_standing(&state, &headers).await? else {
+        return Ok(done());
+    };
+    if !crate::csrf::shown_from_own_pages(&state, &headers) {
+        return Ok(crate::csrf::refused_elsewhere(&headers));
+    }
+    if held.stands {
+        let sent = req.csrf_token.as_deref().or_else(|| {
+            headers
+                .get(crate::csrf::HEADER)
+                .and_then(|v| v.to_str().ok())
+        });
+        if !crate::csrf::token_matches(sent, &held.csrf_token) {
+            return Ok(crate::csrf::refused_token(&headers));
+        }
+    }
+    end_held_session(&state, &headers).await?;
+    let mut response = done();
+    crate::cookie::clear_session_cookies(&mut response);
     Ok(response)
 }
 
@@ -433,6 +556,34 @@ fn start_flow(headers: &HeaderMap, url: &str, state_token: &str) -> Response {
     response
 }
 
+/// How a callback's sign-in ends, once its flow is spent: it ends the
+/// session the browser held and sets both cookies.
+async fn finish_oauth(
+    state: &AppState,
+    headers: &HeaderMap,
+    actor_id: uuid::Uuid,
+    username: &str,
+) -> Result<Response, ApiError> {
+    let session_config = session_config(state)?;
+    let actor = noombat_identity::repo::find_by_id(&state.pool, actor_id).await?;
+    end_held_session(state, headers).await?;
+    let tokens = noombat_identity::session::create_session(
+        &state.pool,
+        session_config,
+        actor_id,
+        username,
+        actor.instance_role,
+        noombat_identity::session::SessionContext::sign_in(),
+    )
+    .await?;
+    let mut response = Redirect::temporary("/").into_response();
+    crate::cookie::set_issued_cookies(&mut response, &tokens);
+    response
+        .headers_mut()
+        .append(SET_COOKIE, crate::cookie::clear_oauth_cookie());
+    Ok(response)
+}
+
 /// The page refusing a callback that arrives anywhere but in the browser
 /// that started its flow, whose cookie holds `state`; none in that browser.
 /// Checked before the state is spent, so a callback from elsewhere leaves
@@ -538,36 +689,7 @@ async fn mastodon_callback(
     )
     .await?;
 
-    // Issue a session for the (new or existing) actor.
-    let session_config = state.session_config.as_ref().ok_or_else(|| {
-        ApiError(NoombatError::ServiceUnavailable(
-            "sessions not configured".into(),
-        ))
-    })?;
-
-    let actor = noombat_identity::repo::find_by_id(&state.pool, result.actor_id).await?;
-
-    let tokens = noombat_identity::session::create_session(
-        &state.pool,
-        session_config,
-        result.actor_id,
-        &result.username,
-        actor.instance_role,
-        noombat_identity::session::SessionContext::sign_in(),
-    )
-    .await?;
-
-    // Set the session cookie and redirect to the home page.
-    let cookie = crate::cookie::set_session_cookie(&tokens);
-    let mut response = Redirect::temporary("/").into_response();
-    response
-        .headers_mut()
-        .insert(axum::http::header::SET_COOKIE, cookie);
-    response.headers_mut().append(
-        axum::http::header::SET_COOKIE,
-        crate::cookie::clear_oauth_cookie(),
-    );
-    Ok(response)
+    finish_oauth(&state, &headers, result.actor_id, &result.username).await
 }
 
 // ..... ORCID OAuth .....
@@ -681,34 +803,7 @@ async fn orcid_callback(
         });
     }
 
-    let session_config = state.session_config.as_ref().ok_or_else(|| {
-        ApiError(NoombatError::ServiceUnavailable(
-            "sessions not configured".into(),
-        ))
-    })?;
-
-    let actor = noombat_identity::repo::find_by_id(&state.pool, result.actor_id).await?;
-
-    let tokens = noombat_identity::session::create_session(
-        &state.pool,
-        session_config,
-        result.actor_id,
-        &result.username,
-        actor.instance_role,
-        noombat_identity::session::SessionContext::sign_in(),
-    )
-    .await?;
-
-    let cookie = crate::cookie::set_session_cookie(&tokens);
-    let mut response = Redirect::temporary("/").into_response();
-    response
-        .headers_mut()
-        .insert(axum::http::header::SET_COOKIE, cookie);
-    response.headers_mut().append(
-        axum::http::header::SET_COOKIE,
-        crate::cookie::clear_oauth_cookie(),
-    );
-    Ok(response)
+    finish_oauth(&state, &headers, result.actor_id, &result.username).await
 }
 
 // ..... Password set/change (OAuth account upgrade) .....

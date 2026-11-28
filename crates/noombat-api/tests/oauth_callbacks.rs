@@ -16,7 +16,7 @@
 //! which these reach through ORCID.
 //!
 //! The last section follows a sign-in past its access token's lifetime, by
-//! password as well as through ORCID, since both set the same cookie.
+//! password as well as through ORCID, since both set the same two cookies.
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode, header};
@@ -1021,8 +1021,9 @@ async fn a_closed_instance_still_signs_in_a_linked_orcid_account(pool: PgPool) {
 
 // ..... A sign-in past its access token's lifetime .....
 
-/// How long the access tokens of a [`short_lived`] instance last.
-const SHORT_TTL_SECS: i64 = 1;
+/// How long the access tokens of a [`short_lived`] instance last: a few
+/// seconds, so a sign-in is past its access token within the test.
+const SHORT_TTL_SECS: i64 = 5;
 
 /// An instance whose access tokens last [`SHORT_TTL_SECS`].
 async fn short_lived(pool: PgPool) -> AppState {
@@ -1038,7 +1039,8 @@ async fn short_lived(pool: PgPool) -> AppState {
 /// Wait until the server refuses an access token a [`short_lived`] instance
 /// has just issued: the token's lifetime and the verifier's leeway, and a
 /// second more, as the token's expiry and the server's clock are whole
-/// seconds.
+/// seconds. Waiting past the leeway, not only past the cookie, catches a
+/// change that merely lengthens the access cookie.
 async fn outlast_the_access_token() {
     let secs = SHORT_TTL_SECS.unsigned_abs() + ACCESS_TOKEN_LEEWAY_SECS + 1;
     tokio::time::sleep(Duration::from_secs(secs)).await;
@@ -1053,7 +1055,19 @@ struct Browser {
 }
 
 impl Browser {
-    /// Keep the cookies `response` sets, each replacing any of its name.
+    /// A browser already holding `cookies`, as a `Cookie` header sends them.
+    fn holding(cookies: &str) -> Self {
+        let cookies = cookies
+            .split(';')
+            .map(str::trim)
+            .filter_map(|pair| pair.split_once('='))
+            .map(|(name, value)| (name.to_owned(), value.to_owned(), None))
+            .collect();
+        Self { cookies }
+    }
+
+    /// Keep the cookies `response` sets, each replacing any of its name; a
+    /// cookie set to expire at once is dropped.
     fn keep(&mut self, response: &Response) {
         let now = Instant::now();
         for set in response
@@ -1088,20 +1102,34 @@ impl Browser {
             .join("; ")
     }
 
-    /// The page at `uri`, keeping what its answer sets.
+    /// The page at `uri`, following up to five redirects and keeping what
+    /// each answer sets, as a browser does.
     async fn load(&mut self, app: &AppState, uri: &str) -> String {
-        let response = get(app, uri, &self.sends()).await;
-        assert_eq!(response.status(), StatusCode::OK, "{uri} loads");
-        self.keep(&response);
-        text(response).await
+        let mut uri = uri.to_owned();
+        for _ in 0..=5 {
+            let response = get(app, &uri, &self.sends()).await;
+            self.keep(&response);
+            if response.status().is_redirection() {
+                uri = response
+                    .headers()
+                    .get(header::LOCATION)
+                    .and_then(|v| v.to_str().ok())
+                    .expect("a redirect names where")
+                    .to_owned();
+                continue;
+            }
+            assert_eq!(response.status(), StatusCode::OK, "{uri} loads");
+            return text(response).await;
+        }
+        panic!("more than five redirects from {uri}");
     }
 }
 
 /// Whether `page`, the home page, is the one shown to `username` signed in:
-/// it asks for that member's own feed, where a visitor's asks for the public
-/// timeline.
+/// it offers Sign out, and asks for that member's own feed, where a
+/// visitor's asks for the public timeline.
 fn shown_signed_in(page: &str, username: &str) -> bool {
-    page.contains(&format!("user={username}\""))
+    page.contains(r#"action="/api/v1/auth/logout""#) && page.contains(&format!("user={username}\""))
 }
 
 /// The sign-in page's request with `username`'s key, as its script sends it.
@@ -1121,11 +1149,10 @@ async fn sign_in_by_password(app: &AppState, username: &str, key: &str) -> Respo
         .expect("router responded")
 }
 
-// Known defect: nothing renews a session, and its cookie lasts only as long as its access token,
-// so the member is signed out once the token expires; remove `should_panic` once fixed.
+/// A password sign-in stays signed in past its access token: the next page
+/// load renews from the refresh cookie.
 #[sqlx::test(migrations = "../../migrations")]
 #[ignore = "requires a database; run with --include-ignored"]
-#[should_panic(expected = "known defect: a password sign-in ends when its access token expires")]
 async fn a_password_sign_in_outlasts_its_access_token(pool: PgPool) {
     let member = account(&pool, "member", "active").await;
     let key = "cd".repeat(32);
@@ -1153,37 +1180,76 @@ async fn a_password_sign_in_outlasts_its_access_token(pool: PgPool) {
     outlast_the_access_token().await;
     assert!(
         shown_signed_in(&browser.load(&app, "/").await, "member"),
-        "known defect: a password sign-in ends when its access token expires"
+        "a password sign-in ends when its access token expires"
     );
 }
 
-// Known defect: nothing renews a session, its cookie lasts only as long as its access token, and
-// an ORCID sign-in leaves the browser no refresh token, so the member is signed out once the token
-// expires; remove `should_panic` once fixed.
+/// An ORCID sign-in stays signed in past its access token, as a password
+/// one does: the callback sets both cookies.
 #[sqlx::test(migrations = "../../migrations")]
 #[ignore = "requires a database; run with --include-ignored"]
-#[should_panic(expected = "known defect: an ORCID sign-in ends when its access token expires")]
 async fn an_orcid_sign_in_outlasts_its_access_token(pool: PgPool) {
     linked_account(&pool, "alice", "active").await;
     let app = short_lived(pool.clone()).await;
-    let mut browser = Browser::default();
 
     let (state_token, cookies) = start(&app, "/api/v1/auth/orcid", "").await;
-    let response = finish(&app, &state_token, &cookies).await;
+    let mut browser = Browser::holding(&cookies);
+    let callback = format!("/api/v1/auth/orcid/callback?code=stand-in-code&state={state_token}");
     assert!(
-        sets_a_session(&response),
-        "the callback signs the browser in"
-    );
-    browser.keep(&response);
-    // The callback's redirect home.
-    assert!(
-        shown_signed_in(&browser.load(&app, "/").await, "alice"),
-        "the home page shows alice signed in at first"
+        shown_signed_in(&browser.load(&app, &callback).await, "alice"),
+        "the callback's redirect home shows alice signed in at first"
     );
 
     outlast_the_access_token().await;
     assert!(
         shown_signed_in(&browser.load(&app, "/").await, "alice"),
-        "known defect: an ORCID sign-in ends when its access token expires"
+        "an ORCID sign-in ends when its access token expires"
     );
+}
+
+/// A sign-in callback finished in a browser holding another account's
+/// cookies ends that session, and leaves both cookies naming the new one.
+#[ignore = "requires a database; run with --include-ignored"]
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_callback_in_a_browser_holding_another_session_ends_it(pool: PgPool) {
+    let alice = linked_account(&pool, "alice", "active").await;
+    let mallory = account(&pool, "mallory", "active").await;
+    let held = create_session(
+        &pool,
+        &session_config(),
+        mallory,
+        "mallory",
+        noombat_core::actor::InstanceRole::User,
+        SessionContext::sign_in(),
+    )
+    .await
+    .expect("mallory signed in");
+    let app = test_state(pool.clone()).await;
+    let holding = format!(
+        "__Host-noombat_session={}; __Host-noombat_refresh={}",
+        held.access_token, held.refresh_token
+    );
+    let (state_token, cookies) = start(&app, "/api/v1/auth/orcid", &holding).await;
+    let mut browser = Browser::holding(&cookies);
+    let callback = format!("/api/v1/auth/orcid/callback?code=stand-in-code&state={state_token}");
+    assert!(shown_signed_in(
+        &browser.load(&app, &callback).await,
+        "alice"
+    ));
+    let live: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM sessions WHERE actor_id = $1 AND revoked_at IS NULL",
+    )
+    .bind(mallory)
+    .fetch_one(&pool)
+    .await
+    .expect("sessions countable");
+    assert_eq!(live, 0, "mallory's session stands");
+    assert_eq!(sessions_of(&pool, alice).await, 1);
+    let refresh_only: String = browser
+        .sends()
+        .split("; ")
+        .filter(|c| c.starts_with("__Host-noombat_refresh="))
+        .collect();
+    let mut renewing = Browser::holding(&refresh_only);
+    assert!(shown_signed_in(&renewing.load(&app, "/").await, "alice"));
 }

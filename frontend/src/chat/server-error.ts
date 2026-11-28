@@ -9,6 +9,7 @@ export interface ServerErrorStrings {
   blocked: string;
   sendFailed: string;
   fetchFailed: string;
+  sessionEnded: string;
   serverFault: (detail: string) => string;
 }
 
@@ -34,7 +35,16 @@ export function describeServerError(
       return strings.sendFailed;
     case "fetch_failed":
       return strings.fetchFailed;
+    case "session_ended":
+      return strings.sessionEnded;
     default:
       return strings.serverFault(message ?? "");
   }
+}
+
+/** Whether the page connects again after the server closed on `code`: not
+ *  once the relay refused the password or the member's session ended, which
+ *  asking again cannot change. */
+export function reconnectsAfter(code: string | undefined): boolean {
+  return code !== "login_failed" && code !== "session_ended";
 }

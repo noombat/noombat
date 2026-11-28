@@ -368,8 +368,9 @@ async fn a_configured_public_origin_is_this_instances_own(pool: PgPool) {
 // ..... The session's token .....
 
 /// The second check: a write without the token, with a wrong one, with
-/// another session's, with its own unmasked, or from an access token
-/// naming no session, is refused even from this instance's own origin.
+/// another session's, or with its own unmasked, is refused even from this
+/// instance's own origin; an access token naming no session resolves no
+/// one, so its write is refused as anonymous.
 #[ignore = "requires a database; run with --include-ignored"]
 #[sqlx::test(migrations = "../../migrations")]
 async fn a_write_without_the_sessions_token_is_refused(pool: PgPool) {
@@ -671,12 +672,13 @@ async fn the_pages_carry_the_sessions_token(pool: PgPool) {
         9,
         "two answers carried the same masked token"
     );
+    // Each page's own forms, and the navigation bar's Sign out.
     for (uri, forms) in [
-        ("/compose", 1),
-        ("/settings/jobs/new", 1),
-        ("/settings/profile", 2),
-        ("/auth/totp", 1),
-        ("/settings/account", 1),
+        ("/compose", 2),
+        ("/settings/jobs/new", 2),
+        ("/settings/profile", 3),
+        ("/auth/totp", 2),
+        ("/settings/account", 2),
     ] {
         let html = page(&pool, uri, Some(&cookie)).await;
         let token = carried_by(uri, &html);
@@ -699,8 +701,8 @@ async fn the_pages_carry_the_sessions_token(pool: PgPool) {
     let token = carried_by("/settings/account with ORCID", &html);
     assert_eq!(
         html.matches(&field(&token)).count(),
-        2,
-        "with ORCID configured, both link forms must carry the token"
+        3,
+        "with ORCID configured, both link forms and Sign out must carry the token"
     );
 
     let visitor = page(&pool, "/auth/login", None).await;
@@ -872,8 +874,8 @@ async fn an_oversized_form_is_too_large(pool: PgPool) {
     assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
 }
 
-/// Once a session is ended its token is refused, though its access token
-/// still verifies until it expires.
+/// Once a session is ended its token is refused, and its access token,
+/// which still verifies until it expires, reads nothing.
 #[ignore = "requires a database; run with --include-ignored"]
 #[sqlx::test(migrations = "../../migrations")]
 async fn an_ended_sessions_token_is_refused(pool: PgPool) {

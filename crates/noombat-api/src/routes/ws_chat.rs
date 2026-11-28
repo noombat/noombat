@@ -36,6 +36,7 @@ async fn ws_upgrade(
 ) -> Result<Response, ApiError> {
     let viewer = viewer.ok_or(ApiError(NoombatError::Forbidden))?;
     let actor_id = viewer.actor_id;
+    let session_id = viewer.session_id;
 
     let chatmail_domain = state
         .chatmail_domain
@@ -66,17 +67,57 @@ async fn ws_upgrade(
     let pool = state.pool.clone();
     let relay_config = RelayConfig::from_domain(&chatmail_domain);
 
-    Ok(ws.on_upgrade(move |socket| handle_ws(socket, pool, actor_id, chatmail_addr, relay_config)))
+    let opened = Opened {
+        actor_id,
+        session_id,
+        chatmail_addr,
+    };
+    Ok(ws.on_upgrade(move |socket| handle_ws(socket, pool, opened, relay_config)))
+}
+
+/// Who opened the socket, with which web session.
+struct Opened {
+    actor_id: uuid::Uuid,
+    session_id: uuid::Uuid,
+    chatmail_addr: String,
+}
+
+/// The reply that closes the socket before a member's message, unless the
+/// web session `session_id` still stands: `session_ended` once it has
+/// ended, and `internal`, after which the page connects again, when it
+/// cannot be read, since an outage is not a sign-out.
+pub(crate) async fn session_gate(
+    pool: &sqlx::PgPool,
+    session_id: uuid::Uuid,
+) -> Option<ServerMessage> {
+    match noombat_identity::session::standing(pool, session_id).await {
+        Ok(Some(standing)) if standing.stands => None,
+        Ok(_) => Some(ServerMessage::Error {
+            code: ErrorCode::SessionEnded,
+            message: "session ended".into(),
+        }),
+        Err(e) => {
+            warn!(session = %session_id, error = %e, "session not read at the chat gate");
+            Some(ServerMessage::Error {
+                code: ErrorCode::Internal,
+                message: "the session could not be read; connecting again".into(),
+            })
+        }
+    }
 }
 
 /// Main WebSocket loop.
 async fn handle_ws(
     mut socket: WebSocket,
     pool: sqlx::PgPool,
-    actor_id: uuid::Uuid,
-    chatmail_addr: String,
+    opened: Opened,
     relay_config: RelayConfig,
 ) {
+    let Opened {
+        actor_id,
+        session_id,
+        chatmail_addr,
+    } = opened;
     info!(actor = %actor_id, addr = %chatmail_addr, "chat WebSocket connected");
 
     // ..... Phase 1: await Auth message .....
@@ -240,6 +281,13 @@ async fn handle_ws(
             }
         };
         if is_members_doing(&client_msg) {
+            // The member acts only while the web session stands: a socket
+            // opened before sign-out or a suspension closes at their next
+            // message.
+            if let Some(closing) = session_gate(&pool, session_id).await {
+                let _ = send_json(&mut socket, &closing).await;
+                break;
+            }
             idle_timer.touch();
         }
 
@@ -437,6 +485,69 @@ fn connect_error(error: &session::ConnectError) -> ServerMessage {
 mod tests {
     use super::*;
 
+    /// The code the gate closes on, if it closes.
+    async fn gate(pool: &sqlx::PgPool, session_id: uuid::Uuid) -> Option<ErrorCode> {
+        session_gate(pool, session_id)
+            .await
+            .map(|closing| match closing {
+                ServerMessage::Error { code, .. } => code,
+                other => panic!("the gate closes with an error, not {other:?}"),
+            })
+    }
+
+    /// The socket's gate: a session that stands passes; a revoked one
+    /// closes as ended; one that cannot be read closes on a code the page
+    /// connects again after.
+    #[ignore = "requires a database; run with --include-ignored"]
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn the_socket_acts_only_while_its_session_stands(pool: sqlx::PgPool) {
+        let actor: uuid::Uuid = sqlx::query_scalar(
+            "INSERT INTO actors (actor_type, ap_id, username, domain, public_key_pem, is_local) \
+             VALUES ('individual', 'https://noombat.example/users/a', 'a', 'noombat.example', \
+                     'KEY', TRUE) RETURNING id",
+        )
+        .fetch_one(&pool)
+        .await
+        .expect("actor fixture");
+        let config = noombat_identity::session::SessionConfig {
+            jwt_secret: "test-secret-that-is-at-least-32-bytes-long".to_owned(),
+            domain: "noombat.example".to_owned(),
+            access_ttl_secs: 900,
+            refresh_ttl_secs: 2_592_000,
+        };
+        let session = || async {
+            noombat_identity::session::create_session(
+                &pool,
+                &config,
+                actor,
+                "a",
+                noombat_core::actor::InstanceRole::User,
+                noombat_identity::session::SessionContext::sign_in(),
+            )
+            .await
+            .expect("session created")
+            .session_id
+        };
+        let live = session().await;
+        assert_eq!(gate(&pool, live).await, None);
+
+        let revoked = session().await;
+        noombat_identity::session::revoke_session_by_id(&pool, revoked)
+            .await
+            .expect("revoked");
+        assert_eq!(gate(&pool, revoked).await, Some(ErrorCode::SessionEnded));
+
+        sqlx::query("ALTER TABLE sessions RENAME TO gone")
+            .execute(&pool)
+            .await
+            .expect("table renamed");
+        assert_eq!(
+            gate(&pool, live).await,
+            Some(ErrorCode::Internal),
+            "an unread session is not an ended one"
+        );
+    }
+
     #[test]
     fn an_acknowledgement_is_not_the_members_doing() {
         assert!(!is_members_doing(&ClientMessage::Ack { uid: 3 }));
@@ -502,10 +613,12 @@ mod tests {
             (SendFailed, "send_failed"),
             (FetchFailed, "fetch_failed"),
             (Internal, "internal"),
+            (SessionEnded, "session_ended"),
         ] {
             match code {
                 AuthTimeout | AuthRequired | AlreadyAuthenticated | LoginFailed | ConnectFailed
-                | IdleTimeout | InvalidMessage | Blocked | SendFailed | FetchFailed | Internal => {}
+                | IdleTimeout | InvalidMessage | Blocked | SendFailed | FetchFailed | Internal
+                | SessionEnded => {}
             }
             assert_eq!(serde_json::to_value(code).expect("serialised"), wire);
         }

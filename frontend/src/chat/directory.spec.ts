@@ -17,6 +17,7 @@ import {
 import { generateKeyPair, keyFingerprint, type KeyPair } from "./crypto";
 import { provisionChat } from "./provision";
 import { decryptBlob, fetchBlob } from "./blob";
+import { holdBearer } from "./session";
 
 interface Call {
   url: string;
@@ -63,11 +64,12 @@ const puts = (): Call[] =>
 
 beforeEach(() => {
   calls = [];
-  vi.stubGlobal("sessionStorage", { getItem: () => "a-token" });
+  holdBearer("a-token");
 });
 
 afterEach(() => {
   vi.unstubAllGlobals();
+  holdBearer(null);
 });
 
 describe("publishOwnKey", () => {

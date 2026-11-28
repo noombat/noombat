@@ -129,6 +129,7 @@ async fn feed_page_body(state: AppState, viewer: Option<&str>) -> String {
             username: username.to_owned(),
             instance_role: noombat_core::actor::InstanceRole::User,
             actor_status: noombat_core::actor::ActorStatus::Active,
+            session_id: uuid::Uuid::new_v4(),
         });
     }
 
@@ -347,6 +348,7 @@ async fn feed_body_naming(
         username: session_username.to_owned(),
         instance_role: noombat_core::actor::InstanceRole::User,
         actor_status: noombat_core::actor::ActorStatus::Active,
+        session_id: uuid::Uuid::new_v4(),
     });
 
     let response = build_router(state)

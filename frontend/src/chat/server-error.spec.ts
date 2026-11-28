@@ -3,7 +3,7 @@
 
 import { describe, expect, it } from "vitest";
 
-import { describeServerError, type ServerErrorStrings } from "./server-error";
+import { describeServerError, reconnectsAfter, type ServerErrorStrings } from "./server-error";
 
 const strings: ServerErrorStrings = {
   loginFailed: "login failed",
@@ -12,6 +12,7 @@ const strings: ServerErrorStrings = {
   blocked: "blocked",
   sendFailed: "not sent",
   fetchFailed: "not fetched",
+  sessionEnded: "signed out",
   serverFault: (detail) => `fault: ${detail}`,
 };
 
@@ -26,6 +27,7 @@ describe("describeServerError", () => {
     expect(describeServerError(strings, "blocked", "recipient has blocked")).toBe("blocked");
     expect(describeServerError(strings, "send_failed", "send failed: 451")).toBe("not sent");
     expect(describeServerError(strings, "fetch_failed", "fetch failed: EOF")).toBe("not fetched");
+    expect(describeServerError(strings, "session_ended", "session ended")).toBe("signed out");
   });
 
   it("shows the server's own text for any other error", () => {
@@ -35,5 +37,19 @@ describe("describeServerError", () => {
     expect(describeServerError(strings, undefined, "from an older server")).toBe(
       "fault: from an older server",
     );
+  });
+});
+
+describe("reconnectsAfter", () => {
+  it("gives up once the password was refused or the session ended", () => {
+    expect(reconnectsAfter("login_failed")).toBe(false);
+    expect(reconnectsAfter("session_ended")).toBe(false);
+  });
+
+  it("tries again after any other close", () => {
+    for (const code of ["auth_timeout", "auth_required", "connect_failed", "idle_timeout"]) {
+      expect(reconnectsAfter(code), code).toBe(true);
+    }
+    expect(reconnectsAfter(undefined)).toBe(true);
   });
 });

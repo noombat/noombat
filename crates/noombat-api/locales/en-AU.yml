@@ -427,7 +427,6 @@ account_link_mastodon: "Link Mastodon"
 account_link_orcid: "Link ORCID iD"
 csrf_refused_title: "Change not made"
 csrf_refused: "This page could not make that change: it may be out of date, or the request came from elsewhere. Reload the page and try again."
-csrf_sign_in_again: "Your session began before a security update. Sign in again to make changes."
 csrf_refused_home: "Go to the home page"
 session_ended_sign_in: "Your session has ended. Reload the page to sign in again."
 oauth_refused_title: "Not finished"
@@ -457,3 +456,6 @@ auth_upgrade_password_failed: "Failed to set the password. Please try again."
 # Announced to assistive technology after a feed swap.
 feed_loaded_announcement: "Posts loaded: %{count}"
 feed_loaded_none: "No more posts."
+
+# Signing out.
+auth_sign_out: "Sign out"

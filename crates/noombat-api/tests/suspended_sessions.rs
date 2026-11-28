@@ -643,12 +643,65 @@ async fn a_session_made_during_a_suspension_is_not_kept(pool: PgPool) {
     assert_eq!(open, 0, "a refused session must leave no row");
 }
 
+/// A page load renewing from the refresh cookie of `tokens`: whether it
+/// renewed.
+async fn renews(pool: &PgPool, tokens: &SessionTokens) -> bool {
+    let response = build_router(test_state(pool.clone()))
+        .oneshot(
+            Request::builder()
+                .uri("/settings")
+                .header(
+                    "cookie",
+                    format!("__Host-noombat_refresh={}", tokens.refresh_token),
+                )
+                .header("sec-fetch-mode", "navigate")
+                .body(Body::empty())
+                .expect("request"),
+        )
+        .await
+        .expect("the router is infallible");
+    response
+        .headers()
+        .get_all("set-cookie")
+        .iter()
+        .any(|v| v.as_bytes().starts_with(b"__Host-noombat_refresh="))
+}
+
 async fn open_sessions(pool: &PgPool, member: Uuid) -> i64 {
     sqlx::query_scalar("SELECT COUNT(*) FROM sessions WHERE actor_id = $1 AND revoked_at IS NULL")
         .bind(member)
         .fetch_one(pool)
         .await
         .expect("sessions countable")
+}
+
+/// A suspended account's refresh cookie renews nothing, and still nothing
+/// once the suspension is lifted; neither does a pending account's.
+#[sqlx::test(migrations = "../../migrations")]
+#[ignore = "requires a database; run with --include-ignored"]
+async fn a_suspended_or_pending_accounts_refresh_cookie_renews_nothing(pool: PgPool) {
+    let member = insert_person(&pool, "member", "user", "active").await;
+    let waiting = insert_person(&pool, "waiting", "user", "active").await;
+    let tokens = sign_in(&pool, member, "member", InstanceRole::User).await;
+    let waiting_tokens = sign_in(&pool, waiting, "waiting", InstanceRole::User).await;
+    assert!(
+        renews(&pool, &tokens).await,
+        "the active account must renew first"
+    );
+
+    suspend(&pool, member).await;
+    assert!(!renews(&pool, &tokens).await, "a suspended account renewed");
+    unsuspend(&pool, member).await;
+    assert!(
+        !renews(&pool, &tokens).await,
+        "lifting the suspension revived a session"
+    );
+
+    set_pending(&pool, waiting).await;
+    assert!(
+        !renews(&pool, &waiting_tokens).await,
+        "a pending account renewed"
+    );
 }
 
 /// A sign-in waiting on the actor row while a suspension holds it is
@@ -750,6 +803,60 @@ async fn a_suspension_misses_no_session_made_while_it_waits(pool: PgPool) {
         0,
         "the session made while the suspension waited is still live"
     );
+}
+
+/// A suspended member signs out through the navigation bar's form, though
+/// their ended session's pages carry no token.
+#[sqlx::test(migrations = "../../migrations")]
+#[ignore = "requires a database; run with --include-ignored"]
+async fn a_suspended_member_signs_out_through_the_form(pool: PgPool) {
+    let member = insert_person(&pool, "member", "user", "active").await;
+    let tokens = sign_in(&pool, member, "member", InstanceRole::User).await;
+    suspend(&pool, member).await;
+    let cookies = format!(
+        "__Host-noombat_session={}; __Host-noombat_refresh={}",
+        tokens.access_token, tokens.refresh_token
+    );
+    let page = build_router(test_state(pool.clone()))
+        .oneshot(
+            Request::builder()
+                .uri("/chat")
+                .header("cookie", &cookies)
+                .body(Body::empty())
+                .expect("request"),
+        )
+        .await
+        .expect("the router is infallible");
+    let body = axum::body::to_bytes(page.into_body(), 1024 * 1024)
+        .await
+        .expect("page body");
+    let body = String::from_utf8_lossy(&body);
+    assert!(
+        body.contains(r#"action="/api/v1/auth/logout""#),
+        "no Sign out control"
+    );
+
+    let response = build_router(test_state(pool.clone()))
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/auth/logout")
+                .header("cookie", &cookies)
+                .header("sec-fetch-site", "same-origin")
+                .header("content-type", "application/x-www-form-urlencoded")
+                .body(Body::empty())
+                .expect("request"),
+        )
+        .await
+        .expect("the router is infallible");
+    assert_eq!(response.status(), StatusCode::SEE_OTHER);
+    let cleared = response
+        .headers()
+        .get_all("set-cookie")
+        .iter()
+        .filter(|v| v.to_str().is_ok_and(|v| v.contains("Max-Age=0")))
+        .count();
+    assert_eq!(cleared, 2, "both cookies must be cleared");
 }
 
 /// Silencing withholds reach, not access: whatever refuses suspended and

@@ -22,7 +22,7 @@
 // it the server disables session authentication entirely and both
 // routes below answer 503.
 
-import type { APIRequestContext, BrowserContext } from "@playwright/test";
+import type { APIRequestContext, BrowserContext, Page } from "@playwright/test";
 import { test } from "@playwright/test";
 
 const BASE_URL = process.env.BASE_URL ?? "https://localhost:8443";
@@ -162,6 +162,48 @@ export async function requireSession(
   test.skip(token === null, "this instance issues no sessions; NOOMBAT_JWT_SECRET is unset");
   // The line above throws when it fires, so the token is present here.
   return token ?? "";
+}
+
+/**
+ * Sign a seeded fixture account in through the browser context's own
+ * request client, so that the browser holds both cookies the server sets,
+ * the access token's and the refresh token's, as after a sign-in on the
+ * login page. A skip off CI when the instance issues no sessions.
+ */
+export async function requireBrowserSession(
+  context: BrowserContext,
+  workerIndex: number,
+): Promise<void> {
+  const username = sessionUsername(workerIndex);
+  const signedIn = await context.request.post("/api/v1/auth/login", {
+    data: { username, auth_key: AUTH_KEY },
+  });
+  if (signedIn.status() !== 200 && process.env.CI) {
+    throw new Error(
+      `no session could be obtained for ${username} (login returned ${signedIn.status()})`,
+    );
+  }
+  // eslint-disable-next-line playwright/no-skipped-test -- conditional, and CI cannot reach it
+  test.skip(
+    signedIn.status() !== 200,
+    "this instance issues no sessions; NOOMBAT_JWT_SECRET is unset",
+  );
+}
+
+/**
+ * Sign out with the navigation bar's Sign out control, opening the Menu
+ * first where a narrow screen folds the bar's links into it.
+ */
+export async function signOut(page: Page): Promise<void> {
+  const menu = page.locator("body > nav > details > summary");
+  if (await menu.isVisible()) await menu.click();
+  const answered = page.waitForResponse(
+    (response) => new URL(response.url()).pathname === "/api/v1/auth/logout",
+  );
+  await page.getByRole("button", { name: "Sign out" }).click();
+  await answered;
+  await page.waitForURL((url) => url.pathname === "/");
+  await page.waitForLoadState();
 }
 
 /** Put the session on the browser, so that page navigations carry it. */

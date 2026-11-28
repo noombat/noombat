@@ -11,7 +11,8 @@ port = 8443
 max_connections = 5
 open_registrations = true
 
-# Redis connection URL (optional; enables rate limiting and session storage).
+# Redis connection URL (optional), where the rate-limit counters are shared
+# across server processes; without it, each process counts on its own.
 # redis_url = "redis://127.0.0.1:6379"
 
 # JWT signing secret for session tokens (HS256, >= 32 bytes).
@@ -19,10 +20,12 @@ open_registrations = true
 # that acts for an account is unreachable.
 # jwt_secret = "change-this-to-a-random-secret-at-least-32-bytes-long"
 
-# Access-token lifetime in seconds (default: 900 = 15 min).
+# How long one access token lasts, in seconds (default: 900 = 15 min): how
+# often a browser renews its session, and how long a bearer token reads.
 # access_ttl_secs = 900
 
-# Refresh-token lifetime in seconds (default: 2592000 = 30 days).
+# How long a browser stays signed in without a request, in seconds (default:
+# 2592000 = 30 days).
 # refresh_ttl_secs = 2592000
 
 # ORCID OAuth credentials (obtain from https://orcid.org/developer-tools).

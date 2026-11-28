@@ -27,6 +27,7 @@ import { decryptBlob, fetchBlob, type CredentialBlob } from "../src/chat/blob";
 import { decryptAndVerify, encryptMessage } from "../src/chat/crypto";
 import { provisionChat, uint8ToBase64 } from "../src/chat/provision";
 import { KeyLookups, resolveRecipient } from "../src/chat/recipient";
+import { holdBearer } from "../src/chat/session";
 
 function need(name: string): string {
   const value = process.env[name];
@@ -60,7 +61,7 @@ const bytes = (b64: string): Uint8Array => Uint8Array.from(atob(b64), (c) => c.c
 /** Act as the browser of the member `token` signs in: the page's relative
  *  URLs reach the instance, and the session is theirs. */
 function signInAs(token: string): void {
-  vi.stubGlobal("sessionStorage", { getItem: () => token });
+  holdBearer(token);
   vi.stubGlobal("fetch", (url: string, init?: RequestInit) => realFetch(new URL(url, BASE), init));
 }
 

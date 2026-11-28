@@ -48,46 +48,69 @@ const CHAT_SOCKET: &str = "/api/v1/chat/ws";
 const FORM_LIMIT: usize = 2 * 1024 * 1024;
 
 /// Set by the authentication middleware on a request whose viewer the
-/// session cookie names: the session's id, if its access token names one.
+/// session cookie names, or a renewal from the refresh cookie: the
+/// session's id.
 #[derive(Clone, Copy, Debug)]
 pub struct CookieSession {
-    pub session_id: Option<Uuid>,
+    pub session_id: Uuid,
 }
 
 /// The session's token, masked afresh for this answer, for a page to
-/// carry; none for a visitor whose request carries no session cookie.
-pub struct CsrfToken(Option<String>);
+/// carry; none for a visitor whose request carries no session cookie, and
+/// none for a session that has ended (a suspended member's pages, which
+/// still read). `signed_in` is whether a cookie session was found at all,
+/// which the Sign out control follows.
+pub struct CsrfToken {
+    token: Option<String>,
+    signed_in: bool,
+}
 
 impl CsrfToken {
     /// A page rendered with no session, which carries no token.
     pub fn absent() -> Self {
-        Self(None)
+        Self {
+            token: None,
+            signed_in: false,
+        }
     }
 
     pub fn value(&self) -> Option<&str> {
-        self.0.as_deref()
+        self.token.as_deref()
+    }
+
+    /// Whether the page is rendered for a browser's own session.
+    pub fn signed_in(&self) -> bool {
+        self.signed_in
     }
 }
 
+/// A page whose token cannot be read is not rendered: without it the page
+/// would offer forms, sign-out among them, that every write then refuses
+/// as forged. The answer is the 503 the middleware gives an outage.
 impl FromRequestParts<AppState> for CsrfToken {
-    type Rejection = std::convert::Infallible;
+    type Rejection = ApiError;
 
     async fn from_request_parts(
         parts: &mut axum::http::request::Parts,
         state: &AppState,
     ) -> Result<Self, Self::Rejection> {
-        let Some(CookieSession {
-            session_id: Some(id),
-        }) = parts.extensions.get::<CookieSession>().copied()
+        let Some(CookieSession { session_id }) = parts.extensions.get::<CookieSession>().copied()
         else {
-            return Ok(Self(None));
+            return Ok(Self::absent());
         };
-        let token = noombat_identity::session::csrf_token(&state.pool, id)
+        let token = noombat_identity::session::csrf_token(&state.pool, session_id)
             .await
-            .ok()
-            .flatten()
+            .map_err(|e| {
+                tracing::error!(error = %e, "the page's CSRF token was not read");
+                ApiError(noombat_core::error::NoombatError::ServiceUnavailable(
+                    "sessions cannot be read just now; try again shortly".into(),
+                ))
+            })?
             .and_then(|token| noombat_identity::session::mask_csrf_token(&token));
-        Ok(Self(token))
+        Ok(Self {
+            token,
+            signed_in: true,
+        })
     }
 }
 
@@ -123,22 +146,29 @@ pub async fn protect(
         Ok(found) => found,
         Err(status) => return status.into_response(),
     };
-    let Some(session_id) = session.session_id else {
-        return refuse(&headers, Refusal::SignInAgain);
-    };
-    let expected = match noombat_identity::session::csrf_token(&state.pool, session_id).await {
-        Ok(expected) => expected,
-        Err(error) => return ApiError(error).into_response(),
-    };
-    let sent = sent
-        .as_deref()
-        .and_then(noombat_identity::session::unmask_csrf_token);
-    match (sent, expected) {
-        (Some(sent), Some(expected)) if bool::from(sent.as_bytes().ct_eq(expected.as_bytes())) => {
+    let expected =
+        match noombat_identity::session::csrf_token(&state.pool, session.session_id).await {
+            Ok(expected) => expected,
+            Err(error) => return ApiError(error).into_response(),
+        };
+    match expected {
+        Some(expected) if token_matches(sent.as_deref(), &expected) => {
             private(next.run(request).await)
         }
         _ => refuse(&headers, Refusal::Token),
     }
+}
+
+/// Whether `sent`, a page's masked copy, stands for the session's token
+/// `expected`, compared in constant time.
+pub(crate) fn token_matches(sent: Option<&str>, expected: &str) -> bool {
+    sent.and_then(noombat_identity::session::unmask_csrf_token)
+        .is_some_and(|sent| bool::from(sent.as_bytes().ct_eq(expected.as_bytes())))
+}
+
+/// Refused for carrying no valid token, in the form the asker reads.
+pub(crate) fn refused_token(headers: &HeaderMap) -> Response {
+    refuse(headers, Refusal::Token)
 }
 
 /// An answer to a session can carry its token or the member's own data,
@@ -253,15 +283,12 @@ enum Refusal {
     Elsewhere,
     /// It carried no token, or not this session's.
     Token,
-    /// Its access token names no session.
-    SignInAgain,
 }
 
 impl Refusal {
     fn message_key(self) -> &'static str {
         match self {
             Self::Elsewhere | Self::Token => "csrf_refused",
-            Self::SignInAgain => "csrf_sign_in_again",
         }
     }
 
@@ -269,7 +296,6 @@ impl Refusal {
         match self {
             Self::Elsewhere => "this request did not come from this instance's own pages",
             Self::Token => "this request carried no valid CSRF token",
-            Self::SignInAgain => "this session predates a security update: sign in again",
         }
     }
 }

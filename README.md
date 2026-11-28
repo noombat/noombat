@@ -115,7 +115,7 @@ noombat/
 │   └── noombat-server/           # Binary entry point, configuration, and migration runner.
 ├── frontend/                     # SolidJS islands, HTMX assets, and auth scripts (pnpm).
 │   └── src/
-│       ├── auth.ts               # Client-side split key derivation and token refresh.
+│       ├── auth.ts               # Client-side split key derivation.
 │       ├── chat/                 # SolidJS chat island, OpenPGP.js crypto, Autocrypt state machine, credential blob.
 │       ├── editor/               # SolidJS (Markdown and LaTeX) editor island.
 │       └── htmx.ts               # HTMX bundled entry point.
@@ -149,18 +149,18 @@ Environment variables take precedence.
 
 ### Authentication
 
-| Key                | Env Var                    | Description                                                      |
-|--------------------|----------------------------|------------------------------------------------------------------|
-| `jwt_secret`       | `NOOMBAT_JWT_SECRET`       | JWT signing secret (HS256, ≥ 32 bytes). Required for production. |
-| `access_ttl_secs`  | `NOOMBAT_ACCESS_TTL_SECS`  | Access-token lifetime in seconds (default `900`).                |
-| `refresh_ttl_secs` | `NOOMBAT_REFRESH_TTL_SECS` | Refresh-token lifetime in seconds (default `2592000`).           |
+| Key                | Env Var                    | Description                                                                                                                             |
+|--------------------|----------------------------|-----------------------------------------------------------------------------------------------------------------------------------------|
+| `jwt_secret`       | `NOOMBAT_JWT_SECRET`       | JWT signing secret (HS256, ≥ 32 bytes). Required for production.                                                                        |
+| `access_ttl_secs`  | `NOOMBAT_ACCESS_TTL_SECS`  | How long one access token lasts, in seconds (default `900`): how often a browser renews its session, and how long a bearer token reads. |
+| `refresh_ttl_secs` | `NOOMBAT_REFRESH_TTL_SECS` | How long a browser stays signed in without a request, in seconds (default `2592000`).                                                   |
 
 ### Registration and federation
 
-| Key                  | Env Var                      | Description                                                       |
-|----------------------|------------------------------|-------------------------------------------------------------------|
-| `open_registrations` | `NOOMBAT_OPEN_REGISTRATIONS` | Enable open registration (default `true`).                        |
-| `redis_url`          | `NOOMBAT_REDIS_URL`          | Redis connection URL (enables rate limiting and session storage). |
+| Key                  | Env Var                      | Description                                                                |
+|----------------------|------------------------------|----------------------------------------------------------------------------|
+| `open_registrations` | `NOOMBAT_OPEN_REGISTRATIONS` | Enable open registration (default `true`).                                 |
+| `redis_url`          | `NOOMBAT_REDIS_URL`          | Redis connection URL (rate-limit counters shared across server processes). |
 
 ### ORCID integration
 
@@ -227,34 +227,34 @@ Do not use `SSL_CERT_FILE` for this. It replaces the trust store rather than ext
 
 ### API (JSON)
 
-| Path                                      | Method | Description                                              |
-|-------------------------------------------|--------|----------------------------------------------------------|
-| `/api/v1/auth/register`                   | POST   | Register a local account.                                |
-| `/api/v1/auth/login`                      | POST   | Log in (returns session tokens).                         |
-| `/api/v1/auth/refresh`                    | POST   | Refresh session tokens.                                  |
-| `/api/v1/auth/logout`                     | POST   | Revoke session.                                          |
-| `/api/v1/auth/password`                   | POST   | Set password (OAuth account upgrade).                    |
-| `/api/v1/auth/totp/enrol`                 | POST   | Begin TOTP enrolment.                                    |
-| `/api/v1/auth/totp/verify`                | POST   | Verify and enable TOTP.                                  |
-| `/api/v1/auth/totp`                       | DELETE | Disable TOTP.                                            |
-| `/api/v1/auth/mastodon`                   | POST   | Initiate Mastodon OAuth sign-in.                         |
-| `/api/v1/auth/mastodon/link`              | POST   | Link a Mastodon account.                                 |
-| `/api/v1/auth/mastodon/callback`          | GET    | Mastodon OAuth callback.                                 |
-| `/api/v1/auth/orcid`                      | POST   | Initiate ORCID OAuth sign-in.                            |
-| `/api/v1/auth/orcid/link`                 | POST   | Link an ORCID iD.                                        |
-| `/api/v1/auth/orcid/callback`             | GET    | ORCID OAuth callback.                                    |
-| `/api/v1/me/chatmail_cred`                | GET    | Retrieve encrypted credential blob.                      |
-| `/api/v1/me/chatmail_cred`                | PUT    | Store encrypted credential blob.                         |
-| `/api/v1/me/chat_key`                     | PUT    | Publish your chat public key.                            |
-| `/api/v1/chat/keys/{address}`             | GET    | Read a member's published chat key.                      |
-| `/api/v1/chat/keys/by-handle/{handle}`    | GET    | Read a chat key by `@user@domain`.                       |
-| `/api/v1/chat/reports`                    | POST   | Submit a chat message report.                            |
-| `/api/v1/chat/ws`                         | GET    | Chat WebSocket (upgrade).                                |
-| `/api/v1/admin/actors/{id}/suspend`       | POST   | Suspend an actor (moderator/admin).                      |
-| `/api/v1/admin/actors/{id}/unsuspend`     | POST   | Unsuspend an actor (moderator/admin; not an erased one). |
-| `/api/v1/admin/chat-reports/{id}/resolve` | POST   | Resolve a chat report (moderator/admin).                 |
-| `/api/v1/admin/chat-reports`              | GET    | List open chat reports (moderator/admin).                |
-| `/api/v1/admin/reports`                   | GET    | List open AP reports (moderator/admin).                  |
+| Path                                      | Method | Description                                                                                                              |
+|-------------------------------------------|--------|--------------------------------------------------------------------------------------------------------------------------|
+| `/api/v1/auth/register`                   | POST   | Register a local account (sets the session cookies).                                                                     |
+| `/api/v1/auth/login`                      | POST   | Log in (returns session tokens and sets the session cookies).                                                            |
+| `/api/v1/auth/refresh`                    | POST   | Refresh session tokens, once per refresh token (also sets the session cookies, ending another session the browser held). |
+| `/api/v1/auth/logout`                     | POST   | End a session: the one a JSON `refresh_token` names, or the browser's, with the page's token.                            |
+| `/api/v1/auth/password`                   | POST   | Set password (OAuth account upgrade).                                                                                    |
+| `/api/v1/auth/totp/enrol`                 | POST   | Begin TOTP enrolment.                                                                                                    |
+| `/api/v1/auth/totp/verify`                | POST   | Verify and enable TOTP.                                                                                                  |
+| `/api/v1/auth/totp`                       | DELETE | Disable TOTP.                                                                                                            |
+| `/api/v1/auth/mastodon`                   | POST   | Initiate Mastodon OAuth sign-in.                                                                                         |
+| `/api/v1/auth/mastodon/link`              | POST   | Link a Mastodon account.                                                                                                 |
+| `/api/v1/auth/mastodon/callback`          | GET    | Mastodon OAuth callback.                                                                                                 |
+| `/api/v1/auth/orcid`                      | POST   | Initiate ORCID OAuth sign-in.                                                                                            |
+| `/api/v1/auth/orcid/link`                 | POST   | Link an ORCID iD.                                                                                                        |
+| `/api/v1/auth/orcid/callback`             | GET    | ORCID OAuth callback.                                                                                                    |
+| `/api/v1/me/chatmail_cred`                | GET    | Retrieve encrypted credential blob.                                                                                      |
+| `/api/v1/me/chatmail_cred`                | PUT    | Store encrypted credential blob.                                                                                         |
+| `/api/v1/me/chat_key`                     | PUT    | Publish your chat public key.                                                                                            |
+| `/api/v1/chat/keys/{address}`             | GET    | Read a member's published chat key.                                                                                      |
+| `/api/v1/chat/keys/by-handle/{handle}`    | GET    | Read a chat key by `@user@domain`.                                                                                       |
+| `/api/v1/chat/reports`                    | POST   | Submit a chat message report.                                                                                            |
+| `/api/v1/chat/ws`                         | GET    | Chat WebSocket (upgrade).                                                                                                |
+| `/api/v1/admin/actors/{id}/suspend`       | POST   | Suspend an actor (moderator/admin).                                                                                      |
+| `/api/v1/admin/actors/{id}/unsuspend`     | POST   | Unsuspend an actor (moderator/admin; not an erased one).                                                                 |
+| `/api/v1/admin/chat-reports/{id}/resolve` | POST   | Resolve a chat report (moderator/admin).                                                                                 |
+| `/api/v1/admin/chat-reports`              | GET    | List open chat reports (moderator/admin).                                                                                |
+| `/api/v1/admin/reports`                   | GET    | List open AP reports (moderator/admin).                                                                                  |
 
 ### ActivityPub and discovery
 

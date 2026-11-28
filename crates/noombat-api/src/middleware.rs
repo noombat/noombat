@@ -2,11 +2,17 @@
 // SPDX-FileCopyrightText: 2026 Gabriel Henrique Lopes Gomes Alves Nunes
 //! Axum authentication middleware and response security headers.
 //!
-//! Resolves the authenticated viewer from the request (a JWT session
+//! Resolves the authenticated viewer from the request (a JWT access
 //! token, carried either as a bearer header or as the session cookie)
-//! and inserts it as a request extension for downstream handlers. A
-//! database error while resolving the viewer answers 503 rather than
-//! serving the request as anonymous.
+//! and inserts it as a request extension for downstream handlers. An
+//! access token reads only while its session stands, so signing out, or
+//! signing in as someone else on the same browser, ends it at once.
+//!
+//! A browser request with no usable access token renews from its refresh
+//! cookie: the session's expiry slides forward, a new access token names
+//! the same session, and both cookies go back on the answer. A database
+//! error while resolving or renewing answers 503 rather than serving the
+//! request as anonymous.
 //!
 //! Authorisation is **not** performed here, with one exception: a viewer
 //! whose account may not sign in, suspended or awaiting admission, is
@@ -26,6 +32,7 @@ use axum::http::{HeaderName, HeaderValue, Request, header, header::AUTHORIZATION
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use noombat_core::error::NoombatError;
+use noombat_identity::session::Renewal;
 use tower_http::set_header::SetResponseHeaderLayer;
 use tracing::{debug, error};
 
@@ -56,6 +63,8 @@ pub struct Viewer {
     pub instance_role: noombat_core::actor::InstanceRole,
     /// Gates whether the request proceeds at all.
     pub actor_status: noombat_core::actor::ActorStatus,
+    /// The session the access token names.
+    pub session_id: uuid::Uuid,
 }
 
 /// Each delegates to the enum predicate in
@@ -87,30 +96,63 @@ impl Viewer {
 
 /// Axum middleware function (for use with [`axum::middleware::from_fn_with_state`]).
 ///
-/// Resolves the authenticated viewer and inserts it as a request extension.
-/// Refuses a write by a viewer whose account may not sign in, and performs
-/// no other authorisation check.
+/// Resolves the authenticated viewer and inserts it as a request extension,
+/// renewing a browser's session from its refresh cookie when its access
+/// token is unusable. Refuses a write by a viewer whose account may not
+/// sign in, and performs no other authorisation check.
 pub async fn authentication(
     State(state): State<AppState>,
     mut request: Request<Body>,
     next: Next,
 ) -> Response {
-    // The token is copied out before the lookup rather than borrowed
+    // The tokens are copied out before the lookup rather than borrowed
     // across it. `axum::body::Body` is not `Sync`, so a `&Request<Body>`
     // held across an await makes this future non-`Send` and the layer
     // stops satisfying `Service`.
     let token = bearer_or_cookie_token(&request).map(|(token, cookie)| (token.to_owned(), cookie));
+    let bearer = token.as_ref().is_some_and(|(_, cookie)| !cookie);
 
     let resolved = match &token {
         Some((token, _)) => resolve_viewer(&state, token).await,
         None => Resolution::Unusable,
     };
-    let (viewer, session_id) = match resolved {
-        Resolution::Resolved(viewer, session_id) => (viewer, session_id),
+    let (viewer, from_cookie, renewal) = match resolved {
+        Resolution::Resolved(viewer) => (viewer, token.is_some_and(|(_, cookie)| cookie), None),
         Resolution::Unavailable => return unavailable(),
-        Resolution::Unusable => return next.run(request).await,
+        Resolution::Unusable => {
+            let refresh = (!bearer && renews(&request))
+                .then(|| crate::cookie::refresh_token(request.headers()).map(str::to_owned))
+                .flatten();
+            let (Some(refresh), Some(config)) = (refresh, state.session_config.as_ref()) else {
+                return next.run(request).await;
+            };
+            let page_load = request
+                .headers()
+                .get("sec-fetch-mode")
+                .is_some_and(|mode| mode == "navigate");
+            match noombat_identity::session::renew_session(&state.pool, config, &refresh, page_load)
+                .await
+            {
+                Ok(Some(renewal)) => {
+                    let viewer = Viewer {
+                        actor_id: renewal.actor_id,
+                        username: renewal.username.clone(),
+                        instance_role: renewal.instance_role,
+                        actor_status: renewal.actor_status,
+                        session_id: renewal.session_id,
+                    };
+                    (viewer, true, Some((renewal, refresh)))
+                }
+                // A dead cookie is left alone: clearing it could land
+                // after a newer cookie a concurrent sign-in set.
+                Ok(None) => return next.run(request).await,
+                Err(e) => {
+                    error!(error = %e, "session renewal failed");
+                    return unavailable();
+                }
+            }
+        }
     };
-    let from_cookie = token.is_some_and(|(_, cookie)| cookie);
 
     // Reads go on while the token lasts for an account that may not sign
     // in, so the pages telling the member why still render.
@@ -120,13 +162,33 @@ pub async fn authentication(
     }
     debug!(username = %viewer.username, "viewer resolved");
     if from_cookie {
-        request
-            .extensions_mut()
-            .insert(crate::csrf::CookieSession { session_id });
+        request.extensions_mut().insert(crate::csrf::CookieSession {
+            session_id: viewer.session_id,
+        });
     }
     request.extensions_mut().insert(viewer);
 
-    next.run(request).await
+    let mut response = next.run(request).await;
+    if let Some((renewal, refresh)) = renewal {
+        renewed(&mut response, &renewal, &refresh);
+    }
+    response
+}
+
+/// The renewed session's cookies on whatever the request answered, and no
+/// cache keeping it: it carries the refresh token.
+fn renewed(response: &mut Response, renewal: &Renewal, refresh: &str) {
+    crate::cookie::set_session_cookies(
+        response,
+        &renewal.access_token,
+        renewal.expires_in,
+        refresh,
+        renewal.refresh_expires_in,
+    );
+    response.headers_mut().insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("private, no-store"),
+    );
 }
 
 /// The answer to a request whose session could not be read.
@@ -135,6 +197,27 @@ fn unavailable() -> Response {
         "sessions cannot be read just now; try again shortly".into(),
     ))
     .into_response()
+}
+
+/// Whether a request without a usable access token may renew from its
+/// refresh cookie: not for static files, media or `/.well-known/`, nor for
+/// the routes that set or clear the session cookies themselves.
+fn renews(request: &Request<Body>) -> bool {
+    const OWN_COOKIES: [&str; 8] = [
+        "/api/v1/auth/login",
+        "/api/v1/auth/register",
+        "/api/v1/auth/refresh",
+        "/api/v1/auth/logout",
+        "/api/v1/auth/mastodon",
+        "/api/v1/auth/orcid",
+        "/api/v1/auth/mastodon/callback",
+        "/api/v1/auth/orcid/callback",
+    ];
+    let path = request.uri().path();
+    !OWN_COOKIES.contains(&path)
+        && !["/assets/", "/media/", "/.well-known/"]
+            .iter()
+            .any(|root| path.starts_with(root))
 }
 
 /// Whether the request is a write that may act as the signed-in account:
@@ -185,15 +268,14 @@ fn administers(request: &Request<Body>) -> bool {
 /// no third way in: an instance-wide token that named its account from
 /// the request path would let one secret act as every user.
 fn bearer_or_cookie_token(request: &Request<Body>) -> Option<(&str, bool)> {
-    // 1. Try Authorisation header.
     let token_from_header = request
         .headers()
         .get(AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
         .and_then(|h| h.strip_prefix("Bearer "));
 
-    // 2. Try the session cookie: two count as none, so the order the
-    // browser sends them in does not decide which session a page runs on.
+    // Two session cookies count as none, so the order the browser sends
+    // them in does not decide which session a page runs on.
     let token_from_cookie = crate::cookie::single(request.headers(), crate::cookie::COOKIE_NAME);
 
     token_from_header
@@ -203,68 +285,45 @@ fn bearer_or_cookie_token(request: &Request<Body>) -> Option<(&str, bool)> {
 
 /// What an access token comes to.
 enum Resolution {
-    /// The viewer, and the session the token was issued with when it names
-    /// one.
-    Resolved(Viewer, Option<uuid::Uuid>),
-    /// Not a valid token, or one whose actor no longer exists.
+    Resolved(Viewer),
+    /// Not a valid token, or one naming no session, or a session that has
+    /// ended for an account that may sign in.
     Unusable,
     /// The database could not say.
     Unavailable,
 }
 
-/// Turn a session token into the viewer it names, and the session it was
-/// issued with when it names one.
-///
-/// A valid token whose actor no longer exists resolves to nothing, so a
-/// session outlives its account by one request at most.
+/// Turn an access token into the viewer it names: one indexed lookup, on
+/// the actor's id and the token's session, which reads while the session
+/// stands, or while the account may not sign in. A token naming no session
+/// resolves no one.
 async fn resolve_viewer(state: &AppState, token: &str) -> Resolution {
-    // A JWT session token is the only thing that identifies a caller.
     let Some(session_config) = state.session_config.as_ref() else {
         return Resolution::Unusable;
     };
     let Ok(claims) = noombat_identity::session::verify_access_token(token, session_config) else {
         return Resolution::Unusable;
     };
-    let Ok(actor_id) = uuid::Uuid::parse_str(&claims.sub) else {
+    let (Ok(actor_id), Some(Ok(session_id))) = (
+        uuid::Uuid::parse_str(&claims.sub),
+        claims.sid.as_deref().map(uuid::Uuid::parse_str),
+    ) else {
         return Resolution::Unusable;
     };
-
-    // One indexed lookup, on the id rather than the username, because
-    // the id is what the token asserts and a username can be reissued.
-    let found = sqlx::query_as::<
-        _,
-        (
-            noombat_core::actor::InstanceRole,
-            noombat_core::actor::ActorStatus,
-        ),
-    >(
-        "SELECT instance_role, actor_status FROM actors WHERE id = $1 AND is_local = TRUE",
-    )
-    .bind(actor_id)
-    .fetch_optional(&state.pool)
-    .await;
-    let (instance_role, actor_status) = match found {
-        Ok(Some(row)) => row,
-        Ok(None) => return Resolution::Unusable,
-        Err(e) => {
-            error!(error = %e, "viewer resolution failed");
-            return Resolution::Unavailable;
-        }
-    };
-
-    let session_id = claims
-        .sid
-        .as_deref()
-        .and_then(|sid| uuid::Uuid::parse_str(sid).ok());
-    Resolution::Resolved(
-        Viewer {
+    match noombat_identity::session::resolve_access(&state.pool, actor_id, session_id).await {
+        Ok(Some((instance_role, actor_status))) => Resolution::Resolved(Viewer {
             actor_id,
             username: claims.username,
             instance_role,
             actor_status,
-        },
-        session_id,
-    )
+            session_id,
+        }),
+        Ok(None) => Resolution::Unusable,
+        Err(e) => {
+            error!(error = %e, "viewer resolution failed");
+            Resolution::Unavailable
+        }
+    }
 }
 
 // ..... Response security headers .....

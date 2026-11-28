@@ -104,16 +104,20 @@ struct Config {
     /// Whether article (long-form post) support is enabled (default `false`).
     #[serde(default)]
     articles_enabled: bool,
-    /// Redis connection URL (e.g. `redis://redis:6379`).
-    /// If unset, rate limiting and session storage are disabled.
+    /// Redis connection URL (e.g. `redis://redis:6379`), where the
+    /// rate-limit counters are shared across server processes. If unset,
+    /// each process counts on its own.
     redis_url: Option<Secret>,
     /// JWT signing secret for session tokens (HS256). Must be at
     /// least 32 bytes. If unset or blank, session-based auth is disabled.
     jwt_secret: Option<Secret>,
-    /// Access-token lifetime in seconds (default: 900 = 15 min).
+    /// How long one access token lasts, in seconds (default: 900 = 15
+    /// min): how often a browser renews its session, and how long a bearer
+    /// token reads.
     #[serde(default = "default_access_ttl")]
     access_ttl_secs: i64,
-    /// Refresh-token lifetime in seconds (default: 2592000 = 30 days).
+    /// How long a browser stays signed in without a request, in seconds
+    /// (default: 2592000 = 30 days).
     #[serde(default = "default_refresh_ttl")]
     refresh_ttl_secs: i64,
     /// ORCID OAuth client ID.

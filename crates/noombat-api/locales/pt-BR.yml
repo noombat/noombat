@@ -428,7 +428,6 @@ account_link_mastodon: "Vincular Mastodon"
 account_link_orcid: "Vincular ORCID iD"
 csrf_refused_title: "Alteração não feita"
 csrf_refused: "Esta página não pôde fazer essa alteração: ela pode estar desatualizada, ou o pedido veio de outro lugar. Recarregue a página e tente de novo."
-csrf_sign_in_again: "Sua sessão começou antes de uma atualização de segurança. Entre de novo para fazer alterações."
 csrf_refused_home: "Ir para a página inicial"
 session_ended_sign_in: "Sua sessão terminou. Recarregue a página para entrar de novo."
 oauth_refused_title: "Não concluído"
@@ -458,3 +457,6 @@ auth_upgrade_password_failed: "Não foi possível definir a senha. Tente novamen
 # Announced to assistive technology after a feed swap.
 feed_loaded_announcement: "Publicações carregadas: %{count}"
 feed_loaded_none: "Não há mais publicações."
+
+# Sair.
+auth_sign_out: "Sair"

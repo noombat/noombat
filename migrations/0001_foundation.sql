@@ -173,7 +173,7 @@ CREATE TABLE actors (
     -- its INSERT is ON CONFLICT DO NOTHING, so a second erasure inherits the
     -- first one's timestamp.
     erased_at                    TIMESTAMPTZ, -- non-NULL = tombstoned; the purge clock
-    last_sign_in_at              TIMESTAMPTZ, -- last accepted credential presentation; NULL = never signed in. NOT updated_at, see below
+    last_sign_in_at              TIMESTAMPTZ, -- last sign-in, or a day's first page load that renewed a session; NULL = never signed in. NOT updated_at, see below
     created_at                   TIMESTAMPTZ NOT NULL DEFAULT now(),
     updated_at                   TIMESTAMPTZ NOT NULL DEFAULT now(),
     CONSTRAINT org_kind_is_for_organisations CHECK (
@@ -216,9 +216,10 @@ CREATE UNIQUE INDEX idx_actors_chatmail ON actors (lower(chatmail_addr))
 CREATE INDEX idx_actors_sanitiser_version ON actors (sanitiser_version) WHERE sanitiser_version = 0;
 
 -- NodeInfo's usage.users.activeMonth and activeHalfyear, which the schema
--- defines as users who SIGNED IN during the window. Both queries filter on
--- is_local and a lower bound on last_sign_in_at, so the index carries only
--- the rows they can return.
+-- defines as users who SIGNED IN during the window; a session renewed by a
+-- page load counts once a day, since it never signs in again. Both queries
+-- filter on is_local and a lower bound on last_sign_in_at, so the index
+-- carries only the rows they can return.
 --
 -- last_sign_in_at exists because updated_at cannot answer the question.
 -- trg_actors_updated_at below is BEFORE UPDATE ... FOR EACH ROW, so it moves
@@ -243,9 +244,11 @@ CREATE TABLE actor_aliases (
 
 -- ..... SESSIONS .....
 
--- Server-side session metadata. The access token itself is a short-lived
--- JWT verified statelessly; this table records each refresh token's hash
--- and provides an audit trail of active sessions.
+-- One row per session. The access token is a short-lived JWT naming its
+-- row; it reads only while the row's sign-in still stands. A browser's
+-- refresh cookie slides `expires_at` forward in place; the API's refresh
+-- revokes the row and inserts a successor carrying the same `csrf_token`,
+-- so the rows of one sign-in share `(actor_id, csrf_token)`.
 CREATE TABLE sessions (
     id              UUID PRIMARY KEY DEFAULT gen_random_uuid(),
     actor_id        UUID NOT NULL REFERENCES actors(id) ON DELETE CASCADE,

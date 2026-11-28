@@ -3,22 +3,23 @@
 
 /**
  * A chat report carries the member's credentials as their other chat calls
- * do: the bearer token when one is stored, and otherwise, the session
+ * do: the bearer token while one is held, and otherwise, the session
  * cookie authenticating it, the page's CSRF token. The suite runs without a
- * DOM, so the page's meta tag, session storage and `fetch` are stubbed.
+ * DOM, so the page's meta tag and `fetch` are stubbed.
  */
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { reportMessage } from "./report";
+import { holdBearer } from "./session";
 
 const message = { from: "bob@chat.example", body: "hello", timestamp: 1_700_000_000 };
 
-/** The request a report sends from a page holding `token`, with `bearer` stored. */
+/** The request a report sends from a page carrying `token`, holding `bearer`. */
 async function sent(token: string, bearer: string | null): Promise<RequestInit> {
   vi.stubGlobal("document", {
     querySelector: (selector: string) =>
       selector === 'meta[name="csrf-token"]' ? { content: token } : null,
   });
-  vi.stubGlobal("sessionStorage", { getItem: () => bearer });
+  holdBearer(bearer);
   const fetch = vi.fn().mockResolvedValue(new Response(null, { status: 201 }));
   vi.stubGlobal("fetch", fetch);
   await reportMessage(message);
@@ -29,6 +30,7 @@ async function sent(token: string, bearer: string | null): Promise<RequestInit> 
 
 afterEach(() => {
   vi.unstubAllGlobals();
+  holdBearer(null);
 });
 
 describe("a chat report", () => {
@@ -60,7 +62,7 @@ describe("a chat report", () => {
 
   it("never rejects, since nothing waits for it", async () => {
     vi.stubGlobal("document", { querySelector: () => null });
-    vi.stubGlobal("sessionStorage", { getItem: () => null });
+    holdBearer(null);
     vi.stubGlobal("fetch", () => Promise.reject(new TypeError("offline")));
     await expect(reportMessage(message)).resolves.toBeUndefined();
   });

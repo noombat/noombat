@@ -4,22 +4,26 @@ Playwright suite driving real browsers against a running Noombat stack. It cover
 
 ## Components
 
-| File                        | Purpose                                                    |
-| --------------------------- | ---------------------------------------------------------- |
-| `smoke.spec.ts`             | Pages render and permalinks resolve                        |
-| `accessibility.spec.ts`     | WCAG 2.2 AA, asserted with axe-core                        |
-| `security-headers.spec.ts`  | Response headers and the CSP                               |
-| `settings-lists.spec.ts`    | A settings list's add and remove, as htmx swaps them       |
-| `compose-form.spec.ts`      | The compose page's plain form, with its CSRF token         |
-| `reflow.spec.ts`            | No page scrolls sideways at 320 px; the navigation menu    |
-| `island-styles.spec.ts`     | The chat and editor islands' stylesheets reach their pages |
-| `oauth-start.spec.ts`       | The login page's ORCID button reaches the provider         |
-| `session.ts`                | Registers and signs in the accounts the specs use          |
-| `axe-fixture.ts`            | Wires axe-core into the Playwright fixture                 |
-| `playwright.config.ts`      | Six browser projects, three desktop and three mobile       |
-| `Caddyfile`                 | The stack's TLS front, on the host network (Linux only)    |
-| `playwright.chat.config.ts` | The chat stack's config, for `chat/` alone                 |
-| `chat/two-browsers.chat.ts` | Chat in two contexts: chat-interop check 19                |
+| File                        | Purpose                                                           |
+| --------------------------- | ----------------------------------------------------------------- |
+| `smoke.spec.ts`             | Pages render and permalinks resolve                               |
+| `accessibility.spec.ts`     | WCAG 2.2 AA, asserted with axe-core                               |
+| `security-headers.spec.ts`  | Response headers and the CSP                                      |
+| `settings-lists.spec.ts`    | A settings list's add and remove, as htmx swaps them              |
+| `compose-form.spec.ts`      | The compose page's plain form, with its CSRF token                |
+| `reflow.spec.ts`            | No page scrolls sideways at 320 px; the navigation menu           |
+| `island-styles.spec.ts`     | The chat and editor islands' stylesheets reach their pages        |
+| `oauth-start.spec.ts`       | The login page's ORCID button reaches the provider                |
+| `session-renewal.spec.ts`   | A lapsed access cookie renewed on the next page; Sign out         |
+| `session-ended.spec.ts`     | An htmx part asked for after the session ended says so            |
+| `htmx-fragments.spec.ts`    | What a modified server could send htmx, and what reaches the page |
+| `trusted-types.spec.ts`     | Trusted Types, as the server's policy requires them               |
+| `session.ts`                | Signs the seeded accounts in, and out through the navigation bar  |
+| `axe-fixture.ts`            | Wires axe-core into the Playwright fixture                        |
+| `playwright.config.ts`      | Six browser projects, three desktop and three mobile              |
+| `Caddyfile`                 | The stack's TLS front, on the host network (Linux only)           |
+| `playwright.chat.config.ts` | The chat stack's config, for `chat/` alone                        |
+| `chat/two-browsers.chat.ts` | Chat in two contexts: chat-interop check 19                       |
 
 This directory is its own pnpm project, `noombat-e2e`, separate from `frontend/` and with its own lockfile, `tsconfig.json` and ESLint config. Run `pnpm lint` and `pnpm typecheck` here; the frontend's do not cover it.
 

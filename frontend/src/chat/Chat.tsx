@@ -30,7 +30,7 @@ import { deriveBlobKey, deriveBothKeys } from "../auth";
 import { provisionChat, type ProvisionResult } from "./provision";
 import { Received } from "./received";
 import { reportMessage } from "./report";
-import { describeServerError } from "./server-error";
+import { describeServerError, reconnectsAfter } from "./server-error";
 
 // ..... Base64 helpers .....
 
@@ -110,6 +110,7 @@ interface ChatStrings {
   blocked: string;
   sendFailed: string;
   fetchFailed: string;
+  sessionEnded: string;
   serverFault: (detail: string) => string;
   encryptionUnavailable: string;
   decryptionFailed: string;
@@ -175,6 +176,7 @@ const TRANSLATIONS: Record<string, ChatStrings> = {
     blocked: "Messages to this address are blocked.",
     sendFailed: "The message could not be sent. Try again.",
     fetchFailed: "New messages could not be fetched.",
+    sessionEnded: "Your session has ended. Sign in again to keep chatting.",
     serverFault: (detail) => `The chat server reported an error: ${detail}`,
     encryptionUnavailable: "[the encryption module could not be loaded]",
     decryptionFailed: "[this message could not be decrypted]",
@@ -238,6 +240,7 @@ const TRANSLATIONS: Record<string, ChatStrings> = {
     blocked: "Messages to this address are blocked.",
     sendFailed: "The message could not be sent. Try again.",
     fetchFailed: "New messages could not be fetched.",
+    sessionEnded: "Your session has ended. Sign in again to keep chatting.",
     serverFault: (detail) => `The chat server reported an error: ${detail}`,
     encryptionUnavailable: "[the encryption module could not be loaded]",
     decryptionFailed: "[this message could not be decrypted]",
@@ -304,6 +307,7 @@ const TRANSLATIONS: Record<string, ChatStrings> = {
     blocked: "Mensagens para este endereço estão bloqueadas.",
     sendFailed: "Não foi possível enviar a mensagem. Tente novamente.",
     fetchFailed: "Não foi possível buscar novas mensagens.",
+    sessionEnded: "Sua sessão terminou. Entre novamente para continuar conversando.",
     serverFault: (detail) => `O servidor de chat informou um erro: ${detail}`,
     encryptionUnavailable: "[não foi possível carregar o módulo de criptografia]",
     decryptionFailed: "[não foi possível descriptografar esta mensagem]",
@@ -566,6 +570,7 @@ export default function Chat(props: ChatProps): JSX.Element {
     "login_failed",
     "connect_failed",
     "idle_timeout",
+    "session_ended",
   ]);
   /** The code the server closed this connection on, if any. */
   let closedFor: string | undefined;
@@ -624,8 +629,7 @@ export default function Chat(props: ChatProps): JSX.Element {
 
     ws.onclose = () => {
       setConnected(false);
-      // The relay refused this password: asking again cannot succeed.
-      if (closedFor === "login_failed") return;
+      if (!reconnectsAfter(closedFor)) return;
       // The error the server closed on stays shown until the next try.
       if (!closedFor) setStatus(strings().disconnected);
       // Reconnect with bounded exponential backoff and jitter.

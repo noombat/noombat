@@ -3,10 +3,19 @@
 //! Session management: JWT access-token issuance and opaque
 //! refresh-token lifecycle.
 //!
-//! Access tokens are short-lived JWTs (HS256) verified statelessly by
-//! the middleware. Refresh tokens are opaque random strings, of which
-//! the `sessions` table keeps only the hex SHA-256, enabling explicit
-//! revocation.
+//! A sign-in makes one `sessions` row. Its access token is a short-lived
+//! JWT (HS256) naming the row (`sid`); its refresh token is an opaque
+//! random string of which the row keeps only the hex SHA-256. A browser
+//! renews from its refresh token ([`renew_session`]): the row's expiry
+//! slides forward and a new access token names the same row, so nothing
+//! is spent and a lost answer costs nothing. The API's refresh
+//! ([`refresh_session`]) is single use: it revokes the row and inserts a
+//! successor.
+//!
+//! The rows of one sign-in are its lineage: they share `actor_id` and
+//! `csrf_token`, which a rotation copies. A sign-in stands while a row of
+//! its lineage is unrevoked and unexpired, and signing out revokes the
+//! whole lineage.
 //!
 //! Every issuing transaction admits the account before it writes a row: a
 //! sign-in takes the actor row's lock through its `UPDATE`, a rotation
@@ -16,7 +25,7 @@
 
 use chrono::{DateTime, TimeDelta, Utc};
 use jsonwebtoken::{DecodingKey, EncodingKey, Header, Validation, decode, encode};
-use noombat_core::actor::InstanceRole;
+use noombat_core::actor::{ActorStatus, InstanceRole};
 use noombat_core::error::{NoombatError, Result};
 use serde::{Deserialize, Serialize};
 use sqlx::{PgConnection, PgPool};
@@ -26,6 +35,19 @@ use uuid::Uuid;
 /// clocks that disagree.
 pub const ACCESS_TOKEN_LEEWAY_SECS: u64 = 60;
 
+/// Whether some row of `$alias`'s lineage still stands.
+macro_rules! lineage_stands {
+    ($alias:literal) => {
+        concat!(
+            "EXISTS (SELECT 1 FROM sessions l WHERE l.actor_id = ",
+            $alias,
+            ".actor_id AND l.csrf_token = ",
+            $alias,
+            ".csrf_token AND l.revoked_at IS NULL AND l.expires_at > now())"
+        )
+    };
+}
+
 /// The accounts that may hold a session.
 macro_rules! admitted {
     ($alias:literal) => {
@@ -34,6 +56,18 @@ macro_rules! admitted {
             ".is_local AND ",
             $alias,
             ".actor_status IN ('active', 'silenced')"
+        )
+    };
+}
+
+/// Whole seconds from now to a row's `expires_at`, floored at 0: the
+/// refresh cookie's lifetime.
+macro_rules! seconds_left {
+    ($alias:literal) => {
+        concat!(
+            "GREATEST(0, floor(EXTRACT(EPOCH FROM ",
+            $alias,
+            ".expires_at - now())))::bigint"
         )
     };
 }
@@ -57,10 +91,9 @@ pub struct AccessClaims {
     pub iat: i64,
     /// Expiration (Unix timestamp).
     pub exp: i64,
-    /// The `sessions` row this token was issued with, which ties a write
-    /// authenticated by the session cookie to that session's CSRF token.
-    /// Optional when read: a token without one still verifies, and is
-    /// refused only for those writes.
+    /// The `sessions` row this token was issued with. The token reads only
+    /// while that row's lineage stands; a token without one resolves no
+    /// one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sid: Option<String>,
 }
@@ -81,6 +114,9 @@ pub struct SessionTokens {
     /// The row the access token names.
     #[serde(skip)]
     pub session_id: Uuid,
+    /// Whole seconds until the row expires: the refresh cookie's lifetime.
+    #[serde(skip)]
+    pub refresh_expires_in: i64,
 }
 
 /// Configuration for session token lifetimes.
@@ -111,19 +147,17 @@ impl Default for SessionConfig {
 ///
 /// This exists so that `last_sign_in_at`, and therefore the NodeInfo
 /// active-user figures, cannot drift back into meaning something else.
-/// Every caller of [`create_session`] has to say which of these it is,
-/// rather than the distinction living in a comment that a future call
-/// site never reads.
+/// Every caller of [`create_session`] has to say which of these it is.
+/// A renewal is neither: it issues no row, and only a renewal on a page
+/// load is recorded, at most once a day ([`renew_session`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SessionOrigin {
     /// The actor presented credentials and they were accepted. This is a
     /// sign-in in the sense NodeInfo means, and it is recorded.
     SignIn,
     /// An existing session's refresh token was rotated. Nothing is
-    /// recorded: a refresh proves a client still holds a valid token,
-    /// which a background tab can do for the whole thirty-day refresh
-    /// lifetime without the person being there. Counting it would
-    /// reintroduce the over-count that `updated_at` produced.
+    /// recorded: a refresh proves a client still holds a valid token, not
+    /// that a person is there.
     Refresh,
 }
 
@@ -244,19 +278,21 @@ async fn insert(
     let refresh_token = random_token();
     let csrf_token = context.csrf_token.map_or_else(random_token, str::to_owned);
 
-    sqlx::query(
-        r#"INSERT INTO sessions
-               (id, actor_id, refresh_token, user_agent, ip_addr, expires_at, csrf_token)
-           VALUES ($1, $2, $3, $4, $5, $6, $7)"#,
-    )
+    let refresh_expires_in: i64 = sqlx::query_scalar(concat!(
+        "INSERT INTO sessions AS s \
+             (id, actor_id, refresh_token, user_agent, ip_addr, csrf_token, expires_at) \
+         VALUES ($1, $2, $3, $4, $5, $6, now() + make_interval(secs => $7::double precision)) \
+         RETURNING ",
+        seconds_left!("s")
+    ))
     .bind(session_id)
     .bind(actor_id)
     .bind(crate::email::hash_token(&refresh_token))
     .bind(context.user_agent)
     .bind(context.ip_addr)
-    .bind(now + TimeDelta::seconds(config.refresh_ttl_secs))
     .bind(&csrf_token)
-    .execute(&mut *conn)
+    .bind(config.refresh_ttl_secs)
+    .fetch_one(&mut *conn)
     .await?;
 
     Ok(SessionTokens {
@@ -267,6 +303,7 @@ async fn insert(
         username: username.to_owned(),
         csrf_token,
         session_id,
+        refresh_expires_in,
     })
 }
 
@@ -298,17 +335,177 @@ fn mint_access_token(
     )
 }
 
-/// The CSRF token of the session an access token names, while that session
-/// stands: a refresh replaces the cookie with one naming the new session,
-/// which carries the same token, so only a session ended by logout or a
-/// revocation still names this row, and its writes are refused.
+/// A session renewed from its refresh token: the same row, slid forward,
+/// with a new access token naming it.
+#[derive(Debug)]
+pub struct Renewal {
+    pub access_token: String,
+    /// The access token's lifetime in seconds.
+    pub expires_in: i64,
+    pub session_id: Uuid,
+    pub actor_id: Uuid,
+    pub username: String,
+    pub instance_role: InstanceRole,
+    pub actor_status: ActorStatus,
+    /// Unchanged by a renewal, so pages open before it keep working.
+    pub csrf_token: String,
+    /// Whole seconds until the slid expiry: the refresh cookie's lifetime.
+    pub refresh_expires_in: i64,
+}
+
+/// Renew the session `refresh_token` names, if it still stands for an
+/// account that may sign in: one statement slides its `expires_at` to the
+/// refresh TTL from now, and an access token is minted for the same row.
+/// Nothing is spent, so concurrent renewals and lost answers cost nothing.
+/// `None` when the token names no such session.
+///
+/// `page_load` says the request is a top-level navigation: such a renewal
+/// records the account as active (`last_sign_in_at`) at most once a day,
+/// in a statement of its own after the renewal, so no lock is held across
+/// the two tables in the order a suspension does not take them.
+pub async fn renew_session(
+    pool: &PgPool,
+    config: &SessionConfig,
+    refresh_token: &str,
+    page_load: bool,
+) -> Result<Option<Renewal>> {
+    type Row = (Uuid, Uuid, String, InstanceRole, ActorStatus, String, i64);
+    let row: Option<Row> = sqlx::query_as(concat!(
+        "UPDATE sessions s \
+         SET expires_at = now() + make_interval(secs => $2::double precision) \
+         FROM actors a \
+         WHERE s.refresh_token = $1 AND s.revoked_at IS NULL AND s.expires_at > now() \
+           AND a.id = s.actor_id AND ",
+        admitted!("a"),
+        " RETURNING s.id, s.actor_id, a.username, a.instance_role, a.actor_status, s.csrf_token, ",
+        seconds_left!("s")
+    ))
+    .bind(crate::email::hash_token(refresh_token))
+    .bind(config.refresh_ttl_secs)
+    .fetch_optional(pool)
+    .await?;
+    let Some((session_id, actor_id, username, instance_role, actor_status, csrf_token, left)) = row
+    else {
+        return Ok(None);
+    };
+
+    // Best effort: the renewal is committed, so a failure here costs the
+    // day's record, never the page, and a row another transaction holds is
+    // skipped rather than waited for.
+    if page_load
+        && let Err(e) = sqlx::query(
+            "UPDATE actors SET last_sign_in_at = now() WHERE id = \
+               (SELECT id FROM actors WHERE id = $1 \
+                  AND (last_sign_in_at IS NULL OR last_sign_in_at < now() - interval '1 day') \
+                FOR UPDATE SKIP LOCKED)",
+        )
+        .bind(actor_id)
+        .execute(pool)
+        .await
+    {
+        tracing::warn!(actor = %actor_id, error = %e, "activity not recorded at renewal");
+    }
+
+    let access_token = mint_access_token(
+        config,
+        actor_id,
+        &username,
+        instance_role,
+        session_id,
+        Utc::now(),
+    )?;
+    Ok(Some(Renewal {
+        access_token,
+        expires_in: config.access_ttl_secs,
+        session_id,
+        actor_id,
+        username,
+        instance_role,
+        actor_status,
+        csrf_token,
+        refresh_expires_in: left,
+    }))
+}
+
+/// The role and status of the account an access token names, if the token
+/// still reads: its session's lineage stands, or the account may not sign
+/// in (a suspension revokes every row, and the suspended member's pages
+/// still say why until the token lapses). An erased account reads nothing.
+/// `None` for a session that is not the account's.
+pub async fn resolve_access(
+    pool: &PgPool,
+    actor_id: Uuid,
+    session_id: Uuid,
+) -> Result<Option<(InstanceRole, ActorStatus)>> {
+    Ok(sqlx::query_as(concat!(
+        "SELECT a.instance_role, a.actor_status FROM actors a \
+         JOIN sessions s ON s.id = $2 AND s.actor_id = a.id \
+         WHERE a.id = $1 AND a.is_local \
+           AND ((a.actor_status NOT IN ('active', 'silenced') AND a.erased_at IS NULL) OR ",
+        lineage_stands!("s"),
+        ")"
+    ))
+    .bind(actor_id)
+    .bind(session_id)
+    .fetch_optional(pool)
+    .await?)
+}
+
+/// The CSRF token of the session an access token names, while its lineage
+/// stands: an API refresh keeps the token, so a page opened before one
+/// keeps working, and sign-out ends it for every row at once.
 pub async fn csrf_token(pool: &PgPool, session_id: Uuid) -> Result<Option<String>> {
-    Ok(
-        sqlx::query_scalar("SELECT csrf_token FROM sessions WHERE id = $1 AND revoked_at IS NULL")
-            .bind(session_id)
-            .fetch_optional(pool)
-            .await?,
-    )
+    Ok(sqlx::query_scalar(concat!(
+        "SELECT s.csrf_token FROM sessions s WHERE s.id = $1 AND ",
+        lineage_stands!("s")
+    ))
+    .bind(session_id)
+    .fetch_optional(pool)
+    .await?)
+}
+
+/// A session found for sign-out, standing or not.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Standing {
+    pub actor_id: Uuid,
+    pub csrf_token: String,
+    /// Whether its lineage still stands; an ended session's pages carry no
+    /// token to check.
+    pub stands: bool,
+}
+
+/// The session row `session_id` names, whether it still stands or not.
+pub async fn standing(pool: &PgPool, session_id: Uuid) -> Result<Option<Standing>> {
+    let row: Option<(Uuid, String, bool)> = sqlx::query_as(concat!(
+        "SELECT s.actor_id, s.csrf_token, ",
+        lineage_stands!("s"),
+        " FROM sessions s WHERE s.id = $1"
+    ))
+    .bind(session_id)
+    .fetch_optional(pool)
+    .await?;
+    Ok(row.map(|(actor_id, csrf_token, stands)| Standing {
+        actor_id,
+        csrf_token,
+        stands,
+    }))
+}
+
+/// The session row `refresh_token` names, whether it still stands or not.
+pub async fn standing_by_token(pool: &PgPool, refresh_token: &str) -> Result<Option<Standing>> {
+    let row: Option<(Uuid, String, bool)> = sqlx::query_as(concat!(
+        "SELECT s.actor_id, s.csrf_token, ",
+        lineage_stands!("s"),
+        " FROM sessions s WHERE s.refresh_token = $1"
+    ))
+    .bind(crate::email::hash_token(refresh_token))
+    .fetch_optional(pool)
+    .await?;
+    Ok(row.map(|(actor_id, csrf_token, stands)| Standing {
+        actor_id,
+        csrf_token,
+        stands,
+    }))
 }
 
 /// Sign `claims` as this instance signs its access tokens: the reverse of
@@ -341,9 +538,9 @@ pub fn verify_access_token(token: &str, config: &SessionConfig) -> Result<Access
 
 /// Rotate a session through the API: a new access/refresh token pair, and
 /// the old refresh token revoked, once. One transaction finds the row,
-/// admits the account, revokes the row and inserts a successor with the
-/// same CSRF token; a second use of the token finds it revoked and mints
-/// nothing.
+/// takes its lineage's lock, admits the account, revokes the row and
+/// inserts a successor with the same CSRF token; a second use of the token
+/// finds it revoked and mints nothing.
 pub async fn refresh_session(
     pool: &PgPool,
     config: &SessionConfig,
@@ -362,6 +559,8 @@ pub async fn refresh_session(
     .ok_or(NoombatError::Forbidden)?;
     let (session_id, actor_id, username, role, csrf_token) = row;
 
+    lock_lineage(&mut tx, actor_id, &csrf_token).await?;
+
     let context = SessionContext::refresh(&csrf_token);
     admit(&mut tx, actor_id, &context).await?;
     let revoked =
@@ -377,12 +576,55 @@ pub async fn refresh_session(
     Ok(tokens)
 }
 
-/// Revoke a session (logout).
-pub async fn revoke_session(pool: &PgPool, refresh_token: &str) -> Result<()> {
-    sqlx::query("UPDATE sessions SET revoked_at = now() WHERE refresh_token = $1")
-        .bind(crate::email::hash_token(refresh_token))
-        .execute(pool)
+/// Serialise every change to one lineage until the transaction ends: a
+/// statement after this one sees a successor a rotation has committed.
+async fn lock_lineage(conn: &mut PgConnection, actor_id: Uuid, csrf_token: &str) -> Result<()> {
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1::text || ':' || $2, 0))")
+        .bind(actor_id)
+        .bind(csrf_token)
+        .execute(&mut *conn)
         .await?;
+    Ok(())
+}
+
+/// End the session `refresh_token` names (logout): every live row of its
+/// lineage, the API's earlier rotations included.
+pub async fn revoke_session(pool: &PgPool, refresh_token: &str) -> Result<()> {
+    let lineage: Option<(Uuid, String)> =
+        sqlx::query_as("SELECT actor_id, csrf_token FROM sessions WHERE refresh_token = $1")
+            .bind(crate::email::hash_token(refresh_token))
+            .fetch_optional(pool)
+            .await?;
+    revoke_lineage(pool, lineage).await
+}
+
+/// End the session `session_id` names, as [`revoke_session`] does.
+pub async fn revoke_session_by_id(pool: &PgPool, session_id: Uuid) -> Result<()> {
+    let lineage: Option<(Uuid, String)> =
+        sqlx::query_as("SELECT actor_id, csrf_token FROM sessions WHERE id = $1")
+            .bind(session_id)
+            .fetch_optional(pool)
+            .await?;
+    revoke_lineage(pool, lineage).await
+}
+
+/// Take the lineage's lock in one statement and revoke its live rows in the
+/// next, whose snapshot then includes any successor committed meanwhile.
+async fn revoke_lineage(pool: &PgPool, lineage: Option<(Uuid, String)>) -> Result<()> {
+    let Some((actor_id, csrf_token)) = lineage else {
+        return Ok(());
+    };
+    let mut tx = pool.begin().await?;
+    lock_lineage(&mut tx, actor_id, &csrf_token).await?;
+    sqlx::query(
+        "UPDATE sessions SET revoked_at = now() \
+         WHERE actor_id = $1 AND csrf_token = $2 AND revoked_at IS NULL",
+    )
+    .bind(actor_id)
+    .bind(&csrf_token)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
     Ok(())
 }
 
@@ -671,6 +913,17 @@ mod tests {
         .unwrap()
     }
 
+    async fn renews(pool: &PgPool, config: &SessionConfig, token: &str) -> Option<Renewal> {
+        renew_session(pool, config, token, false).await.unwrap()
+    }
+
+    async fn reads(pool: &PgPool, actor: Uuid, session: Uuid) -> bool {
+        resolve_access(pool, actor, session)
+            .await
+            .unwrap()
+            .is_some()
+    }
+
     #[ignore = "requires a database; run with --include-ignored"]
     #[sqlx::test(migrations = "../../migrations")]
     async fn the_stored_refresh_token_is_its_digest(pool: PgPool) {
@@ -686,6 +939,23 @@ mod tests {
         assert_ne!(stored, tokens.refresh_token, "stored in the clear");
         assert_eq!(stored, crate::email::hash_token(&tokens.refresh_token));
 
+        assert!(
+            renews(&pool, &config, &stored).await.is_none(),
+            "the stored digest is no token"
+        );
+        assert!(
+            renews(&pool, &config, &tokens.refresh_token)
+                .await
+                .is_some(),
+            "the token renews"
+        );
+        assert!(
+            standing_by_token(&pool, &tokens.refresh_token)
+                .await
+                .unwrap()
+                .is_some_and(|s| s.stands),
+            "the token is found for sign-out"
+        );
         refresh_session(&pool, &config, &tokens.refresh_token)
             .await
             .expect("the token refreshes");
@@ -770,5 +1040,228 @@ mod tests {
         let made = waiting.await.unwrap();
         assert!(matches!(made, Err(NoombatError::Forbidden)), "{made:?}");
         assert_eq!(rows(&pool, alice).await, (0, 0), "nothing stored");
+    }
+
+    /// A renewal slides the same row forward and spends nothing.
+    #[ignore = "requires a database; run with --include-ignored"]
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn a_renewal_slides_the_same_row(pool: PgPool) {
+        let config = test_config();
+        let alice = insert_actor(&pool, "alice", "active").await;
+        let tokens = sign_in(&pool, &config, alice).await;
+        sqlx::query("UPDATE sessions SET expires_at = now() + interval '1 minute' WHERE id = $1")
+            .bind(tokens.session_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        let renewed = renews(&pool, &config, &tokens.refresh_token)
+            .await
+            .expect("renews");
+        assert_eq!(renewed.session_id, tokens.session_id);
+        assert_eq!(renewed.csrf_token, tokens.csrf_token);
+        assert!(
+            (config.refresh_ttl_secs - 5..=config.refresh_ttl_secs)
+                .contains(&renewed.refresh_expires_in),
+            "slid to the refresh lifetime, got {}",
+            renewed.refresh_expires_in
+        );
+        let claims = verify_access_token(&renewed.access_token, &config).unwrap();
+        assert_eq!(claims.sid, Some(tokens.session_id.to_string()));
+        assert_eq!(rows(&pool, alice).await, (1, 1), "one row, still live");
+
+        assert!(
+            renews(&pool, &config, &tokens.refresh_token)
+                .await
+                .is_some(),
+            "nothing was spent: the same token renews again"
+        );
+        assert_eq!(rows(&pool, alice).await, (1, 1));
+    }
+
+    /// A session that has ended renews nothing, and its access token reads
+    /// nothing, except a suspended account's, which reads until it lapses.
+    #[ignore = "requires a database; run with --include-ignored"]
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn a_session_that_ended_neither_renews_nor_reads(pool: PgPool) {
+        let config = test_config();
+        let setups: [(&str, &str); 5] = [
+            (
+                "revoked",
+                "UPDATE sessions SET revoked_at = now() WHERE actor_id = $1",
+            ),
+            (
+                "expired",
+                "UPDATE sessions SET expires_at = now() - interval '1 second' WHERE actor_id = $1",
+            ),
+            (
+                "suspended",
+                "UPDATE actors SET actor_status = 'suspended' WHERE id = $1",
+            ),
+            (
+                "pending",
+                "UPDATE actors SET actor_status = 'pending' WHERE id = $1",
+            ),
+            (
+                "erased",
+                "WITH erased AS (UPDATE actors SET actor_status = 'suspended', erased_at = now() \
+                 WHERE id = $1) UPDATE sessions SET revoked_at = now() WHERE actor_id = $1",
+            ),
+        ];
+        for (n, (case, setup)) in setups.into_iter().enumerate() {
+            let actor = insert_actor(&pool, &format!("member{n}"), "active").await;
+            let tokens = sign_in(&pool, &config, actor).await;
+            assert!(
+                reads(&pool, actor, tokens.session_id).await,
+                "{case}: the control"
+            );
+            sqlx::query(setup).bind(actor).execute(&pool).await.unwrap();
+
+            assert!(
+                renews(&pool, &config, &tokens.refresh_token)
+                    .await
+                    .is_none(),
+                "{case}: renewed"
+            );
+            let reading = reads(&pool, actor, tokens.session_id).await;
+            if matches!(case, "suspended" | "pending") {
+                assert!(reading, "{case}: the token reads until it lapses");
+            } else {
+                assert!(!reading, "{case}: the access token still reads");
+                assert_eq!(
+                    csrf_token(&pool, tokens.session_id).await.unwrap(),
+                    None,
+                    "{case}: the pages' token still stands"
+                );
+            }
+            assert!(
+                refresh_session(&pool, &config, &tokens.refresh_token)
+                    .await
+                    .is_err(),
+                "{case}: refreshed"
+            );
+        }
+    }
+
+    /// Sign-out ends every row of the sign-in, by token or by id, and
+    /// earlier access tokens of it read until then.
+    #[ignore = "requires a database; run with --include-ignored"]
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn signing_out_ends_the_whole_lineage(pool: PgPool) {
+        let config = test_config();
+        let alice = insert_actor(&pool, "alice", "active").await;
+
+        let first = sign_in(&pool, &config, alice).await;
+        let second = refresh_session(&pool, &config, &first.refresh_token)
+            .await
+            .unwrap();
+        assert!(
+            reads(&pool, alice, first.session_id).await,
+            "an earlier access token of the session still reads"
+        );
+        assert_eq!(
+            csrf_token(&pool, first.session_id).await.unwrap(),
+            Some(first.csrf_token.clone()),
+            "and its pages keep their token"
+        );
+        revoke_session(&pool, &first.refresh_token).await.unwrap();
+        assert_eq!(rows(&pool, alice).await.1, 0, "by the older token");
+        assert!(!reads(&pool, alice, first.session_id).await);
+        assert!(!reads(&pool, alice, second.session_id).await);
+        assert_eq!(csrf_token(&pool, second.session_id).await.unwrap(), None);
+        let ended = standing(&pool, second.session_id).await.unwrap().unwrap();
+        assert!(!ended.stands);
+
+        let third = sign_in(&pool, &config, alice).await;
+        refresh_session(&pool, &config, &third.refresh_token)
+            .await
+            .unwrap();
+        revoke_session_by_id(&pool, third.session_id).await.unwrap();
+        assert_eq!(rows(&pool, alice).await.1, 0, "by the older id");
+    }
+
+    /// Two accounts' sessions that share a CSRF token are still two
+    /// sessions.
+    #[ignore = "requires a database; run with --include-ignored"]
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn a_lineage_never_crosses_accounts(pool: PgPool) {
+        let config = test_config();
+        let alice = insert_actor(&pool, "alice", "active").await;
+        let bob = insert_actor(&pool, "bob", "active").await;
+        let hers = sign_in(&pool, &config, alice).await;
+        let his = sign_in(&pool, &config, bob).await;
+        sqlx::query("UPDATE sessions SET csrf_token = $1 WHERE id = $2")
+            .bind(&hers.csrf_token)
+            .bind(his.session_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        revoke_session(&pool, &hers.refresh_token).await.unwrap();
+        assert_eq!(rows(&pool, bob).await.1, 1, "his session is not hers");
+        assert!(reads(&pool, bob, his.session_id).await);
+        assert!(
+            !reads(&pool, alice, hers.session_id).await,
+            "his live row does not keep hers standing"
+        );
+        assert_eq!(csrf_token(&pool, hers.session_id).await.unwrap(), None);
+        assert!(
+            !reads(&pool, bob, hers.session_id).await,
+            "her session is not his"
+        );
+    }
+
+    /// A renewal on a page load records activity at most once a day; one in
+    /// the background never does.
+    #[ignore = "requires a database; run with --include-ignored"]
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn a_page_load_counts_as_activity_once_a_day(pool: PgPool) {
+        let config = test_config();
+        let alice = insert_actor(&pool, "alice", "active").await;
+        let tokens = sign_in(&pool, &config, alice).await;
+        let set_back = |interval: &'static str| {
+            let pool = pool.clone();
+            async move {
+                sqlx::query(
+                    "UPDATE actors SET last_sign_in_at = now() - $2::interval WHERE id = $1",
+                )
+                .bind(alice)
+                .bind(interval)
+                .execute(&pool)
+                .await
+                .unwrap();
+            }
+        };
+        let recent = || async {
+            sqlx::query_scalar::<_, bool>(
+                "SELECT last_sign_in_at > now() - interval '1 minute' FROM actors WHERE id = $1",
+            )
+            .bind(alice)
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+        };
+
+        set_back("2 days").await;
+        renew_session(&pool, &config, &tokens.refresh_token, false)
+            .await
+            .unwrap()
+            .expect("renews");
+        assert!(!recent().await, "a background renewal is no activity");
+        renew_session(&pool, &config, &tokens.refresh_token, true)
+            .await
+            .unwrap()
+            .expect("renews");
+        assert!(recent().await, "the day's first page load is");
+
+        set_back("2 hours").await;
+        renew_session(&pool, &config, &tokens.refresh_token, true)
+            .await
+            .unwrap()
+            .expect("renews");
+        assert!(
+            !recent().await,
+            "a second page load that day is not recorded"
+        );
     }
 }
