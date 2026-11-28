@@ -6,22 +6,27 @@
 //! management, TOTP 2FA, OAuth (Mastodon, ORCID), and password
 //! set/change (OAuth account upgrade).
 //!
-//! Every sign-in (registration, the password form and an OAuth callback's
-//! sign-in) first ends the session the browser's cookies name, then sets
-//! both session cookies, so a browser holds one session at a time. The API
-//! refresh sets them too, but ends the session the cookies name only when
-//! it is not the one refreshed, and only once the token presented has been
-//! rotated.
+//! Every sign-in (registration, the password form, the two-factor code
+//! step and an OAuth callback's sign-in) first ends the session the
+//! browser's cookies name, then sets both session cookies, so a browser
+//! holds one session at a time. The API refresh sets them too, but ends
+//! the session the cookies name only when it is not the one refreshed, and
+//! only once the token presented has been rotated. An account with
+//! two-factor signs in only through the code step: the first factor leaves
+//! a pending sign-in in its own cookie, and the shared code page finishes
+//! it.
 
 use axum::Json;
 use axum::Router;
 use axum::extract::{Query, State};
-use axum::http::header::SET_COOKIE;
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::header::{CACHE_CONTROL, RETRY_AFTER, SET_COOKIE};
+use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Redirect, Response};
 use axum::routing::{delete, get, post};
+use noombat_ap::error_body::ApError;
 use noombat_core::error::NoombatError;
 use noombat_identity::session::{SessionConfig, Standing};
+use noombat_identity::totp::{CodeOutcome, PendingBinding};
 use serde::{Deserialize, Serialize};
 use subtle::ConstantTimeEq;
 
@@ -29,6 +34,7 @@ use crate::csrf::CsrfToken;
 use crate::error::ApiError;
 use crate::i18n::{I18n, negotiate_locale};
 use crate::middleware::Viewer;
+use crate::notify::{Notice, notify_member};
 use crate::routes::body::JsonOrForm;
 use crate::state::AppState;
 
@@ -38,9 +44,16 @@ pub fn router() -> Router<AppState> {
         .route("/api/v1/auth/login", post(login))
         .route("/api/v1/auth/refresh", post(refresh))
         .route("/api/v1/auth/logout", post(logout))
+        .route("/auth/sign-in/code", get(sign_in_code_page))
+        .route("/api/v1/auth/sign-in/code", post(sign_in_code))
         .route("/api/v1/auth/totp/enrol", post(totp_enrol))
         .route("/api/v1/auth/totp/verify", post(totp_verify))
         .route("/api/v1/auth/totp", delete(totp_disable))
+        .route("/api/v1/auth/totp/disable", post(totp_disable))
+        .route(
+            "/api/v1/auth/totp/recovery-codes",
+            post(totp_recovery_codes),
+        )
         .route("/api/v1/auth/mastodon", post(mastodon_init))
         .route("/api/v1/auth/mastodon/link", post(mastodon_link_init))
         .route("/api/v1/auth/mastodon/callback", get(mastodon_callback))
@@ -127,10 +140,101 @@ async fn held_standing(
     })
 }
 
+/// The account whose session the browser's cookies name, while it stands.
+async fn browser_session_actor(
+    state: &AppState,
+    headers: &HeaderMap,
+) -> Result<Option<uuid::Uuid>, ApiError> {
+    Ok(held_standing(state, headers)
+        .await?
+        .filter(|held| held.stands)
+        .map(|held| held.actor_id))
+}
+
 /// Whether a browser's fetch sent the request: its answer must not carry
 /// the refresh token, which only the HttpOnly cookie holds.
 fn from_browser(headers: &HeaderMap) -> bool {
     headers.contains_key("sec-fetch-site")
+}
+
+/// Check a two-factor code for `actor_id`, telling the member when wrong
+/// codes start the waits and when they stop code entry.
+pub(crate) async fn check_sign_in_code(
+    state: &AppState,
+    actor_id: uuid::Uuid,
+    code: &str,
+    binding: Option<PendingBinding>,
+) -> Result<CodeOutcome, ApiError> {
+    let outcome =
+        noombat_identity::totp::verify_sign_in_code(&state.pool, actor_id, code, binding).await?;
+    if let Some(notice) = notice_for(&outcome) {
+        notify_member(state, actor_id, notice).await;
+    }
+    Ok(outcome)
+}
+
+/// The notice a counted try calls for: the one that starts the waits, and
+/// the one that stops code entry, whether the code was wrong or used.
+fn notice_for(outcome: &CodeOutcome) -> Option<Notice<'static>> {
+    let (CodeOutcome::Wrong { failed } | CodeOutcome::Used { failed }) = outcome else {
+        return None;
+    };
+    match *failed {
+        noombat_identity::totp::FREE_CODES => Some(Notice::WrongCodes),
+        noombat_identity::totp::STOP_AFTER => Some(Notice::CodesStopped),
+        _ => None,
+    }
+}
+
+/// What an API client is told for a code not accepted.
+pub(crate) fn code_refused(outcome: &CodeOutcome) -> Response {
+    match outcome {
+        CodeOutcome::Wait { retry_after_secs } => {
+            let mut response = ApiError(NoombatError::QuotaExceeded(format!(
+                "too many wrong codes; try again in {retry_after_secs} seconds"
+            )))
+            .into_response();
+            response
+                .headers_mut()
+                .insert(RETRY_AFTER, HeaderValue::from(*retry_after_secs));
+            response
+        }
+        CodeOutcome::Stopped => (
+            StatusCode::FORBIDDEN,
+            Json(ApError::bad_request(
+                "code entry stopped after too many wrong codes; use a recovery code, \
+                 or ask this instance's administrators",
+            )),
+        )
+            .into_response(),
+        _ => ApiError(NoombatError::Forbidden).into_response(),
+    }
+}
+
+/// Check the password again, for a step that adds or removes a way in, on
+/// an account that has one.
+async fn password_step_up(
+    state: &AppState,
+    actor_id: uuid::Uuid,
+    auth_key: Option<&str>,
+) -> Result<(), ApiError> {
+    let has_password: bool = sqlx::query_scalar(
+        "SELECT auth_key_hash IS NOT NULL FROM actors WHERE id = $1 AND is_local",
+    )
+    .bind(actor_id)
+    .fetch_optional(&state.pool)
+    .await?
+    .ok_or(ApiError(NoombatError::Forbidden))?;
+    if !has_password {
+        return Ok(());
+    }
+    let auth_key = auth_key.filter(|key| !key.is_empty()).ok_or_else(|| {
+        ApiError(NoombatError::BadRequest(
+            "auth_key required: enter your password (this needs the page's script)".into(),
+        ))
+    })?;
+    noombat_identity::login::verify_auth_key(&state.pool, actor_id, auth_key).await?;
+    Ok(())
 }
 
 #[derive(Deserialize)]
@@ -286,23 +390,55 @@ async fn register(
 
 // ..... Local login .....
 
+/// `POST /api/v1/auth/login`. An account with two-factor that sends no
+/// `totp_code` gets 400 `TOTP_REQUIRED` and the pending sign-in's cookie,
+/// for the code page to finish; a code sent here counts toward the same
+/// wrong-code limit.
 async fn login(
     State(state): State<AppState>,
     headers: HeaderMap,
     Json(req): Json<noombat_identity::login::LoginRequest>,
 ) -> Result<Response, ApiError> {
-    let (actor_id, username, role, _has_totp) =
-        noombat_identity::login::verify_credentials(&state.pool, &req).await?;
+    use noombat_identity::login::PasswordChecked;
+    use noombat_identity::session::SessionContext;
 
     let session_config = session_config(&state)?;
+    let (account, context) =
+        match noombat_identity::login::verify_credentials(&state.pool, &req).await? {
+            PasswordChecked::SignIn(account) => (account, SessionContext::sign_in()),
+            PasswordChecked::CodeDue(account, enrolment) => {
+                let Some(code) = req.totp_code.as_deref() else {
+                    let pending = noombat_identity::session::issue_pending_sign_in(
+                        session_config,
+                        account.actor_id,
+                        &account.username,
+                        &enrolment,
+                    )?;
+                    let mut response =
+                        (StatusCode::BAD_REQUEST, Json(ApError::totp_required())).into_response();
+                    response
+                        .headers_mut()
+                        .append(SET_COOKIE, crate::cookie::set_pending_cookie(&pending));
+                    return Ok(response);
+                };
+                match check_sign_in_code(&state, account.actor_id, code, None).await? {
+                    CodeOutcome::Accepted(met) => {
+                        (account, SessionContext::sign_in().with_second_factor(met))
+                    }
+                    refused => return Ok(code_refused(&refused)),
+                }
+            }
+        };
+    let actor_id = account.actor_id;
+
     end_held_session(&state, &headers).await?;
     let tokens = noombat_identity::session::create_session(
         &state.pool,
         session_config,
         actor_id,
-        &username,
-        role,
-        noombat_identity::session::SessionContext::sign_in(),
+        &account.username,
+        account.role,
+        context,
     )
     .await?;
 
@@ -434,6 +570,183 @@ async fn logout(
     Ok(response)
 }
 
+// ..... The two-factor code step .....
+
+/// The shared code page every sign-in by an account with two-factor
+/// finishes at.
+#[derive(askama::Template, askama_web::WebTemplate)]
+#[template(path = "sign_in_code.html")]
+struct SignInCodePage {
+    i18n: I18n,
+    theme: crate::theme::Theme,
+    contrast: crate::theme::Contrast,
+    csrf: CsrfToken,
+    /// Whose sign-in the code finishes.
+    prompt: String,
+    /// The alert's translation key, after a code that was not accepted.
+    error: Option<&'static str>,
+}
+
+#[derive(Deserialize)]
+struct SignInCodeQuery {
+    error: Option<String>,
+}
+
+/// The pending sign-in the browser's one pending cookie holds, if valid.
+fn pending(
+    state: &AppState,
+    headers: &HeaderMap,
+) -> Option<noombat_identity::session::PendingSignIn> {
+    let config = state.session_config.as_ref()?;
+    let token = crate::cookie::pending_sign_in(headers)?;
+    noombat_identity::session::verify_pending_sign_in(token, config).ok()
+}
+
+/// `GET /auth/sign-in/code`: the code page for the browser's pending
+/// sign-in, rendered signed out whatever else the browser holds; without
+/// one, the login page. Writes nothing.
+async fn sign_in_code_page(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    i18n: I18n,
+    Query(query): Query<SignInCodeQuery>,
+) -> Response {
+    let Some(pending) = pending(&state, &headers) else {
+        return Redirect::to("/auth/login").into_response();
+    };
+    let error = match query.error.as_deref() {
+        Some("wrong") => Some("auth_code_wrong"),
+        Some("used") => Some("auth_code_used"),
+        _ => None,
+    };
+    let page = SignInCodePage {
+        theme: crate::theme::from_headers(&headers),
+        contrast: crate::theme::contrast_from_headers(&headers),
+        csrf: CsrfToken::absent(),
+        prompt: i18n.tf("auth_code_prompt", &[("username", &pending.username)]),
+        error,
+        i18n,
+    };
+    let mut response = page.into_response();
+    response
+        .headers_mut()
+        .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response
+}
+
+#[derive(Deserialize)]
+struct CodeForm {
+    code: String,
+}
+
+/// A refusal at the code step, the pending sign-in cleared: the browser
+/// starts again from the login page.
+fn start_again(headers: &HeaderMap, status: StatusCode, message: String) -> Response {
+    let mut response = crate::csrf::refused_page_saying(
+        headers,
+        status,
+        "auth_code_refused_title",
+        message,
+        ("/auth/login", "auth_code_start_again"),
+    );
+    response
+        .headers_mut()
+        .append(SET_COOKIE, crate::cookie::clear_pending_cookie());
+    response
+}
+
+/// `POST /api/v1/auth/sign-in/code`: finish the browser's pending sign-in
+/// with its code. From this instance's own pages only; a code not accepted
+/// asks again, too many wait or stop, and the right one ends the session
+/// the browser held and signs it in.
+async fn sign_in_code(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    i18n: I18n,
+    axum::Form(form): axum::Form<CodeForm>,
+) -> Result<Response, ApiError> {
+    if !crate::csrf::shown_from_own_pages(&state, &headers) {
+        return Ok(crate::csrf::refused_elsewhere(&headers));
+    }
+    let session_config = session_config(&state)?;
+    let Some(pending) = pending(&state, &headers) else {
+        return Ok(start_again(
+            &headers,
+            StatusCode::FORBIDDEN,
+            i18n.t("auth_code_pending_gone"),
+        ));
+    };
+    let met = match check_sign_in_code(&state, pending.actor_id, &form.code, Some(pending.binding))
+        .await?
+    {
+        CodeOutcome::Accepted(met) => met,
+        CodeOutcome::Wrong { .. } => {
+            return Ok(Redirect::to("/auth/sign-in/code?error=wrong").into_response());
+        }
+        CodeOutcome::Used { .. } => {
+            return Ok(Redirect::to("/auth/sign-in/code?error=used").into_response());
+        }
+        CodeOutcome::Wait { retry_after_secs } => {
+            let minutes = (retry_after_secs + 59) / 60;
+            let mut response = start_again(
+                &headers,
+                StatusCode::TOO_MANY_REQUESTS,
+                i18n.tf("auth_code_wait", &[("minutes", &minutes.to_string())]),
+            );
+            response
+                .headers_mut()
+                .insert(RETRY_AFTER, HeaderValue::from(retry_after_secs));
+            return Ok(response);
+        }
+        CodeOutcome::Stopped => {
+            return Ok(start_again(
+                &headers,
+                StatusCode::FORBIDDEN,
+                i18n.t("auth_code_stopped"),
+            ));
+        }
+        CodeOutcome::Stale => {
+            return Ok(start_again(
+                &headers,
+                StatusCode::FORBIDDEN,
+                i18n.t("auth_code_pending_gone"),
+            ));
+        }
+    };
+
+    let actor = noombat_identity::repo::find_by_id(&state.pool, pending.actor_id).await?;
+    end_held_session(&state, &headers).await?;
+    let tokens = match noombat_identity::session::create_session(
+        &state.pool,
+        session_config,
+        pending.actor_id,
+        &pending.username,
+        actor.instance_role,
+        noombat_identity::session::SessionContext::sign_in().with_second_factor(met),
+    )
+    .await
+    {
+        Ok(tokens) => tokens,
+        Err(NoombatError::Forbidden) => {
+            return Ok(start_again(
+                &headers,
+                StatusCode::FORBIDDEN,
+                i18n.t("auth_code_account_refused"),
+            ));
+        }
+        Err(e) => return Err(ApiError(e)),
+    };
+    let mut response = Redirect::to("/").into_response();
+    crate::cookie::set_issued_cookies(&mut response, &tokens);
+    response
+        .headers_mut()
+        .append(SET_COOKIE, crate::cookie::clear_pending_cookie());
+    response
+        .headers_mut()
+        .insert(CACHE_CONTROL, HeaderValue::from_static("private, no-store"));
+    Ok(response)
+}
+
 // ..... TOTP 2FA .....
 
 async fn totp_enrol(
@@ -453,25 +766,74 @@ async fn totp_enrol(
 #[derive(Deserialize)]
 struct TotpVerifyRequest {
     code: String,
+    /// The password's auth key, which an account with a password sends to
+    /// add a second factor.
+    auth_key: Option<String>,
 }
 
+/// `POST /api/v1/auth/totp/verify`: switch two-factor on with a first
+/// code, answering the ten recovery codes, shown this once.
 async fn totp_verify(
     State(state): State<AppState>,
     viewer: Option<axum::Extension<Viewer>>,
+    headers: HeaderMap,
+    i18n: I18n,
     // The enrolment page posts this as a form.
-    JsonOrForm { value: req, .. }: JsonOrForm<TotpVerifyRequest>,
+    JsonOrForm {
+        value: req,
+        from_form,
+    }: JsonOrForm<TotpVerifyRequest>,
 ) -> Result<Response, ApiError> {
     let viewer = viewer.ok_or(ApiError(NoombatError::Forbidden))?;
     let actor_id = viewer.actor_id;
 
-    noombat_identity::totp::verify_totp(&state.pool, actor_id, &req.code).await?;
+    password_step_up(&state, actor_id, req.auth_key.as_deref()).await?;
+    let codes = noombat_identity::totp::verify_totp(&state.pool, actor_id, &req.code).await?;
+    notify_member(&state, actor_id, Notice::TwoFactorOn).await;
 
-    // Return an HTML fragment that HTMX swaps into the #totp-enrolment
-    // container, replacing the verification form with a success message.
-    let html = "<div class=\"bg-bg-success-subtle border border-border-success \
-                text-text-success rounded px-4 py-3 text-sm\" role=\"status\">\
-                Two-factor authentication is now enabled.</div>";
-    Ok((StatusCode::OK, axum::response::Html(html)).into_response())
+    if from_form || headers.contains_key("hx-request") {
+        let html = format!(
+            concat!(
+                r#"<div class="bg-bg-success-subtle border border-border-success "#,
+                r#"text-text-success rounded px-4 py-3 text-sm mb-4" role="status">{on}</div>"#,
+                "{codes}",
+            ),
+            on = escape_html(&i18n.t("auth_totp_now_enabled")),
+            codes = recovery_codes_html(&i18n, &codes),
+        );
+        return Ok(private(
+            (StatusCode::OK, axum::response::Html(html)).into_response(),
+        ));
+    }
+    Ok(private(
+        Json(serde_json::json!({ "recovery_codes": codes })).into_response(),
+    ))
+}
+
+/// The recovery codes as the settings page shows them, this once.
+fn recovery_codes_html(i18n: &I18n, codes: &[String]) -> String {
+    let items: String = codes
+        .iter()
+        .map(|code| format!("<li>{}</li>", escape_html(code)))
+        .collect();
+    format!(
+        concat!(
+            r#"<h2 class="text-lg font-semibold mb-2">{heading}</h2>"#,
+            r#"<p class="text-sm mb-2">{note}</p>"#,
+            r#"<ul class="font-mono text-sm mb-4 select-all">{items}</ul>"#,
+        ),
+        heading = escape_html(&i18n.t("auth_recovery_heading")),
+        note = escape_html(&i18n.t("auth_recovery_note")),
+        items = items,
+    )
+}
+
+/// An answer no cache may keep.
+fn private(mut response: Response) -> Response {
+    response
+        .headers_mut()
+        .insert(CACHE_CONTROL, HeaderValue::from_static("private, no-store"));
+    response
 }
 
 /// Text escaped for an HTML fragment built here rather than by a template.
@@ -482,20 +844,75 @@ fn escape_html(text: &str) -> String {
         .replace('"', "&quot;")
 }
 
+/// A step-up code not accepted, told as its asker reads it: the settings
+/// page's plain form goes back to the page, which says why beside the form
+/// `field` names; htmx swaps a 200 only, so its request gets the message
+/// as one; an API client gets the error document.
+fn step_up_refused(
+    headers: &HeaderMap,
+    i18n: &I18n,
+    from_form: bool,
+    field: &str,
+    outcome: &CodeOutcome,
+) -> Response {
+    let why = match outcome {
+        CodeOutcome::Wait { .. } => "wait",
+        CodeOutcome::Stopped => "stopped",
+        _ => "wrong",
+    };
+    if headers.contains_key("hx-request") {
+        let key = match why {
+            "wait" => "auth_step_up_wait",
+            "stopped" => "auth_code_stopped",
+            _ => "auth_step_up_wrong",
+        };
+        let html = format!(
+            r#"<div role="status" class="text-sm text-text-danger mb-2">{}</div>"#,
+            escape_html(&i18n.t(key))
+        );
+        return (StatusCode::OK, axum::response::Html(html)).into_response();
+    }
+    if from_form {
+        return Redirect::to(&format!("/auth/totp?{field}={why}")).into_response();
+    }
+    code_refused(outcome)
+}
+
+#[derive(Deserialize)]
+struct StepUpCode {
+    code: String,
+}
+
+/// `POST /api/v1/auth/totp/disable` (the page's form) and
+/// `DELETE /api/v1/auth/totp` (JSON, for API clients): switch two-factor
+/// off, with a current code. A code never travels in a URL.
 async fn totp_disable(
     State(state): State<AppState>,
     viewer: Option<axum::Extension<Viewer>>,
     i18n: crate::i18n::I18n,
     headers: axum::http::HeaderMap,
+    JsonOrForm {
+        value: req,
+        from_form,
+    }: JsonOrForm<StepUpCode>,
 ) -> Result<Response, ApiError> {
     let viewer = viewer.ok_or(ApiError(NoombatError::Forbidden))?;
     let actor_id = viewer.actor_id;
 
+    match check_sign_in_code(&state, actor_id, &req.code, None).await? {
+        CodeOutcome::Accepted(_) => {}
+        refused => {
+            return Ok(step_up_refused(
+                &headers, &i18n, from_form, "disable", &refused,
+            ));
+        }
+    }
     noombat_identity::totp::disable_totp(&state.pool, actor_id).await?;
+    notify_member(&state, actor_id, Notice::TwoFactorOff).await;
 
-    // The page's Disable form swaps the answer over the line saying
-    // two-factor is enabled, so it is told what changed, and the page's
-    // live region announces it.
+    // A request sent by htmx is told what changed in a fragment that also
+    // fills a page's live region; the settings page's own form, a plain
+    // one, goes back to the page.
     if headers.contains_key("hx-request") {
         let said = escape_html(&i18n.t("auth_totp_disabled"));
         let html = format!(
@@ -507,7 +924,46 @@ async fn totp_disable(
         );
         return Ok((StatusCode::OK, axum::response::Html(html)).into_response());
     }
+    if from_form {
+        return Ok(Redirect::to("/auth/totp?disable=off").into_response());
+    }
     Ok(StatusCode::NO_CONTENT.into_response())
+}
+
+/// `POST /api/v1/auth/totp/recovery-codes`: replace the recovery codes,
+/// with a current code, answering the new ones, shown this once.
+async fn totp_recovery_codes(
+    State(state): State<AppState>,
+    viewer: Option<axum::Extension<Viewer>>,
+    i18n: crate::i18n::I18n,
+    headers: axum::http::HeaderMap,
+    JsonOrForm {
+        value: req,
+        from_form,
+    }: JsonOrForm<StepUpCode>,
+) -> Result<Response, ApiError> {
+    let viewer = viewer.ok_or(ApiError(NoombatError::Forbidden))?;
+    let actor_id = viewer.actor_id;
+
+    let met = match check_sign_in_code(&state, actor_id, &req.code, None).await? {
+        CodeOutcome::Accepted(met) => met,
+        refused => {
+            return Ok(step_up_refused(
+                &headers, &i18n, from_form, "renew", &refused,
+            ));
+        }
+    };
+    let codes = noombat_identity::totp::regenerate_recovery_codes(&state.pool, &met).await?;
+    notify_member(&state, actor_id, Notice::RecoveryCodesRenewed).await;
+    if from_form || headers.contains_key("hx-request") {
+        let html = recovery_codes_html(&i18n, &codes);
+        return Ok(private(
+            (StatusCode::OK, axum::response::Html(html)).into_response(),
+        ));
+    }
+    Ok(private(
+        Json(serde_json::json!({ "recovery_codes": codes })).into_response(),
+    ))
 }
 
 // ..... OAuth flows .....
@@ -556,15 +1012,92 @@ fn start_flow(headers: &HeaderMap, url: &str, state_token: &str) -> Response {
     response
 }
 
-/// How a callback's sign-in ends, once its flow is spent: it ends the
-/// session the browser held and sets both cookies.
+/// The account a link flow was started by, if `state` is a live link
+/// flow's: it finishes only in a browser whose session still stands for
+/// that account.
+async fn link_flow_account(
+    state: &AppState,
+    provider: &str,
+    flow: &str,
+) -> Result<Option<uuid::Uuid>, ApiError> {
+    Ok(sqlx::query_scalar::<_, Option<uuid::Uuid>>(
+        "SELECT link_actor_id FROM oauth_states \
+         WHERE state = $1 AND provider = $2 AND expires_at > now()",
+    )
+    .bind(flow)
+    .bind(provider)
+    .fetch_optional(&state.pool)
+    .await?
+    .flatten())
+}
+
+/// The page refusing a link finished after the session that started it
+/// ended (sign-out, a suspension or the age limit).
+fn link_session_ended(headers: &HeaderMap) -> Response {
+    crate::csrf::refused_page(
+        headers,
+        "oauth_link_refused_title",
+        "oauth_link_session_ended",
+        ("/auth/login", "oauth_refused_sign_in"),
+    )
+}
+
+/// The browser's session's account, or the refusal of a link flow whose
+/// session no longer stands.
+async fn callback_browser(
+    state: &AppState,
+    headers: &HeaderMap,
+    provider: &str,
+    flow: &str,
+) -> Result<Result<Option<uuid::Uuid>, Response>, ApiError> {
+    let browser_actor = browser_session_actor(state, headers).await?;
+    if let Some(link) = link_flow_account(state, provider, flow).await?
+        && browser_actor != Some(link)
+    {
+        return Ok(Err(link_session_ended(headers)));
+    }
+    Ok(Ok(browser_actor))
+}
+
+/// How a callback ends, once its flow is spent. A link signs nobody in:
+/// the member is told, and returns to their account's settings. A sign-in
+/// of an account with two-factor stores nothing yet: the browser gets the
+/// pending sign-in's cookie and goes to the code page. Any other sign-in
+/// ends the session the browser held and sets both cookies.
 async fn finish_oauth(
     state: &AppState,
     headers: &HeaderMap,
+    provider: &'static str,
     actor_id: uuid::Uuid,
     username: &str,
+    linked: bool,
 ) -> Result<Response, ApiError> {
+    if linked {
+        notify_member(state, actor_id, Notice::Linked(provider)).await;
+        let mut response = Redirect::temporary("/settings/account").into_response();
+        response
+            .headers_mut()
+            .append(SET_COOKIE, crate::cookie::clear_oauth_cookie());
+        return Ok(response);
+    }
+
     let session_config = session_config(state)?;
+    noombat_identity::login::may_sign_in(&state.pool, actor_id).await?;
+    if let Some(enrolment) = noombat_identity::totp::enrolment(&state.pool, actor_id).await? {
+        let pending = noombat_identity::session::issue_pending_sign_in(
+            session_config,
+            actor_id,
+            username,
+            &enrolment,
+        )?;
+        let mut response = Redirect::temporary("/auth/sign-in/code").into_response();
+        let headers = response.headers_mut();
+        headers.append(SET_COOKIE, crate::cookie::set_pending_cookie(&pending));
+        headers.append(SET_COOKIE, crate::cookie::clear_oauth_cookie());
+        headers.insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+        return Ok(response);
+    }
+
     let actor = noombat_identity::repo::find_by_id(&state.pool, actor_id).await?;
     end_held_session(state, headers).await?;
     let tokens = noombat_identity::session::create_session(
@@ -582,6 +1115,51 @@ async fn finish_oauth(
         .headers_mut()
         .append(SET_COOKIE, crate::cookie::clear_oauth_cookie());
     Ok(response)
+}
+
+#[derive(Deserialize)]
+struct LinkStepUp {
+    /// The password's auth key, which an account with a password and no
+    /// second factor sends to add a way in.
+    auth_key: Option<String>,
+}
+
+/// The proof a link start needs: the password, for an account that has
+/// one and no second factor. A two-factor account's linked identity meets
+/// the code step at every sign-in, and an account with no password has
+/// nothing more to ask.
+async fn link_step_up(
+    state: &AppState,
+    actor_id: uuid::Uuid,
+    auth_key: Option<&str>,
+) -> Result<(), ApiError> {
+    if noombat_identity::totp::enrolment(&state.pool, actor_id)
+        .await?
+        .is_some()
+    {
+        return Ok(());
+    }
+    password_step_up(state, actor_id, auth_key).await
+}
+
+/// [`link_step_up`], its refusal told as the asker reads it: the settings
+/// page's plain form goes back to the page, which says why; an API client
+/// gets the error document. `Some` answer when refused.
+async fn link_refused(
+    state: &AppState,
+    actor_id: uuid::Uuid,
+    auth_key: Option<&str>,
+    from_form: bool,
+) -> Result<Option<Response>, ApiError> {
+    let why = match link_step_up(state, actor_id, auth_key).await {
+        Ok(()) => return Ok(None),
+        Err(ApiError(NoombatError::Forbidden)) if from_form => "wrong",
+        Err(ApiError(NoombatError::BadRequest(_))) if from_form => "missing",
+        Err(e) => return Err(e),
+    };
+    Ok(Some(
+        Redirect::to(&format!("/settings/account?link={why}")).into_response(),
+    ))
 }
 
 /// The page refusing a callback that arrives anywhere but in the browser
@@ -606,6 +1184,12 @@ fn from_another_browser(headers: &HeaderMap, state: &str) -> Option<Response> {
 #[derive(Deserialize)]
 struct MastodonInitQuery {
     handle: String,
+}
+
+#[derive(Deserialize)]
+struct MastodonLinkRequest {
+    handle: String,
+    auth_key: Option<String>,
 }
 
 /// `POST /api/v1/auth/mastodon`
@@ -647,11 +1231,19 @@ async fn mastodon_link_init(
     State(state): State<AppState>,
     headers: HeaderMap,
     viewer: Option<axum::Extension<Viewer>>,
-    JsonOrForm { value: query, .. }: JsonOrForm<MastodonInitQuery>,
+    JsonOrForm {
+        value: query,
+        from_form,
+    }: JsonOrForm<MastodonLinkRequest>,
 ) -> Result<Response, ApiError> {
     let actor_id = require_actor(&viewer)?;
     // A link adds a way in, which only an account that may sign in gains.
     noombat_identity::login::may_sign_in(&state.pool, actor_id).await?;
+    if let Some(refused) =
+        link_refused(&state, actor_id, query.auth_key.as_deref(), from_form).await?
+    {
+        return Ok(refused);
+    }
 
     let (url, state_token) = noombat_identity::oauth_mastodon::build_authorise_url(
         &state.pool,
@@ -679,6 +1271,10 @@ async fn mastodon_callback(
     if let Some(page) = from_another_browser(&headers, &query.state) {
         return Ok(page);
     }
+    let browser_actor = match callback_browser(&state, &headers, "mastodon", &query.state).await? {
+        Ok(actor) => actor,
+        Err(page) => return Ok(page),
+    };
     let result = noombat_identity::oauth_mastodon::handle_callback(
         &state.pool,
         &state.http_client,
@@ -686,10 +1282,19 @@ async fn mastodon_callback(
         &query.code,
         &query.state,
         state.open_registrations,
+        browser_actor,
     )
     .await?;
 
-    finish_oauth(&state, &headers, result.actor_id, &result.username).await
+    finish_oauth(
+        &state,
+        &headers,
+        "Mastodon",
+        result.actor_id,
+        &result.username,
+        result.linked,
+    )
+    .await
 }
 
 // ..... ORCID OAuth .....
@@ -731,10 +1336,19 @@ async fn orcid_link_init(
     State(state): State<AppState>,
     headers: HeaderMap,
     viewer: Option<axum::Extension<Viewer>>,
+    JsonOrForm {
+        value: req,
+        from_form,
+    }: JsonOrForm<LinkStepUp>,
 ) -> Result<Response, ApiError> {
     let actor_id = require_actor(&viewer)?;
     // A link adds a way in, which only an account that may sign in gains.
     noombat_identity::login::may_sign_in(&state.pool, actor_id).await?;
+    if let Some(refused) =
+        link_refused(&state, actor_id, req.auth_key.as_deref(), from_form).await?
+    {
+        return Ok(refused);
+    }
     let orcid_config = state.orcid_config.as_ref().ok_or_else(|| {
         ApiError(NoombatError::ServiceUnavailable(
             "ORCID not configured".into(),
@@ -766,6 +1380,10 @@ async fn orcid_callback(
         ))
     })?;
 
+    let browser_actor = match callback_browser(&state, &headers, "orcid", &query.state).await? {
+        Ok(actor) => actor,
+        Err(page) => return Ok(page),
+    };
     let result = noombat_identity::oauth_orcid::handle_callback(
         &state.pool,
         &state.http_client,
@@ -774,6 +1392,7 @@ async fn orcid_callback(
         &query.code,
         &query.state,
         state.open_registrations,
+        browser_actor,
     )
     .await?;
     // Linking an iD to an account adds it to the document; a sign-in
@@ -803,7 +1422,15 @@ async fn orcid_callback(
         });
     }
 
-    finish_oauth(&state, &headers, result.actor_id, &result.username).await
+    finish_oauth(
+        &state,
+        &headers,
+        "ORCID",
+        result.actor_id,
+        &result.username,
+        result.linked,
+    )
+    .await
 }
 
 // ..... Password set/change (OAuth account upgrade) .....
@@ -1142,4 +1769,36 @@ async fn put_chatmail_cred(
     noombat_chat::keys::store_credentials(&state.pool, actor_id, generation, &body).await?;
 
     Ok(StatusCode::NO_CONTENT)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use noombat_identity::totp::{FREE_CODES, STOP_AFTER};
+
+    /// The notices go out at the try that reaches each bound, a replayed
+    /// code as well as a wrong one, and at no other.
+    #[test]
+    fn the_notices_follow_the_count_whatever_counted_the_try() {
+        let counted_by: [fn(i32) -> CodeOutcome; 2] = [
+            |failed| CodeOutcome::Wrong { failed },
+            |failed| CodeOutcome::Used { failed },
+        ];
+        for counted in counted_by {
+            assert_eq!(notice_for(&counted(FREE_CODES)), Some(Notice::WrongCodes));
+            assert_eq!(notice_for(&counted(STOP_AFTER)), Some(Notice::CodesStopped));
+            for failed in [1, FREE_CODES - 1, FREE_CODES + 1, STOP_AFTER + 1] {
+                assert_eq!(notice_for(&counted(failed)), None, "after {failed}");
+            }
+        }
+        for uncounted in [
+            CodeOutcome::Wait {
+                retry_after_secs: 60,
+            },
+            CodeOutcome::Stopped,
+            CodeOutcome::Stale,
+        ] {
+            assert_eq!(notice_for(&uncounted), None);
+        }
+    }
 }

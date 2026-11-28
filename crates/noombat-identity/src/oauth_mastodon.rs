@@ -63,6 +63,9 @@ pub struct MastodonAuthResult {
     pub actor_id: Uuid,
     pub username: String,
     pub is_new: bool,
+    /// True when the flow linked the account to the one that started it,
+    /// which signs nobody in.
+    pub linked: bool,
 }
 
 // ..... WebFinger discovery .....
@@ -294,6 +297,9 @@ pub async fn build_authorise_url(
 /// Exchanges the authorisation code for an access token, fetches the
 /// user's Mastodon profile, and creates or links a local Noombat
 /// account.
+///
+/// `browser_actor` is the account whose session the finishing browser
+/// still holds: a link flow links only for the account that started it.
 pub async fn handle_callback(
     pool: &PgPool,
     http_client: &reqwest::Client,
@@ -301,6 +307,7 @@ pub async fn handle_callback(
     code: &str,
     state: &str,
     allow_registration: bool,
+    browser_actor: Option<Uuid>,
 ) -> Result<MastodonAuthResult> {
     // Validate and consume the OAuth state.
     let row = sqlx::query_as::<_, (String, Option<Uuid>)>(
@@ -318,6 +325,7 @@ pub async fn handle_callback(
     // Mastodon as a second way in. Taken from the session that started it,
     // never from the redirect.
     let link_actor_id = row.1;
+    crate::oauth_util::refuse_a_link_without_its_session(link_actor_id, browser_actor)?;
     let instance_base = format!("https://{instance_domain}");
 
     let client = sqlx::query_as::<_, (String, String, String)>(
@@ -415,6 +423,7 @@ pub async fn handle_callback(
             actor_id,
             username,
             is_new: false,
+            linked: true,
         });
     }
 
@@ -446,6 +455,7 @@ pub async fn handle_callback(
         actor_id,
         username,
         is_new,
+        linked: false,
     })
 }
 

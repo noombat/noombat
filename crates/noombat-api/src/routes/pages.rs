@@ -288,6 +288,33 @@ struct TotpPage {
     totp_enabled: bool,
     qr_data_uri: Option<String>,
     secret_base32: String,
+    /// Whether turning two-factor on asks for the password as well.
+    has_password: bool,
+    /// Why switching two-factor off was refused, by translation key.
+    disable_alert: Option<&'static str>,
+    /// Why new recovery codes were refused, by translation key.
+    renew_alert: Option<&'static str>,
+    /// What the last change did, by translation key.
+    notice: Option<&'static str>,
+}
+
+#[derive(serde::Deserialize)]
+struct TotpPageQuery {
+    /// The outcome of the Disable form: `off`, or why it was refused.
+    disable: Option<String>,
+    /// Why the new recovery codes form, posted without the page's script,
+    /// was refused.
+    renew: Option<String>,
+}
+
+/// The translation key for why a step-up code was refused, from the
+/// reason a refused form is sent back with.
+fn step_up_alert(why: &str) -> &'static str {
+    match why {
+        "wait" => "auth_step_up_wait",
+        "stopped" => "auth_code_stopped",
+        _ => "auth_step_up_wrong",
+    }
 }
 
 #[derive(Template, WebTemplate)]
@@ -778,12 +805,27 @@ async fn totp_page(
     contrast: Contrast,
     csrf: CsrfToken,
     viewer: Option<axum::Extension<Viewer>>,
+    axum::extract::Query(query): axum::extract::Query<TotpPageQuery>,
 ) -> impl IntoResponse {
+    let (disable_alert, notice) = match query.disable.as_deref() {
+        Some("off") => (None, Some("auth_totp_disabled")),
+        Some(why) => (Some(step_up_alert(why)), None),
+        None => (None, None),
+    };
+    let renew_alert = query.renew.as_deref().map(step_up_alert);
     let mut totp_enabled = false;
     let mut qr_data_uri = None;
     let mut secret_base32 = String::new();
+    let mut has_password = false;
 
     if let Some(actor_id) = actor_uuid(&viewer) {
+        has_password = sqlx::query_scalar::<_, bool>(
+            "SELECT auth_key_hash IS NOT NULL FROM actors WHERE id = $1",
+        )
+        .bind(actor_id)
+        .fetch_one(&state.pool)
+        .await
+        .unwrap_or(true);
         totp_enabled = sqlx::query_scalar::<_, bool>(
             "SELECT EXISTS(SELECT 1 FROM totp_secrets WHERE actor_id = $1 AND verified = TRUE)",
         )
@@ -814,6 +856,10 @@ async fn totp_page(
         totp_enabled,
         qr_data_uri,
         secret_base32,
+        has_password,
+        disable_alert,
+        renew_alert,
+        notice,
     }
 }
 
@@ -1782,6 +1828,17 @@ struct AccountSettingsPage {
     nav_username: String,
     deletion_pending: bool,
     orcid_enabled: bool,
+    /// Whether starting a link asks for the password: an account with one
+    /// and no second factor.
+    link_needs_password: bool,
+    /// Why starting a link was refused, by translation key.
+    link_alert: Option<&'static str>,
+}
+
+#[derive(serde::Deserialize)]
+struct AccountSettingsQuery {
+    /// Why a link form was sent back: `wrong` or `missing` password.
+    link: Option<String>,
 }
 
 async fn account_settings_page(
@@ -1791,18 +1848,23 @@ async fn account_settings_page(
     contrast: Contrast,
     csrf: CsrfToken,
     viewer: Option<axum::Extension<Viewer>>,
+    axum::extract::Query(query): axum::extract::Query<AccountSettingsQuery>,
 ) -> Response {
     let Some(actor_id) = actor_uuid(&viewer) else {
         return Redirect::temporary("/auth/login").into_response();
     };
     let uname = nav_username(&viewer);
 
-    let deletion_requested: Option<chrono::DateTime<chrono::Utc>> =
-        sqlx::query_scalar("SELECT deletion_requested_at FROM actors WHERE id = $1")
-            .bind(actor_id)
-            .fetch_one(&state.pool)
-            .await
-            .unwrap_or(None);
+    let (deletion_requested, link_needs_password): (Option<chrono::DateTime<chrono::Utc>>, bool) =
+        sqlx::query_as(
+            "SELECT a.deletion_requested_at, a.auth_key_hash IS NOT NULL AND NOT EXISTS \
+                 (SELECT 1 FROM totp_secrets t WHERE t.actor_id = a.id AND t.verified) \
+             FROM actors a WHERE a.id = $1",
+        )
+        .bind(actor_id)
+        .fetch_one(&state.pool)
+        .await
+        .unwrap_or((None, true));
 
     AccountSettingsPage {
         i18n,
@@ -1812,6 +1874,11 @@ async fn account_settings_page(
         nav_username: uname,
         deletion_pending: deletion_requested.is_some(),
         orcid_enabled: state.orcid_config.is_some(),
+        link_needs_password,
+        link_alert: query.link.as_deref().map(|why| match why {
+            "missing" => "auth_link_password_missing",
+            _ => "auth_link_password_wrong",
+        }),
     }
     .into_response()
 }

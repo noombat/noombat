@@ -7,6 +7,7 @@
 //! - `__Host-noombat_refresh`: the refresh token, for as long as the
 //!   session lasts. A request without a usable access token renews from it
 //!   ([`crate::middleware::authentication`]).
+//! - `__Host-noombat_pending`: a sign-in waiting for its two-factor code.
 //! - `__Host-noombat_oauth`: an ORCID or Mastodon flow's state.
 //! - `noombat_theme` and `noombat_contrast`: display preferences
 //!   ([`crate::theme`]).
@@ -19,7 +20,7 @@ use axum::http::header::{CACHE_CONTROL, COOKIE, SET_COOKIE};
 use axum::http::{HeaderMap, HeaderValue};
 use axum::response::Response;
 use noombat_identity::oauth_util::STATE_LIFETIME_SECS;
-use noombat_identity::session::SessionTokens;
+use noombat_identity::session::{PENDING_SIGN_IN_SECS, SessionTokens};
 
 /// Cookie name used for the session JWT.
 ///
@@ -97,6 +98,26 @@ pub fn clear_session_cookies(response: &mut Response) {
 /// The refresh token the browser's one refresh cookie holds.
 pub fn refresh_token(headers: &HeaderMap) -> Option<&str> {
     single(headers, REFRESH_COOKIE_NAME)
+}
+
+/// Cookie name for a sign-in waiting for its two-factor code. It grants
+/// nothing on its own, and no request renews from it.
+pub const PENDING_COOKIE_NAME: &str = "__Host-noombat_pending";
+
+/// Build a `Set-Cookie` header value holding a pending sign-in, for as long
+/// as it waits for its code.
+pub fn set_pending_cookie(token: &str) -> HeaderValue {
+    cookie(PENDING_COOKIE_NAME, token, PENDING_SIGN_IN_SECS)
+}
+
+/// Build a `Set-Cookie` header value that clears the pending sign-in.
+pub fn clear_pending_cookie() -> HeaderValue {
+    cookie(PENDING_COOKIE_NAME, "", 0)
+}
+
+/// The pending sign-in the browser's one pending cookie holds.
+pub fn pending_sign_in(headers: &HeaderMap) -> Option<&str> {
+    single(headers, PENDING_COOKIE_NAME)
 }
 
 /// Cookie name tying an OAuth flow to the browser that started it: it
@@ -197,6 +218,8 @@ mod tests {
             (issued[1].clone(), REFRESH_COOKIE_NAME, "Max-Age=2592000"),
             (cleared[0].clone(), COOKIE_NAME, "Max-Age=0"),
             (cleared[1].clone(), REFRESH_COOKIE_NAME, "Max-Age=0"),
+            (set_pending_cookie("p"), PENDING_COOKIE_NAME, "Max-Age=300"),
+            (clear_pending_cookie(), PENDING_COOKIE_NAME, "Max-Age=0"),
             (set_oauth_cookie("state"), OAUTH_COOKIE_NAME, "Max-Age=600"),
             (clear_oauth_cookie(), OAUTH_COOKIE_NAME, "Max-Age=0"),
         ] {

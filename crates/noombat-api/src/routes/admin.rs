@@ -38,6 +38,7 @@ use crate::csrf::CsrfToken;
 use crate::error::ApiError;
 use crate::i18n::I18n;
 use crate::middleware::Viewer;
+use crate::routes::body::JsonOrForm;
 use crate::state::AppState;
 use crate::theme::{Contrast, Theme};
 
@@ -57,6 +58,10 @@ pub fn router() -> Router<AppState> {
             delete(remove_domain_restriction),
         )
         .route("/api/v1/admin/users/{username}/role", post(set_user_role))
+        .route(
+            "/api/v1/admin/users/{username}/totp/remove",
+            post(remove_second_factor),
+        )
         .route("/api/v1/admin/settings", patch(update_settings))
         .route(
             "/api/v1/admin/settings/session-limit",
@@ -253,6 +258,8 @@ struct UserEntry {
     created_at: String,
     /// An erased account, which no one may unsuspend.
     erased: bool,
+    /// Whether the member has two-factor on, shown to administrators only.
+    totp_on: bool,
 }
 
 #[derive(Template, WebTemplate)]
@@ -266,12 +273,24 @@ struct UsersPage {
     users: Vec<UserEntry>,
     filter_role: String,
     filter_status: String,
+    /// Whether the viewer administers, and so sees who has two-factor on
+    /// and may remove it.
+    viewer_is_admin: bool,
+    /// Whether any member listed has two-factor the viewer may remove.
+    removable: bool,
+    /// That the last removal was done, by translation key.
+    removal_notice: Option<&'static str>,
+    /// Why the last removal was refused, by translation key.
+    removal_alert: Option<&'static str>,
 }
 
 #[derive(Deserialize)]
 struct UsersQuery {
     role: Option<String>,
     status: Option<String>,
+    /// How the last removal of a second factor went, as
+    /// [`remove_second_factor`] sends its plain form back here.
+    removal: Option<String>,
 }
 
 /// Row returned by the local actors query.
@@ -284,6 +303,7 @@ struct UserRow {
     actor_status: String,
     created_at: chrono::DateTime<chrono::Utc>,
     erased: bool,
+    totp_on: bool,
 }
 
 async fn users_page(
@@ -295,18 +315,32 @@ async fn users_page(
     viewer: Option<axum::Extension<Viewer>>,
     axum::extract::Query(params): axum::extract::Query<UsersQuery>,
 ) -> Response {
-    if let Err(r) = require_moderator(&viewer) {
-        return *r;
-    }
+    let viewer_is_admin = match require_moderator(&viewer) {
+        Ok(viewer) => viewer.may_administer(),
+        Err(r) => return *r,
+    };
     let uname = nav_username(&viewer);
 
+    let (removal_notice, removal_alert) = match params.removal.as_deref() {
+        _ if !viewer_is_admin => (None, None),
+        Some("removed") => (Some("admin_users_totp_removed"), None),
+        Some("none") => (None, Some("admin_users_totp_none")),
+        Some("own") => (None, Some("admin_users_totp_own")),
+        Some("need_own") => (None, Some("admin_users_totp_need_own")),
+        Some("wrong") => (None, Some("auth_step_up_wrong")),
+        Some("wait") => (None, Some("auth_step_up_wait")),
+        Some("stopped") => (None, Some("auth_code_stopped")),
+        _ => (None, None),
+    };
     let filter_role = params.role.unwrap_or_default();
     let filter_status = params.status.unwrap_or_default();
 
     // Build a dynamic query with optional filters.
     let mut query = String::from(
         "SELECT id, username, COALESCE(display_name, username) AS display_name, \
-         instance_role, actor_status, created_at, erased_at IS NOT NULL AS erased \
+         instance_role, actor_status, created_at, erased_at IS NOT NULL AS erased, \
+         EXISTS (SELECT 1 FROM totp_secrets t WHERE t.actor_id = actors.id AND t.verified) \
+             AS totp_on \
          FROM actors WHERE is_local = TRUE",
     );
     let mut binds: Vec<String> = Vec::new();
@@ -329,7 +363,7 @@ async fn users_page(
 
     let rows = q.fetch_all(&state.pool).await.unwrap_or_default();
 
-    let users = rows
+    let users: Vec<UserEntry> = rows
         .into_iter()
         .map(|row| UserEntry {
             id: row.id.to_string(),
@@ -339,6 +373,7 @@ async fn users_page(
             actor_status: row.actor_status,
             created_at: row.created_at.format("%Y-%m-%d").to_string(),
             erased: row.erased,
+            totp_on: viewer_is_admin && row.totp_on,
         })
         .collect();
 
@@ -348,9 +383,13 @@ async fn users_page(
         contrast,
         csrf,
         nav_username: uname,
-        users,
         filter_role,
         filter_status,
+        viewer_is_admin,
+        removable: users.iter().any(|user| user.totp_on),
+        removal_notice,
+        removal_alert,
+        users,
     }
     .into_response()
 }
@@ -1188,6 +1227,93 @@ async fn federation_page(
 #[derive(Debug, Deserialize)]
 struct RoleChange {
     role: InstanceRole,
+}
+
+#[derive(Deserialize)]
+struct AdminCode {
+    /// The acting administrator's own current code.
+    code: String,
+}
+
+/// Remove a member's second factor, for one who lost their authenticator
+/// and their recovery codes. Administrators only, never on their own
+/// account, only for a member who has one, and only with a current code of
+/// the administrator's own: an administrator without two-factor cannot
+/// remove anyone's. The member is told by email.
+///
+/// The users page's form, a plain one, is sent back to the page, which
+/// says how it went; an API client sending JSON gets a status.
+async fn remove_second_factor(
+    State(state): State<AppState>,
+    viewer: Option<axum::Extension<Viewer>>,
+    Path(username): Path<String>,
+    JsonOrForm {
+        value: body,
+        from_form,
+    }: JsonOrForm<AdminCode>,
+) -> Result<Response, ApiError> {
+    use noombat_identity::totp::{CodeOutcome, enrolment};
+
+    let answer = |why: &str, api: Response| {
+        if from_form {
+            Redirect::to(&format!("/admin/users?removal={why}")).into_response()
+        } else {
+            api
+        }
+    };
+
+    let admin = require_admin_api(&viewer)?;
+    let target = noombat_identity::repo::find_local_by_username(&state.pool, &username).await?;
+    if admin.actor_id == target.id {
+        return Ok(answer(
+            "own",
+            ApiError(NoombatError::BadRequest(
+                "an administrator cannot remove their own second factor here; \
+                 switch it off from your own settings"
+                    .into(),
+            ))
+            .into_response(),
+        ));
+    }
+    if enrolment(&state.pool, admin.actor_id).await?.is_none() {
+        return Ok(answer(
+            "need_own",
+            (
+                StatusCode::FORBIDDEN,
+                Json(noombat_ap::error_body::ApError::bad_request(
+                    "set up two-factor on your own account first",
+                )),
+            )
+                .into_response(),
+        ));
+    }
+    // Before the administrator's code is spent: with nothing to remove,
+    // nothing is deleted, logged or sent.
+    if enrolment(&state.pool, target.id).await?.is_none() {
+        return Ok(answer(
+            "none",
+            ApiError(NoombatError::Conflict(
+                "this member has no second factor to remove".into(),
+            ))
+            .into_response(),
+        ));
+    }
+    match crate::routes::auth::check_sign_in_code(&state, admin.actor_id, &body.code, None).await? {
+        CodeOutcome::Accepted(_) => {}
+        refused => {
+            let why = match refused {
+                CodeOutcome::Wait { .. } => "wait",
+                CodeOutcome::Stopped => "stopped",
+                _ => "wrong",
+            };
+            return Ok(answer(why, crate::routes::auth::code_refused(&refused)));
+        }
+    }
+
+    noombat_identity::totp::disable_totp(&state.pool, target.id).await?;
+    info!(target = %target.username, by = %admin.username, "second factor removed");
+    crate::notify::notify_member(&state, target.id, crate::notify::Notice::TwoFactorRemoved).await;
+    Ok(answer("removed", StatusCode::NO_CONTENT.into_response()))
 }
 
 /// Promote or demote a local actor.

@@ -1,0 +1,44 @@
+{% extends "base.html" %}
+
+<!-- SPDX-License-Identifier: AGPL-3.0-or-later -->
+<!-- SPDX-FileCopyrightText: 2026 Gabriel Henrique Lopes Gomes Alves Nunes -->
+
+{% block title %}{{ i18n.t("auth_code_title") }}{% endblock %}
+
+{% block content %}
+        <h1 class="text-2xl font-bold mb-4">{{ i18n.t("auth_code_heading") }}</h1>
+        <p class="mb-6">{{ prompt }}</p>
+
+        {% if let Some(key) = error %}
+        <div id="code-error" role="alert"
+             class="bg-bg-danger-subtle border border-border-danger text-text-danger rounded px-4 py-3 mb-6 text-sm">
+            {{ i18n.t(key) }}
+        </div>
+        {% endif %}
+
+        <!-- An authenticator's six digits, with or without a space, or a
+             recovery code of four groups of four. -->
+        <form method="post" action="/api/v1/auth/sign-in/code" class="space-y-4 mb-8">
+            <div>
+                <label for="sign-in-code" class="block text-sm mb-1">
+                    {{ i18n.t("auth_code_label") }}
+                </label>
+                <input id="sign-in-code" name="code" type="text"
+                       required autofocus
+                       inputmode="text" autocomplete="one-time-code"
+                       autocapitalize="off" spellcheck="false"
+                       pattern="[0-9]{3} ?[0-9]{3}|[0-9A-Za-z]{4}(-?[0-9A-Za-z]{4}){3}"
+                       maxlength="19"
+                       {% if error.is_some() %}aria-invalid="true" aria-describedby="code-error"{% endif %}
+                       class="w-full border border-border-default rounded px-3 py-2 bg-bg-raised text-text-primary font-mono tracking-widest">
+            </div>
+            <button type="submit"
+                    class="w-full bg-bg-brand text-text-on-brand rounded px-4 py-2 hover:opacity-90">
+                {{ i18n.t("auth_code_submit") }}
+            </button>
+        </form>
+
+        <p class="text-sm">
+            <a href="/auth/login" class="text-text-brand underline">{{ i18n.t("auth_code_start_again") }}</a>
+        </p>
+{% endblock %}

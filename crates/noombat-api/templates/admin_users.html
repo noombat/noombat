@@ -16,6 +16,20 @@
 
         <h1 class="text-2xl font-bold mb-6">{{ i18n.t("admin_users_heading") }}</h1>
 
+        <!-- How the last removal of a member's two-factor went. -->
+        {% if let Some(key) = removal_notice %}
+        <div role="status"
+             class="bg-bg-success-subtle border border-border-success text-text-success rounded px-4 py-3 mb-6 text-sm">
+            {{ i18n.t(key) }}
+        </div>
+        {% endif %}
+        {% if let Some(key) = removal_alert %}
+        <div role="alert"
+             class="bg-bg-danger-subtle border border-border-danger text-text-danger rounded px-4 py-3 mb-6 text-sm">
+            {{ i18n.t(key) }}
+        </div>
+        {% endif %}
+
         <!-- Filters -->
         <form method="get" action="/admin/users" class="flex flex-wrap gap-3 mb-6">
             <label class="text-sm">
@@ -41,6 +55,12 @@
             </button>
         </form>
 
+        {% if removable %}
+        <p id="totp-remove-note" class="text-sm text-text-secondary mb-4">
+            {{ i18n.t("admin_users_totp_note") }}
+        </p>
+        {% endif %}
+
         <!-- User list -->
         {% if users.is_empty() %}
         <p class="text-text-secondary">{{ i18n.t("admin_users_empty") }}</p>
@@ -63,7 +83,7 @@
                         <td class="py-2 pe-4 font-mono">{{ user.username }}</td>
                         <td class="py-2 pe-4">{{ user.display_name }}</td>
                         <td class="py-2 pe-4">{{ user.instance_role }}</td>
-                        <td class="py-2 pe-4">{{ user.actor_status }}</td>
+                        <td class="py-2 pe-4">{{ user.actor_status }}{% if user.totp_on %} ({{ i18n.t("admin_users_totp_on") }}){% endif %}</td>
                         <td class="py-2 pe-4">{{ user.created_at }}</td>
                         <td class="py-2 flex gap-1">
                             {% if user.actor_status == "active" %}
@@ -82,6 +102,29 @@
                                 <button type="submit"
                                         class="text-xs border border-border-default rounded px-2 py-0.5 hover:bg-surface-alt">
                                     {{ i18n.t("admin_users_unsuspend") }}
+                                </button>
+                            </form>
+                            {% endif %}
+                            {% if viewer_is_admin && user.totp_on %}
+                            <!-- For a member who lost their authenticator and
+                                 recovery codes: the administrator's own code,
+                                 posted, so it never sits in a URL. A plain
+                                 form: the answer is this page again, saying
+                                 how it went. -->
+                            <form method="post" action="/api/v1/admin/users/{{ user.username }}/totp/remove"
+                                  class="inline-flex items-center gap-1">
+                                <input type="hidden" name="csrf_token" value="{{ csrf.value().unwrap_or_default() }}">
+                                <label for="totp-remove-{{ user.id }}" class="text-xs">
+                                    {{ i18n.t("admin_users_totp_code") }}
+                                </label>
+                                <input id="totp-remove-{{ user.id }}" name="code" type="text"
+                                       required inputmode="numeric" autocomplete="one-time-code"
+                                       pattern="[0-9]{3} ?[0-9]{3}" maxlength="7" size="7"
+                                       aria-describedby="totp-remove-note"
+                                       class="text-xs border border-border-default rounded px-1 py-0.5 bg-bg-raised text-text-primary font-mono">
+                                <button type="submit"
+                                        class="text-xs border border-border-default rounded px-2 py-0.5 hover:bg-surface-alt">
+                                    {{ i18n.t("admin_users_totp_remove") }}
                                 </button>
                             </form>
                             {% endif %}

@@ -23,8 +23,23 @@
              session's token, so no page elsewhere can start a link. -->
         <section class="mb-8 max-w-lg">
             <h2 class="text-lg font-semibold mb-2">{{ i18n.t("account_link_heading") }}</h2>
-            <form method="post" action="/api/v1/auth/mastodon/link" class="flex flex-wrap gap-2 items-end mb-3">
+            {% if let Some(key) = link_alert %}
+            <div role="alert"
+                 class="bg-bg-danger-subtle border border-border-danger text-text-danger rounded px-4 py-3 mb-3 text-sm">
+                {{ i18n.t(key) }}
+            </div>
+            {% endif %}
+            <form method="post" action="/api/v1/auth/mastodon/link" class="flex flex-wrap gap-2 items-end mb-3"
+                  data-step-up="{{ nav_username }}">
                 <input type="hidden" name="csrf_token" value="{{ csrf.value().unwrap_or_default() }}">
+                {% if link_needs_password %}
+                <label class="text-sm flex-1">
+                    {{ i18n.t("auth_link_password_label") }}
+                    <input type="password" required autocomplete="current-password" data-step-up-password
+                           class="block w-full border border-border-default rounded px-3 py-1 bg-bg-raised text-text-primary text-sm mt-1">
+                </label>
+                <input type="hidden" name="auth_key" data-step-up-key>
+                {% endif %}
                 <label class="text-sm flex-1">
                     {{ i18n.t("account_link_mastodon_handle") }}
                     <input type="text" name="handle" required autocomplete="off"
@@ -36,8 +51,17 @@
                 </button>
             </form>
             {% if orcid_enabled %}
-            <form method="post" action="/api/v1/auth/orcid/link">
+            <form method="post" action="/api/v1/auth/orcid/link" class="space-y-2"
+                  data-step-up="{{ nav_username }}">
                 <input type="hidden" name="csrf_token" value="{{ csrf.value().unwrap_or_default() }}">
+                {% if link_needs_password %}
+                <label class="text-sm block">
+                    {{ i18n.t("auth_link_password_label") }}
+                    <input type="password" required autocomplete="current-password" data-step-up-password
+                           class="block w-full border border-border-default rounded px-3 py-1 bg-bg-raised text-text-primary text-sm mt-1">
+                </label>
+                <input type="hidden" name="auth_key" data-step-up-key>
+                {% endif %}
                 <button type="submit" class="bg-bg-brand text-text-on-brand rounded px-4 py-1 text-sm hover:opacity-90">
                     {{ i18n.t("account_link_orcid") }}
                 </button>
@@ -68,4 +92,11 @@
             </form>
             {% endif %}
         </section>
+{% endblock %}
+
+{% block style %}
+{% for href in crate::assets::stylesheets("auth") %}
+<link rel="stylesheet" href="{{ href }}">
+{% endfor %}
+<script type="module" src="{{ crate::assets::url("auth") }}"></script>
 {% endblock %}

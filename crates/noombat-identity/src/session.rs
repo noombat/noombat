@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // SPDX-FileCopyrightText: 2026 Gabriel Henrique Lopes Gomes Alves Nunes
-//! Session management: JWT access-token issuance and opaque
-//! refresh-token lifecycle.
+//! Sessions: the access token, the refresh token, and the pending sign-in.
 //!
 //! A sign-in makes one `sessions` row. Its access token is a short-lived
 //! JWT (HS256) naming the row (`sid`); its refresh token is an opaque
@@ -29,6 +28,15 @@
 //! through `FOR SHARE`. A suspension sets the status and then revokes in
 //! one transaction, so it either waits for an issuance and then revokes
 //! its row, or the issuance sees the new status and stores nothing.
+//!
+//! An account with two-factor gets no session without the proof that a
+//! code was accepted for it ([`SecondFactorMet`]), whatever path asks.
+//! Until then a first factor met is a pending sign-in: a code is owed, and
+//! nothing is granted. It lives only in the browser's cookie, as a
+//! short-lived signed token whose audience keeps it from verifying as an
+//! access token, and the reverse. It is bound to the secret and to its
+//! last accepted step, so a code accepted for the account voids every
+//! older pending sign-in.
 
 use chrono::{DateTime, TimeDelta, Utc};
 use jsonwebtoken::{DecodingKey, EncodingKey, Header, Validation, decode, encode};
@@ -38,9 +46,14 @@ use serde::{Deserialize, Serialize};
 use sqlx::{PgConnection, PgPool};
 use uuid::Uuid;
 
+use crate::totp::{Enrolment, PendingBinding};
+
 /// How long past its `exp` an access token still verifies, allowing for
 /// clocks that disagree.
 pub const ACCESS_TOKEN_LEEWAY_SECS: u64 = 60;
+
+/// How long a pending sign-in waits for its code.
+pub const PENDING_SIGN_IN_SECS: i64 = 300;
 
 /// The instance's session age limit as an interval, NULL when it is off or
 /// the settings row is missing. A scalar subquery, never a join: a missing
@@ -194,23 +207,43 @@ pub enum SessionOrigin {
     Refresh,
 }
 
-/// What is known about the session being issued.
-///
-/// These three describe the event rather than the actor, and they are
-/// grouped rather than passed separately because adding `origin` as a
-/// further parameter took `create_session` past clippy's argument limit.
-#[derive(Debug, Clone, Copy)]
+/// The proof that a two-factor code was accepted for an account: the only
+/// way an account with two-factor gets a session. Made only by
+/// [`crate::totp::verify_sign_in_code`].
+#[derive(Debug)]
+pub struct SecondFactorMet {
+    actor_id: Uuid,
+}
+
+impl SecondFactorMet {
+    pub(crate) fn new(actor_id: Uuid) -> Self {
+        Self { actor_id }
+    }
+
+    /// The account the code was accepted for.
+    pub fn actor_id(&self) -> Uuid {
+        self.actor_id
+    }
+}
+
+/// What is known about the session being issued. Outside this crate it is
+/// only ever a sign-in: the rotation, which needs no code, is made by
+/// [`refresh_session`] alone, from a session that already stands.
+#[derive(Debug)]
 pub struct SessionContext<'a> {
     /// The client's `User-Agent`, when the caller has one to record.
-    pub user_agent: Option<&'a str>,
+    user_agent: Option<&'a str>,
     /// The client's address, when the caller has one to record.
-    pub ip_addr: Option<&'a str>,
+    ip_addr: Option<&'a str>,
     /// Whether this is a fresh sign-in or a rotation of an existing one.
-    pub origin: SessionOrigin,
+    origin: SessionOrigin,
     /// The CSRF token a rotation carries over; a sign-in makes a new one.
-    pub csrf_token: Option<&'a str>,
+    csrf_token: Option<&'a str>,
     /// The sign-in time a rotation carries over; a sign-in is now.
-    pub signed_in_at: Option<DateTime<Utc>>,
+    signed_in_at: Option<DateTime<Utc>>,
+    /// The code accepted for this sign-in, which an account with
+    /// two-factor cannot sign in without.
+    second_factor: Option<SecondFactorMet>,
 }
 
 impl<'a> SessionContext<'a> {
@@ -227,25 +260,35 @@ impl<'a> SessionContext<'a> {
             origin: SessionOrigin::SignIn,
             csrf_token: None,
             signed_in_at: None,
+            second_factor: None,
         }
     }
 
     /// A refresh-token rotation, with no client details recorded, keeping
     /// the rotated session's CSRF token and sign-in time.
-    pub fn refresh(csrf_token: &'a str, signed_in_at: DateTime<Utc>) -> Self {
+    fn refresh(csrf_token: &'a str, signed_in_at: DateTime<Utc>) -> Self {
         Self {
             user_agent: None,
             ip_addr: None,
             origin: SessionOrigin::Refresh,
             csrf_token: Some(csrf_token),
             signed_in_at: Some(signed_in_at),
+            second_factor: None,
         }
+    }
+
+    /// This sign-in with the code accepted for it.
+    pub fn with_second_factor(mut self, met: SecondFactorMet) -> Self {
+        self.second_factor = Some(met);
+        self
     }
 }
 
 /// Issue a new access/refresh token pair for the given actor, in one
 /// transaction that admits the account before it writes the row.
-/// `Forbidden`, with nothing stored, for an account that may not sign in.
+/// `Forbidden`, with nothing stored, for an account that may not sign in,
+/// and for a sign-in to an account with two-factor that carries no proof
+/// of a code accepted for it.
 pub async fn create_session(
     pool: &PgPool,
     config: &SessionConfig,
@@ -276,9 +319,17 @@ async fn admit(
         SessionOrigin::SignIn => sqlx::query_scalar::<_, Uuid>(concat!(
             "UPDATE actors a SET last_sign_in_at = now() WHERE a.id = $1 AND ",
             admitted!("a"),
-            " RETURNING a.id"
+            " AND ($2::uuid = a.id OR NOT EXISTS \
+               (SELECT 1 FROM totp_secrets t WHERE t.actor_id = a.id AND t.verified)) \
+             RETURNING a.id"
         ))
         .bind(actor_id)
+        .bind(
+            context
+                .second_factor
+                .as_ref()
+                .map(SecondFactorMet::actor_id),
+        )
         .fetch_optional(&mut *conn)
         .await?
         .is_some(),
@@ -565,7 +616,8 @@ pub fn encode_access_token(claims: &AccessClaims, config: &SessionConfig) -> Res
 /// Decode and validate an access token, returning the claims.
 ///
 /// Validates the `aud` claim against the configured instance domain,
-/// rejecting tokens issued for a different instance.
+/// rejecting tokens issued for a different instance, and a pending
+/// sign-in, whose audience is its own.
 pub fn verify_access_token(token: &str, config: &SessionConfig) -> Result<AccessClaims> {
     let mut validation = Validation::default();
     validation.set_required_spec_claims(&["sub", "exp", "iat", "aud"]);
@@ -681,6 +733,86 @@ async fn revoke_lineage(pool: &PgPool, lineage: Option<(Uuid, String)>) -> Resul
     .await?;
     tx.commit().await?;
     Ok(())
+}
+
+/// The claims of a pending sign-in.
+#[derive(Debug, Serialize, Deserialize)]
+struct PendingClaims {
+    sub: String,
+    username: String,
+    /// `<domain>#sign-in-code`, which no access token carries.
+    aud: String,
+    iat: i64,
+    exp: i64,
+    /// The verified secret's id when the sign-in was made.
+    sec: String,
+    /// That secret's last accepted step then.
+    lus: Option<i64>,
+}
+
+/// A first factor met, waiting for its two-factor code.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingSignIn {
+    pub actor_id: Uuid,
+    pub username: String,
+    /// What the code is checked against: a code accepted for the account
+    /// since, or a secret replaced, makes it stale.
+    pub binding: PendingBinding,
+}
+
+/// The audience of a pending sign-in on this instance.
+fn pending_audience(config: &SessionConfig) -> String {
+    format!("{}#sign-in-code", config.domain)
+}
+
+/// A signed pending sign-in for `actor_id`, bound to `enrolment`, lasting
+/// [`PENDING_SIGN_IN_SECS`].
+pub fn issue_pending_sign_in(
+    config: &SessionConfig,
+    actor_id: Uuid,
+    username: &str,
+    enrolment: &Enrolment,
+) -> Result<String> {
+    let now = Utc::now();
+    let claims = PendingClaims {
+        sub: actor_id.to_string(),
+        username: username.to_owned(),
+        aud: pending_audience(config),
+        iat: now.timestamp(),
+        exp: (now + TimeDelta::seconds(PENDING_SIGN_IN_SECS)).timestamp(),
+        sec: enrolment.secret_id.to_string(),
+        lus: enrolment.last_used_step,
+    };
+    let key = EncodingKey::from_secret(config.jwt_secret.as_bytes())
+        .map_err(|e| NoombatError::Internal(format!("JWT signing key unusable: {e}")))?;
+    encode(&Header::default(), &claims, &key)
+        .map_err(|e| NoombatError::Internal(format!("JWT encoding failed: {e}")))
+}
+
+/// The pending sign-in `token` holds, if it was signed here with the
+/// pending audience and has not lapsed, with no leeway. `Forbidden`
+/// otherwise, an access token included.
+pub fn verify_pending_sign_in(token: &str, config: &SessionConfig) -> Result<PendingSignIn> {
+    let mut validation = Validation::default();
+    validation.set_required_spec_claims(&["sub", "exp", "iat", "aud"]);
+    validation.set_audience(&[pending_audience(config)]);
+    validation.leeway = 0;
+
+    let key = DecodingKey::from_secret(config.jwt_secret.as_bytes())
+        .map_err(|_| NoombatError::Forbidden)?;
+    let claims = decode::<PendingClaims>(token, &key, &validation)
+        .map_err(|_| NoombatError::Forbidden)?
+        .claims;
+    let actor_id = Uuid::parse_str(&claims.sub).map_err(|_| NoombatError::Forbidden)?;
+    let secret_id = Uuid::parse_str(&claims.sec).map_err(|_| NoombatError::Forbidden)?;
+    Ok(PendingSignIn {
+        actor_id,
+        username: claims.username,
+        binding: PendingBinding {
+            secret_id,
+            last_used_step: claims.lus,
+        },
+    })
 }
 
 /// The bytes in a random token, and in a CSRF token's pad.
@@ -891,7 +1023,7 @@ mod tests {
         assert!(token.len() >= 40); // 32 bytes → ~43 base64url chars
     }
 
-    // ..... Leeway .....
+    // ..... Leeway and pending sign-ins .....
 
     fn claims_expiring(config: &SessionConfig, secs_ago: i64) -> AccessClaims {
         let now = Utc::now();
@@ -921,6 +1053,88 @@ mod tests {
             verify_access_token(&past, &config).is_err(),
             "a token {} s past its expiry is beyond the leeway",
             leeway + 5
+        );
+    }
+
+    fn enrolment() -> Enrolment {
+        Enrolment {
+            secret_id: Uuid::new_v4(),
+            last_used_step: Some(42),
+        }
+    }
+
+    /// The claims of a signed token, read without checking anything.
+    fn payload(token: &str) -> serde_json::Value {
+        use base64::Engine as _;
+        let part = token.split('.').nth(1).expect("a JWT has a payload");
+        let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .decode(part)
+            .expect("base64url");
+        serde_json::from_slice(&bytes).expect("JSON claims")
+    }
+
+    #[test]
+    fn a_pending_sign_in_is_no_access_token() {
+        let config = test_config();
+        let enrolment = enrolment();
+        let actor = Uuid::new_v4();
+        let pending = issue_pending_sign_in(&config, actor, "alice", &enrolment).unwrap();
+
+        assert_ne!(
+            payload(&pending)["aud"],
+            serde_json::json!(config.domain),
+            "a pending sign-in must not carry the access tokens' audience"
+        );
+        assert!(verify_access_token(&pending, &config).is_err());
+        let found = verify_pending_sign_in(&pending, &config).expect("it verifies as what it is");
+        assert_eq!(found.actor_id, actor);
+        assert_eq!(found.username, "alice");
+        assert_eq!(found.binding, enrolment.binding());
+    }
+
+    #[test]
+    fn an_access_token_is_no_pending_sign_in() {
+        let config = test_config();
+        let access = encode_access_token(&claims_expiring(&config, -60), &config).unwrap();
+        assert!(verify_pending_sign_in(&access, &config).is_err());
+
+        // Every claim a pending sign-in has, with the access tokens' audience.
+        let now = Utc::now();
+        let forged = PendingClaims {
+            sub: Uuid::new_v4().to_string(),
+            username: "alice".to_owned(),
+            aud: config.domain.clone(),
+            iat: now.timestamp(),
+            exp: (now + TimeDelta::seconds(60)).timestamp(),
+            sec: Uuid::new_v4().to_string(),
+            lus: None,
+        };
+        let key = EncodingKey::from_secret(config.jwt_secret.as_bytes()).unwrap();
+        let forged = encode(&Header::default(), &forged, &key).unwrap();
+        assert!(
+            verify_pending_sign_in(&forged, &config).is_err(),
+            "only the pending audience verifies as a pending sign-in"
+        );
+    }
+
+    #[test]
+    fn a_lapsed_pending_sign_in_is_refused() {
+        let config = test_config();
+        let now = Utc::now();
+        let lapsed = PendingClaims {
+            sub: Uuid::new_v4().to_string(),
+            username: "alice".to_owned(),
+            aud: pending_audience(&config),
+            iat: (now - TimeDelta::seconds(PENDING_SIGN_IN_SECS + 2)).timestamp(),
+            exp: (now - TimeDelta::seconds(2)).timestamp(),
+            sec: Uuid::new_v4().to_string(),
+            lus: None,
+        };
+        let key = EncodingKey::from_secret(config.jwt_secret.as_bytes()).unwrap();
+        let lapsed = encode(&Header::default(), &lapsed, &key).unwrap();
+        assert!(
+            verify_pending_sign_in(&lapsed, &config).is_err(),
+            "a pending sign-in two seconds past its expiry has no leeway"
         );
     }
 
@@ -1042,6 +1256,47 @@ mod tests {
         refresh_session(&pool, &config, &tokens.refresh_token)
             .await
             .expect("the token refreshes");
+    }
+
+    #[ignore = "requires a database; run with --include-ignored"]
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn an_enrolled_account_is_not_signed_in_without_the_proof(pool: PgPool) {
+        let config = test_config();
+        let alice = insert_actor(&pool, "alice", "active").await;
+        let bob = insert_actor(&pool, "bob", "active").await;
+        sqlx::query("INSERT INTO totp_secrets (actor_id, secret, verified) VALUES ($1, 'S', TRUE)")
+            .bind(alice)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let attempt = |context: SessionContext<'static>| {
+            create_session(&pool, &config, alice, "alice", InstanceRole::User, context)
+        };
+
+        let without = attempt(SessionContext::sign_in()).await;
+        assert!(
+            matches!(without, Err(NoombatError::Forbidden)),
+            "{without:?}"
+        );
+        let anothers =
+            attempt(SessionContext::sign_in().with_second_factor(SecondFactorMet::new(bob))).await;
+        assert!(
+            matches!(anothers, Err(NoombatError::Forbidden)),
+            "{anothers:?}"
+        );
+        assert_eq!(rows(&pool, alice).await, (0, 0), "a refusal stores nothing");
+        let signed_in: Option<DateTime<Utc>> =
+            sqlx::query_scalar("SELECT last_sign_in_at FROM actors WHERE id = $1")
+                .bind(alice)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(signed_in, None, "a refusal records no sign-in");
+
+        attempt(SessionContext::sign_in().with_second_factor(SecondFactorMet::new(alice)))
+            .await
+            .expect("its own proof signs it in");
+        assert_eq!(rows(&pool, alice).await, (1, 1));
     }
 
     #[ignore = "requires a database; run with --include-ignored"]

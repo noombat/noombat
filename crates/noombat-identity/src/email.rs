@@ -53,8 +53,8 @@ pub struct Challenge {
 ///
 /// A hash rather than a comparison of the token itself: the lookup is by
 /// unique index on the hash, so an attacker with a database copy holds
-/// preimages of nothing usable. Sessions' refresh tokens are stored the
-/// same way.
+/// preimages of nothing usable. Sessions' refresh tokens and two-factor
+/// recovery codes are stored the same way.
 pub(crate) fn hash_token(token: &str) -> String {
     let digest = Sha256::digest(token.as_bytes());
     digest.iter().map(|b| format!("{b:02x}")).collect()
@@ -189,6 +189,18 @@ pub async fn has_verified_email(pool: &PgPool, actor_id: Uuid) -> Result<bool> {
     .fetch_optional(pool)
     .await?
     .unwrap_or(false))
+}
+
+/// The address this actor has proved, if any: where notices about the
+/// account go.
+pub async fn verified_address(pool: &PgPool, actor_id: Uuid) -> Result<Option<String>> {
+    Ok(sqlx::query_scalar::<_, Option<String>>(
+        "SELECT email FROM actors WHERE id = $1 AND is_local AND email_verified_at IS NOT NULL",
+    )
+    .bind(actor_id)
+    .fetch_optional(pool)
+    .await?
+    .flatten())
 }
 
 /// Delete challenges that can no longer be redeemed.

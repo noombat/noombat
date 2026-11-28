@@ -485,6 +485,8 @@ async fn static_files_media_well_known_and_the_sign_in_routes_renew_nothing(pool
         ("GET", "/assets/missing.js"),
         ("GET", "/media/missing.png"),
         ("GET", "/.well-known/nodeinfo"),
+        ("GET", "/auth/sign-in/code"),
+        ("POST", "/api/v1/auth/sign-in/code"),
         ("POST", "/api/v1/auth/login"),
         ("POST", "/api/v1/auth/register"),
         ("POST", "/api/v1/auth/refresh"),

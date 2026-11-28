@@ -79,6 +79,32 @@ E2E_AUTH_KEY="e2e5e551043a4d7b8c6f1e2d3c4b5a69788796a5b4c3d2e1f00112233445566f"
 # out of this file.
 E2E_AUTH_KEY_HASH='$argon2id$v=19$m=19456,t=2,p=1$CJK75/eF2NFDNvNV5I+DGQ$Eqae0tHj4wJ7vBCko4z+1OXz6HVocGWc8K3NAJibjL8'
 
+# The two-factor walkthrough's accounts (tests/e2e/sign-in-code.spec.ts),
+# one per browser project, since each switches its own two-factor sign-in
+# on and off while the others run. Unlike the accounts above they sign in
+# through the login page, which derives the key from a password, so each
+# key is the one CODE_PASSWORD in tests/e2e/two-factor.ts gives its name at
+# localhost. frontend/src/auth.spec.ts checks each key against the password,
+# and interop_fixture each hash against its key. Duplicated in ci-e2e.yml.
+# shellcheck disable=SC2034
+E2E_CODE_FIREFOX_AUTH_KEY="3e90c46b7b3be26e230e92d28126a815fd1a7ffa03ec819c791e5087d8e8005c"
+E2E_CODE_FIREFOX_AUTH_KEY_HASH='$argon2id$v=19$m=19456,t=2,p=1$HE32wNfJRmvAALwrDLHBvw$nCN8tA/c8pgkHdopxeBcFiwjO3GebBzC0YzvSAqaFbg'
+# shellcheck disable=SC2034
+E2E_CODE_CHROMIUM_AUTH_KEY="57fd6222672002a663553580ec608438c76fbdc47ebe70b23e79f542c931be83"
+E2E_CODE_CHROMIUM_AUTH_KEY_HASH='$argon2id$v=19$m=19456,t=2,p=1$qxUWluTM+OEv5k9dOcWXlQ$rvW8cdtrV9IURg1pAYQqEL6z/RIeGdXy+dzVoOfC3Vg'
+# shellcheck disable=SC2034
+E2E_CODE_WEBKIT_AUTH_KEY="afa3cf9bd6d7dc17012ae4a7e1fd1fe33e650cab792828f4a1050ae07e754f64"
+E2E_CODE_WEBKIT_AUTH_KEY_HASH='$argon2id$v=19$m=19456,t=2,p=1$BUZ1Kipk+wRZDFPmZLpolQ$RGh79YNxAFZw6Y+2GNQLtCDD433MQYe81BpEkMfXCtI'
+# shellcheck disable=SC2034
+E2E_CODE_FIREFOX_MOBILE_AUTH_KEY="e44da55fb24b61cce0303adc58325bccb9c05620867acaf32c48ab5ce1c979fa"
+E2E_CODE_FIREFOX_MOBILE_AUTH_KEY_HASH='$argon2id$v=19$m=19456,t=2,p=1$K7itvA3al4k2DTzuNOGmMQ$G9FMwHl4PtzbuKkgcCplR6puLB76XP/YVKM9gdUWjaE'
+# shellcheck disable=SC2034
+E2E_CODE_CHROMIUM_MOBILE_AUTH_KEY="36847b7f807c0bfe5f3d4b27003db74f1ce58c9409a8094f873f6df8f3f1c6dd"
+E2E_CODE_CHROMIUM_MOBILE_AUTH_KEY_HASH='$argon2id$v=19$m=19456,t=2,p=1$tAtwzo0I11Abwe9LxOo8HQ$5frfMsjcIoimvU750tnfH+WVmFTpiXlw7cWo8QhYR7E'
+# shellcheck disable=SC2034
+E2E_CODE_WEBKIT_MOBILE_AUTH_KEY="84fa70cc75e83dbb87d93de248a8537f7f29f29c3936b1567e41564e12ff587a"
+E2E_CODE_WEBKIT_MOBILE_AUTH_KEY_HASH='$argon2id$v=19$m=19456,t=2,p=1$tBOoeAvR3E/vo3JzKX8KXA$7Iqhswfakec0jKcNsUnoh40jhwzuuz8z9iYZfwGEpB8'
+
 # Matches compose.dev.yml's published ports and ci-e2e.yml's values.
 export NOOMBAT_DATABASE_URL="postgres://noombat:noombat@localhost:5432/noombat"
 # The domain and port set outright: the Caddyfile serves
@@ -346,7 +372,8 @@ seed_admin() {
   # The session accounts come with it, and for the same reason: the suite
   # signs in to them rather than registering them, so they have to exist
   # first. Four, matching `SESSION_ACCOUNTS` in tests/e2e/session.ts, which
-  # is also what playwright.config.ts caps the worker count to.
+  # is also what playwright.config.ts caps the worker count to. So do the
+  # six code-step accounts, each with the hash of its own key.
   "${COMPOSE[@]}" exec -T -e PGPASSWORD=noombat db \
     psql -U noombat -d noombat -q -c "
       INSERT INTO actors
@@ -358,15 +385,26 @@ seed_admin() {
              '-----BEGIN PUBLIC KEY-----
 MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA0placeholder
 -----END PUBLIC KEY-----',
-             TRUE, u.role, '$E2E_AUTH_KEY_HASH'
-        FROM (VALUES ('$E2E_ADMIN_USER', 'admin'),
-                     ('e2e_session_w0', 'user'),
-                     ('e2e_session_w1', 'user'),
-                     ('e2e_session_w2', 'user'),
-                     ('e2e_session_w3', 'user')) AS u(name, role)
+             TRUE, u.role, u.hash
+        FROM (VALUES ('$E2E_ADMIN_USER', 'admin', '$E2E_AUTH_KEY_HASH'),
+                     ('e2e_session_w0', 'user', '$E2E_AUTH_KEY_HASH'),
+                     ('e2e_session_w1', 'user', '$E2E_AUTH_KEY_HASH'),
+                     ('e2e_session_w2', 'user', '$E2E_AUTH_KEY_HASH'),
+                     ('e2e_session_w3', 'user', '$E2E_AUTH_KEY_HASH'),
+                     ('e2e_code_firefox', 'user', '$E2E_CODE_FIREFOX_AUTH_KEY_HASH'),
+                     ('e2e_code_chromium', 'user', '$E2E_CODE_CHROMIUM_AUTH_KEY_HASH'),
+                     ('e2e_code_webkit', 'user', '$E2E_CODE_WEBKIT_AUTH_KEY_HASH'),
+                     ('e2e_code_firefox_mobile', 'user', '$E2E_CODE_FIREFOX_MOBILE_AUTH_KEY_HASH'),
+                     ('e2e_code_chromium_mobile', 'user',
+                      '$E2E_CODE_CHROMIUM_MOBILE_AUTH_KEY_HASH'),
+                     ('e2e_code_webkit_mobile', 'user', '$E2E_CODE_WEBKIT_MOBILE_AUTH_KEY_HASH'))
+             AS u(name, role, hash)
       ON CONFLICT (ap_id) DO UPDATE
         SET instance_role = EXCLUDED.instance_role,
-            auth_key_hash = EXCLUDED.auth_key_hash;" >/dev/null 2>&1
+            auth_key_hash = EXCLUDED.auth_key_hash;
+      -- A walkthrough stopped part way leaves its account with two-factor on.
+      DELETE FROM totp_secrets t USING actors a
+       WHERE t.actor_id = a.id AND a.is_local AND a.username LIKE 'e2e_code_%';" >/dev/null 2>&1
 
   # Read back, because a statement reports success against zero rows.
   # The credential is counted alongside the role: without it an account
@@ -380,12 +418,13 @@ MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA0placeholder
                                AND instance_role = 'admin')
        FROM actors
        WHERE is_local
-         AND (username = '$E2E_ADMIN_USER' OR username LIKE 'e2e_session_w%');" \
+         AND (username = '$E2E_ADMIN_USER' OR username LIKE 'e2e_session_w%'
+              OR username LIKE 'e2e_code_%');" \
     2>/dev/null | tr -d '[:space:]')"
-  if [ "$seeded" = "5:1" ]; then
-    say "admin and session fixtures seeded ($E2E_ADMIN_USER plus 4)"
+  if [ "$seeded" = "11:1" ]; then
+    say "admin, session and code-step fixtures seeded ($E2E_ADMIN_USER plus 10)"
   else
-    say "FIXTURES NOT SEEDED (got '${seeded:-none}', wanted '5:1'):" \
+    say "FIXTURES NOT SEEDED (got '${seeded:-none}', wanted '11:1'):" \
         "the authenticated groups will fail"
   fi
 }

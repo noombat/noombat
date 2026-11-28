@@ -2,7 +2,8 @@
 // SPDX-FileCopyrightText: 2026 Gabriel Henrique Lopes Gomes Alves Nunes
 //! Structured JSON-LD error bodies for federation-facing endpoints.
 //!
-//! Every body here is built from a `NoombatError` variant, so one with no
+//! Every body here but [`ApError::totp_required`], which only the login
+//! route sends, is built from a `NoombatError` variant, so one with no
 //! variant behind it can never be sent. There is no `410` or `429` body
 //! for that reason: a withdrawn actor answers with a `Tombstone`, which is
 //! what a peer needs in order to drop its cached copy, and the inbox maps
@@ -64,6 +65,17 @@ impl ApError {
             summary: "internal_error",
             content: detail.into(),
             error_code: "INTERNAL_ERROR",
+        }
+    }
+
+    /// A password accepted for an account whose two-factor code is owed.
+    pub fn totp_required() -> Self {
+        Self {
+            context: error_context(),
+            error_type: "Error",
+            summary: "totp_required",
+            content: "TOTP code required".to_owned(),
+            error_code: "TOTP_REQUIRED",
         }
     }
 

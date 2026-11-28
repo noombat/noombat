@@ -269,6 +269,21 @@ async fn start(app: &AppState, uri: &str, cookies: &str) -> (String, String) {
 /// The settings page's link form, posted by a browser holding `cookies`:
 /// its token in the form's field, as the page sends it.
 async fn start_link(app: &AppState, uri: &str, cookies: &str) -> (String, String) {
+    let response = post_link(app, uri, cookies, "").await;
+    let (url, set) = moved_on(response).await;
+    let state_token = state_of(&url);
+    let mut held: Vec<String> = cookies
+        .split(';')
+        .map(str::trim)
+        .filter(|c| !c.is_empty())
+        .map(str::to_owned)
+        .collect();
+    held.extend(set);
+    (state_token, held.join("; "))
+}
+
+/// The link form's post, with `extra` fields after the token.
+async fn post_link(app: &AppState, uri: &str, cookies: &str, extra: &str) -> Response {
     let session = cookies
         .split(';')
         .map(str::trim)
@@ -283,34 +298,49 @@ async fn start_link(app: &AppState, uri: &str, cookies: &str) -> (String, String
         .expect("sessions readable")
         .expect("the session has a token");
     let token = noombat_identity::session::mask_csrf_token(&token).expect("the token masks");
-    let response = build_router(app.clone())
+    build_router(app.clone())
         .oneshot(
             Request::builder()
                 .method("POST")
                 .uri(uri)
                 .header(header::COOKIE, cookies)
                 .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
-                .body(Body::from(format!("csrf_token={token}")))
+                .body(Body::from(format!("csrf_token={token}{extra}")))
                 .expect("request built"),
         )
         .await
-        .expect("router responded");
-    let (url, set) = moved_on(response).await;
-    let state_token = state_of(&url);
-    let mut held: Vec<String> = cookies
-        .split(';')
-        .map(str::trim)
-        .filter(|c| !c.is_empty())
-        .map(str::to_owned)
-        .collect();
-    held.extend(set);
-    (state_token, held.join("; "))
+        .expect("router responded")
 }
 
 /// ORCID's redirect back, opened in a browser holding `cookies`.
 async fn finish(app: &AppState, state_token: &str, cookies: &str) -> Response {
     let uri = format!("/api/v1/auth/orcid/callback?code=stand-in-code&state={state_token}");
     get(app, &uri, cookies).await
+}
+
+fn location(response: &Response) -> Option<&str> {
+    response
+        .headers()
+        .get(header::LOCATION)
+        .and_then(|v| v.to_str().ok())
+}
+
+/// Whether `response` sets the cookie `name` to a value.
+fn sets(response: &Response, name: &str) -> bool {
+    cookies_set_by(response).iter().any(|pair| {
+        pair.strip_prefix(&format!("{name}="))
+            .is_some_and(|v| !v.is_empty())
+    })
+}
+
+/// Whether `response` clears the cookie `name`.
+fn clears(response: &Response, name: &str) -> bool {
+    response
+        .headers()
+        .get_all(header::SET_COOKIE)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .any(|v| v.starts_with(&format!("{name}=;")) && v.contains("Max-Age=0"))
 }
 
 /// Whether `response` signs the browser in.
@@ -548,6 +578,14 @@ async fn the_browser_that_starts_an_orcid_link_finishes_it(pool: PgPool) {
     let response = finish(&app, &state_token, &cookies).await;
 
     assert_eq!(response.status(), StatusCode::TEMPORARY_REDIRECT);
+    assert_eq!(location(&response), Some("/settings/account"));
+    assert!(!sets_a_session(&response), "a link signed the browser in");
+    assert!(!sets(&response, "__Host-noombat_refresh"));
+    assert_eq!(
+        sessions_of(&pool, alice).await,
+        1,
+        "a link minted a session"
+    );
     let owner: Option<Uuid> = sqlx::query_scalar(
         "SELECT actor_id FROM oauth_identities WHERE provider = 'orcid' AND external_id = $1",
     )
@@ -814,12 +852,10 @@ async fn a_silenced_account_still_signs_in_at_the_orcid_callback(pool: PgPool) {
     assert_eq!(sessions_of(&pool, silenced).await, 1);
 }
 
-// Known defect: the callback asks for no TOTP code; remove `should_panic` once it does.
+/// The callback sends an account with two-factor to the code page, and
+/// signs nobody in before a code.
 #[sqlx::test(migrations = "../../migrations")]
 #[ignore = "requires a database; run with --include-ignored"]
-#[should_panic(
-    expected = "known defect: a TOTP-enrolled account signs in through ORCID without a code"
-)]
 async fn a_totp_enrolled_account_is_not_signed_in_without_a_code(pool: PgPool) {
     let alice = linked_account(&pool, "alice", "active").await;
     noombat_identity::totp::enrol_totp(&pool, alice, "alice", DOMAIN)
@@ -835,17 +871,15 @@ async fn a_totp_enrolled_account_is_not_signed_in_without_a_code(pool: PgPool) {
 
     let response = finish(&app, &state_token, &cookies).await;
 
-    // What the challenge looks like is open; issuing no session before a
-    // code is the property any form of it has. An outright refusal passes
-    // too, and would lock out an account whose only way in is ORCID.
     assert!(
         !sets_a_session(&response),
-        "known defect: a TOTP-enrolled account signs in through ORCID without a code"
+        "a TOTP-enrolled account signs in through ORCID without a code"
     );
     assert!(
         !response.status().is_client_error(),
         "refused outright, which locks out an account whose only way in is ORCID"
     );
+    assert_eq!(location(&response), Some("/auth/sign-in/code"));
     assert_eq!(sessions_of(&pool, alice).await, 0, "no session is stored");
 }
 
@@ -1207,6 +1241,199 @@ async fn an_orcid_sign_in_outlasts_its_access_token(pool: PgPool) {
     );
 }
 
+// ..... Two-factor at the callback, and links that sign nobody in .....
+
+/// An account with two-factor, through [`ORCID`]: two-factor switched on.
+async fn two_factor_account(pool: &PgPool, username: &str, status: &str) -> (Uuid, String) {
+    let id = linked_account(pool, username, status).await;
+    let enrolment = noombat_identity::totp::enrol_totp(pool, id, username, DOMAIN)
+        .await
+        .expect("TOTP enrolment");
+    sqlx::query("UPDATE totp_secrets SET verified = TRUE WHERE actor_id = $1")
+        .bind(id)
+        .execute(pool)
+        .await
+        .expect("TOTP confirmed");
+    (id, enrolment.secret_base32)
+}
+
+fn current_code(secret_base32: &str) -> String {
+    let secret = totp_rs::Secret::try_from_base32(secret_base32).expect("a base32 secret");
+    totp_rs::Builder::new()
+        .with_algorithm(totp_rs::Algorithm::SHA1)
+        .with_digits(6)
+        .with_step_duration(30)
+        .with_secret(secret)
+        .build()
+        .expect("the instance's TOTP parameters are valid")
+        .generate_current()
+        .to_string()
+}
+
+/// An ORCID sign-in with two-factor leaves only the pending sign-in, and
+/// finishes at the code page in the same browser.
+#[ignore = "requires a database; run with --include-ignored"]
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_orcid_sign_in_with_two_factor_finishes_at_the_code_page(pool: PgPool) {
+    let (alice, secret) = two_factor_account(&pool, "alice", "active").await;
+    let app = test_state(pool.clone()).await;
+    let (state_token, cookies) = start(&app, "/api/v1/auth/orcid", "").await;
+
+    let response = finish(&app, &state_token, &cookies).await;
+    assert_eq!(response.status(), StatusCode::TEMPORARY_REDIRECT);
+    assert_eq!(location(&response), Some("/auth/sign-in/code"));
+    let pending = response
+        .headers()
+        .get_all(header::SET_COOKIE)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .find(|v| v.starts_with("__Host-noombat_pending="))
+        .expect("a pending sign-in")
+        .to_owned();
+    for attribute in [
+        "HttpOnly",
+        "Secure",
+        "SameSite=Lax",
+        "Path=/",
+        "Max-Age=300",
+    ] {
+        assert!(pending.split("; ").any(|a| a == attribute), "{pending}");
+    }
+    assert!(clears(&response, "__Host-noombat_oauth"));
+    assert!(!sets_a_session(&response));
+    assert!(!sets(&response, "__Host-noombat_refresh"));
+    assert_eq!(sessions_of(&pool, alice).await, 0);
+
+    let mut browser = Browser::holding(&cookies);
+    browser.keep(&response);
+    let page = browser.load(&app, "/auth/sign-in/code").await;
+    assert!(page.contains("@alice"));
+    let answer = build_router(app.clone())
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/auth/sign-in/code")
+                .header(header::COOKIE, browser.sends())
+                .header("sec-fetch-site", "same-origin")
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .body(Body::from(format!("code={}", current_code(&secret))))
+                .expect("request built"),
+        )
+        .await
+        .expect("router responded");
+    assert_eq!(answer.status(), StatusCode::SEE_OTHER);
+    assert_eq!(location(&answer), Some("/"));
+    browser.keep(&answer);
+    assert!(shown_signed_in(&browser.load(&app, "/").await, "alice"));
+    assert_eq!(sessions_of(&pool, alice).await, 1);
+}
+
+/// A suspended account with two-factor is refused before the code step.
+#[ignore = "requires a database; run with --include-ignored"]
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_suspended_two_factor_account_is_refused_before_the_code_step(pool: PgPool) {
+    let (alice, _) = two_factor_account(&pool, "alice", "suspended").await;
+    let app = test_state(pool.clone()).await;
+    let (state_token, cookies) = start(&app, "/api/v1/auth/orcid", "").await;
+    let response = finish(&app, &state_token, &cookies).await;
+    assert!(!sets(&response, "__Host-noombat_pending"));
+    assert!(!sets_a_session(&response));
+    assert_eq!(sessions_of(&pool, alice).await, 0);
+}
+
+/// When two-factor cannot be read, the callback signs nobody in, starts no
+/// code step, and leaves the session the browser held alone: it stops
+/// before anything is changed.
+#[ignore = "requires a database; run with --include-ignored"]
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_callback_refuses_when_two_factor_cannot_be_read(pool: PgPool) {
+    let alice = linked_account(&pool, "alice", "active").await;
+    let mallory = account(&pool, "mallory", "active").await;
+    let held = signed_in_as(&pool, mallory, "mallory").await;
+    let app = test_state(pool.clone()).await;
+    let (state_token, cookies) = start(&app, "/api/v1/auth/orcid", &held).await;
+    sqlx::query("ALTER TABLE totp_secrets RENAME TO gone")
+        .execute(&pool)
+        .await
+        .expect("table renamed");
+    let response = finish(&app, &state_token, &cookies).await;
+    assert!(!sets(&response, "__Host-noombat_pending"));
+    assert!(!sets_a_session(&response));
+    assert_ne!(location(&response), Some("/"));
+    assert_eq!(sessions_of(&pool, alice).await, 0);
+    let standing: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM sessions WHERE actor_id = $1 AND revoked_at IS NULL",
+    )
+    .bind(mallory)
+    .fetch_one(&pool)
+    .await
+    .expect("sessions countable");
+    assert_eq!(
+        standing, 1,
+        "a failed callback ended the session the browser held"
+    );
+}
+
+/// An account with two-factor links an iD with no code: a link signs
+/// nobody in.
+#[ignore = "requires a database; run with --include-ignored"]
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_two_factor_account_links_without_a_code(pool: PgPool) {
+    let alice = account(&pool, "alice", "active").await;
+    let session = signed_in_as(&pool, alice, "alice").await;
+    noombat_identity::totp::enrol_totp(&pool, alice, "alice", DOMAIN)
+        .await
+        .expect("TOTP enrolment");
+    sqlx::query("UPDATE totp_secrets SET verified = TRUE WHERE actor_id = $1")
+        .bind(alice)
+        .execute(&pool)
+        .await
+        .expect("TOTP confirmed");
+    let app = test_state(pool.clone()).await;
+    let (state_token, cookies) = start_link(&app, "/api/v1/auth/orcid/link", &session).await;
+    let response = finish(&app, &state_token, &cookies).await;
+    assert_eq!(location(&response), Some("/settings/account"));
+    assert_eq!(identities_for_the_orcid(&pool).await, 1);
+    assert_eq!(sessions_of(&pool, alice).await, 1);
+}
+
+/// A link finished after its session ended links nothing, and says why.
+#[ignore = "requires a database; run with --include-ignored"]
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_link_finished_after_sign_out_links_nothing(pool: PgPool) {
+    let alice = account(&pool, "alice", "active").await;
+    let session = signed_in_as(&pool, alice, "alice").await;
+    let app = test_state(pool.clone()).await;
+    let (state_token, cookies) = start_link(&app, "/api/v1/auth/orcid/link", &session).await;
+    sqlx::query("UPDATE sessions SET revoked_at = now() WHERE actor_id = $1")
+        .bind(alice)
+        .execute(&pool)
+        .await
+        .expect("signed out");
+    let response = finish(&app, &state_token, &cookies).await;
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    assert!(text(response).await.contains("Sign in and link again"));
+    assert_eq!(identities_for_the_orcid(&pool).await, 0);
+}
+
+/// A link finished holding only the flow's cookie, without the account's
+/// session, links nothing.
+#[ignore = "requires a database; run with --include-ignored"]
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_link_finished_without_the_accounts_session_links_nothing(pool: PgPool) {
+    let alice = account(&pool, "alice", "active").await;
+    let session = signed_in_as(&pool, alice, "alice").await;
+    let app = test_state(pool.clone()).await;
+    let (state_token, cookies) = start_link(&app, "/api/v1/auth/orcid/link", &session).await;
+    let flow_only: String = cookies
+        .split("; ")
+        .filter(|c| c.starts_with("__Host-noombat_oauth="))
+        .collect();
+    let response = finish(&app, &state_token, &flow_only).await;
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    assert_eq!(identities_for_the_orcid(&pool).await, 0);
+}
+
 /// A sign-in callback finished in a browser holding another account's
 /// cookies ends that session, and leaves both cookies naming the new one.
 #[ignore = "requires a database; run with --include-ignored"]
@@ -1252,4 +1479,81 @@ async fn a_callback_in_a_browser_holding_another_session_ends_it(pool: PgPool) {
         .collect();
     let mut renewing = Browser::holding(&refresh_only);
     assert!(shown_signed_in(&renewing.load(&app, "/").await, "alice"));
+}
+
+/// An account with a password and no second factor proves its password to
+/// start a link; one with two-factor does not, since a linked identity
+/// meets the code step at every sign-in.
+#[ignore = "requires a database; run with --include-ignored"]
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_password_account_without_two_factor_needs_its_password_to_start_a_link(pool: PgPool) {
+    let alice = account(&pool, "alice", "active").await;
+    let key = "cd".repeat(32);
+    sqlx::query("UPDATE actors SET auth_key_hash = $1 WHERE id = $2")
+        .bind(noombat_identity::registration::hash_auth_key(&key).expect("key hashed"))
+        .bind(alice)
+        .execute(&pool)
+        .await
+        .expect("password fixture");
+    let session = signed_in_as(&pool, alice, "alice").await;
+    let app = test_state(pool.clone()).await;
+    let uri = "/api/v1/auth/orcid/link";
+    // The page's form, refused, goes back to the page, which says why.
+    let sent_back = |response: Response| {
+        assert_eq!(response.status(), StatusCode::SEE_OTHER);
+        response
+            .headers()
+            .get(header::LOCATION)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_owned)
+    };
+    for (uri, fields) in [
+        (uri, String::new()),
+        (
+            "/api/v1/auth/mastodon/link",
+            "&handle=alice@mastodon.example".to_owned(),
+        ),
+    ] {
+        assert_eq!(
+            sent_back(post_link(&app, uri, &session, &fields).await).as_deref(),
+            Some("/settings/account?link=missing"),
+            "{uri}"
+        );
+        let wrong = format!("{fields}&auth_key={}", "ef".repeat(32));
+        assert_eq!(
+            sent_back(post_link(&app, uri, &session, &wrong).await).as_deref(),
+            Some("/settings/account?link=wrong"),
+            "{uri}"
+        );
+        assert_eq!(
+            unconsumed_link_flows(&pool).await,
+            0,
+            "a refused start at {uri} began a flow"
+        );
+    }
+    let right = format!("&auth_key={key}");
+    assert_eq!(
+        post_link(&app, uri, &session, &right).await.status(),
+        StatusCode::OK
+    );
+
+    noombat_identity::totp::enrol_totp(&pool, alice, "alice", DOMAIN)
+        .await
+        .expect("TOTP enrolment");
+    sqlx::query("UPDATE totp_secrets SET verified = TRUE WHERE actor_id = $1")
+        .bind(alice)
+        .execute(&pool)
+        .await
+        .expect("TOTP confirmed");
+    assert_eq!(
+        post_link(&app, uri, &session, "").await.status(),
+        StatusCode::OK
+    );
+}
+
+async fn unconsumed_link_flows(pool: &PgPool) -> i64 {
+    sqlx::query_scalar("SELECT count(*) FROM oauth_states WHERE link_actor_id IS NOT NULL")
+        .fetch_one(pool)
+        .await
+        .expect("flows countable")
 }

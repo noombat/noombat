@@ -25,7 +25,7 @@ fn shell_const(source: &str, name: &str) -> String {
     let line = source
         .lines()
         .find(|l| l.starts_with(&format!("{name}=")))
-        .unwrap_or_else(|| panic!("{name} is not assigned in fixture-credential.sh"));
+        .unwrap_or_else(|| panic!("{name} is not assigned in the file read"));
     let value = &line[name.len() + 1..];
     value
         .trim_matches(|c| c == '"' || c == '\'')
@@ -37,7 +37,8 @@ fn shell_const(source: &str, name: &str) -> String {
 ///
 /// Three harnesses seed a sign-in credential in SQL, for the same reason:
 /// none can run Argon2, and `POST /api/v1/auth/register` refuses without
-/// an SMTP relay. All of them are pinned here so that one cannot rot
+/// an SMTP relay. The e2e stack's code-step accounts each have a key of
+/// their own, derived from one password. All of them are pinned here so that one cannot rot
 /// unnoticed while the others are exercised.
 fn fixtures() -> Vec<(&'static str, String, String)> {
     let files = [
@@ -55,6 +56,42 @@ fn fixtures() -> Vec<(&'static str, String, String)> {
             concat!(env!("CARGO_MANIFEST_DIR"), "/../../scripts/e2e-stack.sh"),
             "E2E_AUTH_KEY",
             "E2E_AUTH_KEY_HASH",
+        ),
+        (
+            "scripts/e2e-stack.sh (e2e_code_firefox)",
+            concat!(env!("CARGO_MANIFEST_DIR"), "/../../scripts/e2e-stack.sh"),
+            "E2E_CODE_FIREFOX_AUTH_KEY",
+            "E2E_CODE_FIREFOX_AUTH_KEY_HASH",
+        ),
+        (
+            "scripts/e2e-stack.sh (e2e_code_chromium)",
+            concat!(env!("CARGO_MANIFEST_DIR"), "/../../scripts/e2e-stack.sh"),
+            "E2E_CODE_CHROMIUM_AUTH_KEY",
+            "E2E_CODE_CHROMIUM_AUTH_KEY_HASH",
+        ),
+        (
+            "scripts/e2e-stack.sh (e2e_code_webkit)",
+            concat!(env!("CARGO_MANIFEST_DIR"), "/../../scripts/e2e-stack.sh"),
+            "E2E_CODE_WEBKIT_AUTH_KEY",
+            "E2E_CODE_WEBKIT_AUTH_KEY_HASH",
+        ),
+        (
+            "scripts/e2e-stack.sh (e2e_code_firefox_mobile)",
+            concat!(env!("CARGO_MANIFEST_DIR"), "/../../scripts/e2e-stack.sh"),
+            "E2E_CODE_FIREFOX_MOBILE_AUTH_KEY",
+            "E2E_CODE_FIREFOX_MOBILE_AUTH_KEY_HASH",
+        ),
+        (
+            "scripts/e2e-stack.sh (e2e_code_chromium_mobile)",
+            concat!(env!("CARGO_MANIFEST_DIR"), "/../../scripts/e2e-stack.sh"),
+            "E2E_CODE_CHROMIUM_MOBILE_AUTH_KEY",
+            "E2E_CODE_CHROMIUM_MOBILE_AUTH_KEY_HASH",
+        ),
+        (
+            "scripts/e2e-stack.sh (e2e_code_webkit_mobile)",
+            concat!(env!("CARGO_MANIFEST_DIR"), "/../../scripts/e2e-stack.sh"),
+            "E2E_CODE_WEBKIT_MOBILE_AUTH_KEY",
+            "E2E_CODE_WEBKIT_MOBILE_AUTH_KEY_HASH",
         ),
         (
             "tests/chat-interop/fixture-credential.sh (alice)",
@@ -179,5 +216,53 @@ fn no_two_fixtures_share_a_key() {
         for b in all.iter().skip(i + 1) {
             assert_ne!(a.1, b.1, "{} and {} share a key", a.0, b.0);
         }
+    }
+}
+
+#[test]
+fn the_e2e_workflow_seeds_the_stacks_hashes() {
+    // ci-e2e.yml seeds the same accounts as scripts/e2e-stack.sh, with each
+    // hash written out again; one changed without the other signs that
+    // account in on one and not on the other.
+    let read = |path: &str| {
+        std::fs::read_to_string(path).unwrap_or_else(|e| panic!("cannot read {path}: {e}"))
+    };
+    let stack = read(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../scripts/e2e-stack.sh"
+    ));
+    let workflow = read(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../.github/workflows/ci-e2e.yml"
+    ));
+    let pairs = [
+        ("E2E_AUTH_KEY_HASH", "AUTH_KEY_HASH"),
+        ("E2E_CODE_FIREFOX_AUTH_KEY_HASH", "CODE_FIREFOX_HASH"),
+        ("E2E_CODE_CHROMIUM_AUTH_KEY_HASH", "CODE_CHROMIUM_HASH"),
+        ("E2E_CODE_WEBKIT_AUTH_KEY_HASH", "CODE_WEBKIT_HASH"),
+        (
+            "E2E_CODE_FIREFOX_MOBILE_AUTH_KEY_HASH",
+            "CODE_FIREFOX_MOBILE_HASH",
+        ),
+        (
+            "E2E_CODE_CHROMIUM_MOBILE_AUTH_KEY_HASH",
+            "CODE_CHROMIUM_MOBILE_HASH",
+        ),
+        (
+            "E2E_CODE_WEBKIT_MOBILE_AUTH_KEY_HASH",
+            "CODE_WEBKIT_MOBILE_HASH",
+        ),
+    ];
+    let unindented: String = workflow
+        .lines()
+        .map(str::trim_start)
+        .collect::<Vec<_>>()
+        .join("\n");
+    for (in_stack, in_workflow) in pairs {
+        assert_eq!(
+            shell_const(&unindented, in_workflow),
+            shell_const(&stack, in_stack),
+            "ci-e2e.yml's {in_workflow} differs from scripts/e2e-stack.sh's {in_stack}"
+        );
     }
 }

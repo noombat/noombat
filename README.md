@@ -155,6 +155,17 @@ Environment variables take precedence.
 | `access_ttl_secs`  | `NOOMBAT_ACCESS_TTL_SECS`  | How long one access token lasts, in seconds (default `900`): how often a browser renews its session, and how long a bearer token reads.               |
 | `refresh_ttl_secs` | `NOOMBAT_REFRESH_TTL_SECS` | How long a browser stays signed in without a request, in seconds (default `2592000`); the administrator's session age limit can end a session sooner. |
 
+### Mail
+
+| Key             | Env Var                 | Description                                                                                                                                                                                         |
+|-----------------|-------------------------|-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| `smtp_host`     | `NOOMBAT_SMTP_HOST`     | Mail server for the address verification message and the security notices (a way in added, two-factor turned on or off, wrong codes). Without it password sign-up is refused and no notice is sent. |
+| `smtp_port`     | `NOOMBAT_SMTP_PORT`     | Its port (default `587`).                                                                                                                                                                           |
+| `smtp_username` | `NOOMBAT_SMTP_USERNAME` | User name for the mail server, if it needs one.                                                                                                                                                     |
+| `smtp_password` | `NOOMBAT_SMTP_PASSWORD` | Password for the mail server, if it needs one.                                                                                                                                                      |
+| `smtp_from`     | `NOOMBAT_SMTP_FROM`     | The envelope sender (default `noreply@{domain}`).                                                                                                                                                   |
+| `smtp_starttls` | `NOOMBAT_SMTP_STARTTLS` | `true` (default) upgrades with STARTTLS, as port 587 expects; `false` connects already wrapped, as 465 expects.                                                                                     |
+
 ### Registration and federation
 
 | Key                  | Env Var                      | Description                                                                |
@@ -200,62 +211,67 @@ Do not use `SSL_CERT_FILE` for this. It replaces the trust store rather than ext
 
 ### Pages (HTML, server-rendered)
 
-| Path                        | Description                           |
-|-----------------------------|---------------------------------------|
-| `/`                         | Home feed.                            |
-| `/@{username}`              | Profile (human-facing URL).           |
-| `/auth/login`               | Sign-in page.                         |
-| `/auth/register`            | Registration page.                    |
-| `/auth/totp`                | TOTP two-factor authentication setup. |
-| `/auth/upgrade`             | Set password for OAuth-only accounts. |
-| `/chat`                     | Encrypted chat interface.             |
-| `/compose`                  | Post composer.                        |
-| `/search/html`              | Search results.                       |
-| `/settings`                 | Settings hub.                         |
-| `/settings/profile`         | Edit profile.                         |
-| `/settings/experience`      | Add work experience.                  |
-| `/settings/education`       | Add education.                        |
-| `/settings/skills`          | Manage skills.                        |
-| `/settings/publications`    | Add publication by DOI.               |
-| `/settings/links`           | Manage verified links.                |
-| `/settings/jobs/new`        | Post a job posting.                   |
-| `/settings/privacy`         | Privacy and safety settings.          |
-| `/settings/blocked`         | Blocked and muted accounts.           |
-| `/settings/follow-requests` | Pending follow requests.              |
-| `/settings/chat`            | Chat credential export.               |
-| `/settings/migrate`         | Account migration (aliases and Move). |
+| Path                        | Description                                                                       |
+|-----------------------------|-----------------------------------------------------------------------------------|
+| `/`                         | Home feed.                                                                        |
+| `/@{username}`              | Profile (human-facing URL).                                                       |
+| `/auth/login`               | Sign-in page.                                                                     |
+| `/auth/register`            | Registration page.                                                                |
+| `/auth/sign-in/code`        | The two-factor code step every sign-in by an account with two-factor finishes at. |
+| `/auth/totp`                | TOTP two-factor authentication: setup, switching off, and recovery codes.         |
+| `/auth/upgrade`             | Set password for OAuth-only accounts.                                             |
+| `/chat`                     | Encrypted chat interface.                                                         |
+| `/compose`                  | Post composer.                                                                    |
+| `/search/html`              | Search results.                                                                   |
+| `/settings`                 | Settings hub.                                                                     |
+| `/settings/profile`         | Edit profile.                                                                     |
+| `/settings/experience`      | Add work experience.                                                              |
+| `/settings/education`       | Add education.                                                                    |
+| `/settings/skills`          | Manage skills.                                                                    |
+| `/settings/publications`    | Add publication by DOI.                                                           |
+| `/settings/links`           | Manage verified links.                                                            |
+| `/settings/jobs/new`        | Post a job posting.                                                               |
+| `/settings/privacy`         | Privacy and safety settings.                                                      |
+| `/settings/blocked`         | Blocked and muted accounts.                                                       |
+| `/settings/follow-requests` | Pending follow requests.                                                          |
+| `/settings/chat`            | Chat credential export.                                                           |
+| `/settings/migrate`         | Account migration (aliases and Move).                                             |
 
 ### API (JSON)
 
-| Path                                      | Method | Description                                                                                                              |
-|-------------------------------------------|--------|--------------------------------------------------------------------------------------------------------------------------|
-| `/api/v1/auth/register`                   | POST   | Register a local account (sets the session cookies).                                                                     |
-| `/api/v1/auth/login`                      | POST   | Log in (returns session tokens and sets the session cookies).                                                            |
-| `/api/v1/auth/refresh`                    | POST   | Refresh session tokens, once per refresh token (also sets the session cookies, ending another session the browser held). |
-| `/api/v1/auth/logout`                     | POST   | End a session: the one a JSON `refresh_token` names, or the browser's, with the page's token.                            |
-| `/api/v1/auth/password`                   | POST   | Set password (OAuth account upgrade).                                                                                    |
-| `/api/v1/auth/totp/enrol`                 | POST   | Begin TOTP enrolment.                                                                                                    |
-| `/api/v1/auth/totp/verify`                | POST   | Verify and enable TOTP.                                                                                                  |
-| `/api/v1/auth/totp`                       | DELETE | Disable TOTP.                                                                                                            |
-| `/api/v1/auth/mastodon`                   | POST   | Initiate Mastodon OAuth sign-in.                                                                                         |
-| `/api/v1/auth/mastodon/link`              | POST   | Link a Mastodon account.                                                                                                 |
-| `/api/v1/auth/mastodon/callback`          | GET    | Mastodon OAuth callback.                                                                                                 |
-| `/api/v1/auth/orcid`                      | POST   | Initiate ORCID OAuth sign-in.                                                                                            |
-| `/api/v1/auth/orcid/link`                 | POST   | Link an ORCID iD.                                                                                                        |
-| `/api/v1/auth/orcid/callback`             | GET    | ORCID OAuth callback.                                                                                                    |
-| `/api/v1/me/chatmail_cred`                | GET    | Retrieve encrypted credential blob.                                                                                      |
-| `/api/v1/me/chatmail_cred`                | PUT    | Store encrypted credential blob.                                                                                         |
-| `/api/v1/me/chat_key`                     | PUT    | Publish your chat public key.                                                                                            |
-| `/api/v1/chat/keys/{address}`             | GET    | Read a member's published chat key.                                                                                      |
-| `/api/v1/chat/keys/by-handle/{handle}`    | GET    | Read a chat key by `@user@domain`.                                                                                       |
-| `/api/v1/chat/reports`                    | POST   | Submit a chat message report.                                                                                            |
-| `/api/v1/chat/ws`                         | GET    | Chat WebSocket (upgrade).                                                                                                |
-| `/api/v1/admin/actors/{id}/suspend`       | POST   | Suspend an actor (moderator/admin).                                                                                      |
-| `/api/v1/admin/actors/{id}/unsuspend`     | POST   | Unsuspend an actor (moderator/admin; not an erased one).                                                                 |
-| `/api/v1/admin/settings/session-limit`    | POST   | Set the session age limit (admin; the settings page's form, with the value it showed).                                   |
-| `/api/v1/admin/chat-reports/{id}/resolve` | POST   | Resolve a chat report (moderator/admin).                                                                                 |
-| `/api/v1/admin/chat-reports`              | GET    | List open chat reports (moderator/admin).                                                                                |
-| `/api/v1/admin/reports`                   | GET    | List open AP reports (moderator/admin).                                                                                  |
+| Path                                         | Method | Description                                                                                                                                                                                                                     |
+|----------------------------------------------|--------|---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| `/api/v1/auth/register`                      | POST   | Register a local account (sets the session cookies).                                                                                                                                                                            |
+| `/api/v1/auth/login`                         | POST   | Log in (returns session tokens and sets the session cookies). An account with two-factor that sends no `totp_code` gets 400 `TOTP_REQUIRED` and the code page's cookie; codes sent here count toward the same wrong-code limit. |
+| `/api/v1/auth/refresh`                       | POST   | Refresh session tokens, once per refresh token (also sets the session cookies, ending another session the browser held).                                                                                                        |
+| `/api/v1/auth/logout`                        | POST   | End a session: the one a JSON `refresh_token` names, or the browser's, with the page's token.                                                                                                                                   |
+| `/api/v1/auth/sign-in/code`                  | POST   | Finish a pending sign-in with a two-factor or recovery `code` (the code page's form).                                                                                                                                           |
+| `/api/v1/auth/password`                      | POST   | Set password (OAuth account upgrade).                                                                                                                                                                                           |
+| `/api/v1/auth/totp/enrol`                    | POST   | Begin TOTP enrolment.                                                                                                                                                                                                           |
+| `/api/v1/auth/totp/verify`                   | POST   | Verify and enable TOTP (with `auth_key` for an account with a password); answers the ten recovery codes, once.                                                                                                                  |
+| `/api/v1/auth/totp`                          | DELETE | Disable TOTP, with a current `code` in JSON.                                                                                                                                                                                    |
+| `/api/v1/auth/totp/disable`                  | POST   | Disable TOTP, with a current `code` or a recovery code (the settings page's form).                                                                                                                                              |
+| `/api/v1/auth/totp/recovery-codes`           | POST   | Replace the recovery codes, with a current `code` or a recovery code; answers the new ones, once.                                                                                                                               |
+| `/api/v1/auth/mastodon`                      | POST   | Initiate Mastodon OAuth sign-in.                                                                                                                                                                                                |
+| `/api/v1/auth/mastodon/link`                 | POST   | Link a Mastodon account (with `auth_key` for an account with a password and no second factor).                                                                                                                                  |
+| `/api/v1/auth/mastodon/callback`             | GET    | Mastodon OAuth callback.                                                                                                                                                                                                        |
+| `/api/v1/auth/orcid`                         | POST   | Initiate ORCID OAuth sign-in.                                                                                                                                                                                                   |
+| `/api/v1/auth/orcid/link`                    | POST   | Link an ORCID iD (with `auth_key` for an account with a password and no second factor).                                                                                                                                         |
+| `/api/v1/auth/orcid/callback`                | GET    | ORCID OAuth callback.                                                                                                                                                                                                           |
+| `/api/v1/me/chatmail_cred`                   | GET    | Retrieve encrypted credential blob.                                                                                                                                                                                             |
+| `/api/v1/me/chatmail_cred`                   | PUT    | Store encrypted credential blob.                                                                                                                                                                                                |
+| `/api/v1/me/chat_key`                        | PUT    | Publish your chat public key.                                                                                                                                                                                                   |
+| `/api/v1/chat/keys/{address}`                | GET    | Read a member's published chat key.                                                                                                                                                                                             |
+| `/api/v1/chat/keys/by-handle/{handle}`       | GET    | Read a chat key by `@user@domain`.                                                                                                                                                                                              |
+| `/api/v1/chat/reports`                       | POST   | Submit a chat message report.                                                                                                                                                                                                   |
+| `/api/v1/chat/ws`                            | GET    | Chat WebSocket (upgrade).                                                                                                                                                                                                       |
+| `/api/v1/admin/actors/{id}/suspend`          | POST   | Suspend an actor (moderator/admin).                                                                                                                                                                                             |
+| `/api/v1/admin/actors/{id}/unsuspend`        | POST   | Unsuspend an actor (moderator/admin; not an erased one).                                                                                                                                                                        |
+| `/api/v1/admin/users/{username}/totp/remove` | POST   | Remove a member's second factor (admin, with their own current `code`; the users page's form, or JSON).                                                                                                                         |
+| `/api/v1/admin/settings/session-limit`       | POST   | Set the session age limit (admin; the settings page's form, with the value it showed).                                                                                                                                          |
+| `/api/v1/admin/chat-reports/{id}/resolve`    | POST   | Resolve a chat report (moderator/admin).                                                                                                                                                                                        |
+| `/api/v1/admin/chat-reports`                 | GET    | List open chat reports (moderator/admin).                                                                                                                                                                                       |
+| `/api/v1/admin/reports`                      | GET    | List open AP reports (moderator/admin).                                                                                                                                                                                         |
 
 ### ActivityPub and discovery
 

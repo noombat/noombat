@@ -8,23 +8,74 @@
 {% block content %}
         <h1 class="text-2xl font-bold mb-6">{{ i18n.t("auth_totp_heading") }}</h1>
 
+        {% if let Some(key) = notice %}
+        <div role="status"
+             class="bg-bg-success-subtle border border-border-success text-text-success rounded px-4 py-3 mb-6 text-sm">
+            {{ i18n.t(key) }}
+        </div>
+        {% endif %}
+
         {% if totp_enabled %}
         <div id="totp-status">
             <p class="mb-4">{{ i18n.t("auth_totp_enabled") }}</p>
-            <form hx-delete="/api/v1/auth/totp"
-                  hx-target="#totp-status"
-                  hx-confirm="{{ i18n.t("auth_totp_disable") }}?"
-                  class="inline">
-                <noscript>
-                    <p class="text-sm text-text-secondary mb-2">
-                        JavaScript is required to disable two-factor authentication.
-                    </p>
-                </noscript>
+            <!-- Switching two-factor off needs a current code or a recovery
+                 code. A plain form: the answer is this page again, saying
+                 what happened. -->
+            <form method="post" action="/api/v1/auth/totp/disable" class="space-y-2 mb-6">
+                <input type="hidden" name="csrf_token" value="{{ csrf.value().unwrap_or_default() }}">
+                {% if let Some(key) = disable_alert %}
+                <div id="totp-disable-alert" role="alert"
+                     class="bg-bg-danger-subtle border border-border-danger text-text-danger rounded px-4 py-3 text-sm">
+                    {{ i18n.t(key) }}
+                </div>
+                {% endif %}
+                <label for="totp-disable-code" class="block text-sm">
+                    {{ i18n.t("auth_totp_code_label") }}
+                </label>
+                <input id="totp-disable-code" name="code" type="text"
+                       required inputmode="text" autocomplete="one-time-code"
+                       autocapitalize="off" spellcheck="false"
+                       pattern="[0-9]{3} ?[0-9]{3}|[0-9A-Za-z]{4}(-?[0-9A-Za-z]{4}){3}"
+                       maxlength="19"
+                       {% if disable_alert.is_some() %}aria-invalid="true" aria-describedby="totp-disable-alert"{% endif %}
+                       class="block border border-border-default rounded px-3 py-2 bg-bg-raised text-text-primary font-mono tracking-widest">
                 <button type="submit"
                         class="bg-bg-danger text-text-on-danger rounded px-4 py-2 hover:opacity-90 text-sm">
                     {{ i18n.t("auth_totp_disable") }}
                 </button>
             </form>
+        </div>
+        <!-- New codes, or the refusal, land below the form; it stays.
+             Posted without the script too, so a code never sits in a URL. -->
+        <div>
+            <form method="post" action="/api/v1/auth/totp/recovery-codes"
+                  hx-post="/api/v1/auth/totp/recovery-codes"
+                  hx-target="#recovery-codes"
+                  class="space-y-2">
+                <input type="hidden" name="csrf_token" value="{{ csrf.value().unwrap_or_default() }}">
+                <p class="text-sm">{{ i18n.t("auth_recovery_renew_note") }}</p>
+                {% if let Some(key) = renew_alert %}
+                <div id="totp-renew-alert" role="alert"
+                     class="bg-bg-danger-subtle border border-border-danger text-text-danger rounded px-4 py-3 text-sm">
+                    {{ i18n.t(key) }}
+                </div>
+                {% endif %}
+                <label for="totp-recovery-code" class="block text-sm">
+                    {{ i18n.t("auth_totp_code_label") }}
+                </label>
+                <input id="totp-recovery-code" name="code" type="text"
+                       required inputmode="text" autocomplete="one-time-code"
+                       autocapitalize="off" spellcheck="false"
+                       pattern="[0-9]{3} ?[0-9]{3}|[0-9A-Za-z]{4}(-?[0-9A-Za-z]{4}){3}"
+                       maxlength="19"
+                       {% if renew_alert.is_some() %}aria-invalid="true" aria-describedby="totp-renew-alert"{% endif %}
+                       class="block border border-border-default rounded px-3 py-2 bg-bg-raised text-text-primary font-mono tracking-widest">
+                <button type="submit"
+                        class="border border-border-default rounded px-4 py-2 text-sm hover:bg-surface-alt">
+                    {{ i18n.t("auth_recovery_renew") }}
+                </button>
+            </form>
+            <div id="recovery-codes" class="mt-4"></div>
         </div>
         {% else %}
 
@@ -50,6 +101,7 @@
               hx-post="/api/v1/auth/totp/verify"
               hx-target="#totp-enrolment"
               hx-swap="innerHTML"
+              data-step-up="{{ nav_username }}"
               class="space-y-4">
             <input type="hidden" name="csrf_token" value="{{ csrf.value().unwrap_or_default() }}">
             <div>
@@ -61,6 +113,19 @@
                        pattern="[0-9]{6}" maxlength="6"
                        class="w-full border border-border-default rounded px-3 py-2 bg-bg-raised text-text-primary font-mono tracking-widest">
             </div>
+            {% if has_password %}
+            <!-- The password is never sent: the page's script derives the
+                 auth key from it into the hidden field. -->
+            <div>
+                <label for="totp-password" class="block text-sm mb-1">
+                    {{ i18n.t("auth_totp_password_label") }}
+                </label>
+                <input id="totp-password" type="password" required
+                       autocomplete="current-password" data-step-up-password
+                       class="w-full border border-border-default rounded px-3 py-2 bg-bg-raised text-text-primary">
+            </div>
+            <input type="hidden" name="auth_key" data-step-up-key>
+            {% endif %}
             <button type="submit"
                     class="w-full bg-bg-brand text-text-on-brand rounded px-4 py-2 hover:opacity-90">
                 {{ i18n.t("auth_totp_verify_submit") }}
@@ -80,4 +145,11 @@
         {% endif %}
 
         {% endif %}
+{% endblock %}
+
+{% block style %}
+{% for href in crate::assets::stylesheets("auth") %}
+<link rel="stylesheet" href="{{ href }}">
+{% endfor %}
+<script type="module" src="{{ crate::assets::url("auth") }}"></script>
 {% endblock %}

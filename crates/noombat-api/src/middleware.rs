@@ -201,9 +201,10 @@ fn unavailable() -> Response {
 
 /// Whether a request without a usable access token may renew from its
 /// refresh cookie: not for static files, media or `/.well-known/`, nor for
-/// the routes that set or clear the session cookies themselves.
+/// the routes that set or clear the session cookies themselves, nor for the
+/// code page, which renders signed out whatever the browser holds.
 fn renews(request: &Request<Body>) -> bool {
-    const OWN_COOKIES: [&str; 8] = [
+    const OWN_COOKIES: [&str; 10] = [
         "/api/v1/auth/login",
         "/api/v1/auth/register",
         "/api/v1/auth/refresh",
@@ -212,6 +213,8 @@ fn renews(request: &Request<Body>) -> bool {
         "/api/v1/auth/orcid",
         "/api/v1/auth/mastodon/callback",
         "/api/v1/auth/orcid/callback",
+        "/api/v1/auth/sign-in/code",
+        "/auth/sign-in/code",
     ];
     let path = request.uri().path();
     !OWN_COOKIES.contains(&path)
@@ -221,11 +224,12 @@ fn renews(request: &Request<Body>) -> bool {
 }
 
 /// Whether the request is a write that may act as the signed-in account:
-/// any unsafe method but these. Signing in (with a password, or by starting
-/// a Mastodon or ORCID sign-in), registering, refreshing and logging out
-/// act by credentials in the request, never the session's,
-/// and signing in and refreshing check the account's status themselves;
-/// the theme and contrast controls set a cookie and act on no account.
+/// any unsafe method but these. Signing in (with a password, by starting
+/// a Mastodon or ORCID sign-in, or with a two-factor code, by the pending
+/// sign-in's cookie), registering, refreshing and logging out act by
+/// credentials in the request, never the session's, and signing in and
+/// refreshing check the account's status themselves; the theme and
+/// contrast controls set a cookie and act on no account.
 pub(crate) fn acts_as_viewer(request: &Request<Body>) -> bool {
     let exempt = [
         "/api/v1/auth/login",
@@ -234,6 +238,7 @@ pub(crate) fn acts_as_viewer(request: &Request<Body>) -> bool {
         "/api/v1/auth/register",
         "/api/v1/auth/refresh",
         "/api/v1/auth/logout",
+        "/api/v1/auth/sign-in/code",
         "/settings/theme",
         "/settings/contrast",
     ];

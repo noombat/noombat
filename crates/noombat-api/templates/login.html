@@ -48,19 +48,6 @@
                        class="w-full border border-border-default rounded px-3 py-2 bg-bg-raised text-text-primary">
             </div>
 
-            <!-- TOTP field: hidden by default, revealed by the
-                 client-side script when the server responds with
-                 "TOTP code required". -->
-            <div id="totp-group" class="hidden">
-                <label for="login-totp" class="block text-sm mb-1">
-                    {{ i18n.t("auth_login_totp") }}
-                </label>
-                <input id="login-totp" name="totp_code" type="text"
-                       inputmode="numeric" autocomplete="one-time-code"
-                       pattern="[0-9]{6}" maxlength="6"
-                       class="w-full border border-border-default rounded px-3 py-2 bg-bg-raised text-text-primary font-mono tracking-widest">
-            </div>
-
             <!-- Hidden field populated by the client-side key
                  derivation script. The raw password is never sent. -->
             <input type="hidden" name="auth_key" id="login-auth-key">

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // SPDX-FileCopyrightText: 2026 Gabriel Henrique Lopes Gomes Alves Nunes
 //! Local login: verifies the authentication key against the stored
-//! Argon2id hash.
+//! Argon2id hash, and says whether a two-factor code is still owed.
 
 use argon2::Argon2;
 use argon2::password_hash::PasswordVerifier;
@@ -12,25 +12,45 @@ use serde::Deserialize;
 use sqlx::PgPool;
 use uuid::Uuid;
 
+use crate::totp::Enrolment;
+
 /// Request body for `POST /api/v1/auth/login`.
 #[derive(Debug, Deserialize)]
 pub struct LoginRequest {
     pub username: String,
     /// Hex-encoded authentication key (32 bytes / 64 hex chars).
     pub auth_key: String,
-    /// Optional TOTP code when 2FA is enrolled.
+    /// The two-factor code, for a client that sends it with the password;
+    /// checked by the route, not here.
     pub totp_code: Option<String>,
 }
 
-/// Authenticate a local user by verifying the authentication key.
+/// An account whose password was accepted.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Account {
+    pub actor_id: Uuid,
+    pub username: String,
+    pub role: InstanceRole,
+}
+
+/// What a password check found.
+#[must_use]
+#[derive(Debug)]
+pub enum PasswordChecked {
+    /// No second factor: the account may sign in.
+    SignIn(Account),
+    /// The account has two-factor: it signs in only once a code is
+    /// accepted for this enrolment.
+    CodeDue(Account, Enrolment),
+}
+
+/// Authenticate a local user by verifying the authentication key, then
+/// read whether the account has two-factor. No code is checked here.
 ///
-/// Returns `(actor_id, username, role)` on success, and `Forbidden` for
-/// all three failures alike: unknown username, an OAuth-only account with
-/// no password, and a key that does not match.
-pub async fn verify_credentials(
-    pool: &PgPool,
-    req: &LoginRequest,
-) -> Result<(Uuid, String, InstanceRole, bool)> {
+/// `Forbidden` for an unknown username, an OAuth-only account with no
+/// password, and a key that does not match, alike. A failure to read the
+/// second factor is an error, never a sign-in without it.
+pub async fn verify_credentials(pool: &PgPool, req: &LoginRequest) -> Result<PasswordChecked> {
     // Fetch the stored hash. The query admits only actors who may sign in,
     // stated as an allowlist rather than as `!= 'suspended'`: a status added
     // later is refused by default, and the pending state that admission
@@ -53,28 +73,17 @@ pub async fn verify_credentials(
     let (actor_id, username, auth_key_hash_opt, role) = row;
 
     let auth_key_hash = auth_key_hash_opt.ok_or(NoombatError::Forbidden)?;
-
-    // Check whether TOTP is enrolled and verified.
-    let has_totp = sqlx::query_scalar::<_, bool>(
-        "SELECT EXISTS(SELECT 1 FROM totp_secrets WHERE actor_id = $1 AND verified = TRUE)",
-    )
-    .bind(actor_id)
-    .fetch_one(pool)
-    .await
-    .unwrap_or(false);
-
     hash_matches(auth_key_hash, req.auth_key.clone()).await?;
 
-    // If TOTP is enrolled, verify the code.
-    if has_totp {
-        let totp_code = req
-            .totp_code
-            .as_deref()
-            .ok_or_else(|| NoombatError::BadRequest("TOTP code required".into()))?;
-        crate::totp::verify_totp(pool, actor_id, totp_code).await?;
-    }
-
-    Ok((actor_id, username, role, has_totp))
+    let account = Account {
+        actor_id,
+        username,
+        role,
+    };
+    Ok(match crate::totp::enrolment(pool, actor_id).await? {
+        Some(enrolment) => PasswordChecked::CodeDue(account, enrolment),
+        None => PasswordChecked::SignIn(account),
+    })
 }
 
 /// `Forbidden` unless `actor_id` is a local account that may sign in.

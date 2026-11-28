@@ -72,8 +72,10 @@ struct Config {
     chatmail_admin_url: Option<String>,
     /// Shared secret for authenticating requests to the admin sidecar.
     chatmail_admin_secret: Option<Secret>,
-    /// SMTP relay for instance mail, which today is the address
-    /// verification challenge. Not the Chatmail relay: that carries
+    /// SMTP relay for instance mail: the address verification challenge,
+    /// and the security notices sent to a member's verified address (a
+    /// linked account, two-factor changes, repeated wrong codes). Without
+    /// a host no notice is sent. Not the Chatmail relay: that carries
     /// end-to-end encrypted bodies between people and is configured
     /// separately, because they share a library and nothing else.
     ///

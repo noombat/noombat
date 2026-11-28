@@ -1912,6 +1912,8 @@ async fn setting_up_needs_the_password_and_a_member_who_may_chat(pool: PgPool) {
 async fn a_member_with_a_second_factor_needs_only_the_password_again(pool: PgPool) {
     let bob = insert_member(&pool, "bob", true, true).await;
     give_password(&pool, bob).await;
+    // Signed in before two-factor was turned on, which keeps the session.
+    let token = token_for(&pool, bob, "bob").await;
     noombat_identity::totp::enrol_totp(&pool, bob, "bob", DOMAIN)
         .await
         .expect("TOTP enrolment");
@@ -1920,7 +1922,6 @@ async fn a_member_with_a_second_factor_needs_only_the_password_again(pool: PgPoo
         .execute(&pool)
         .await
         .expect("TOTP confirmed");
-    let token = token_for(&pool, bob, "bob").await;
 
     let reply = send(
         &pool,

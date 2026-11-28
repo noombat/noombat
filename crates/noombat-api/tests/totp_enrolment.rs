@@ -318,29 +318,95 @@ async fn the_enrolment_pages_form_post_enables_two_factor(pool: PgPool) {
     );
 }
 
-/// A DELETE of two-factor sign-in, sent as htmx sends the page's Disable
-/// form when `from_page`, or as an API client does: its status and body.
-async fn disable(pool: &PgPool, cookie: &str, from_page: bool) -> (StatusCode, String) {
-    let mut request = Request::builder()
-        .method("DELETE")
-        .uri("/api/v1/auth/totp")
-        .header("cookie", cookie)
-        .header("x-csrf-token", csrf_of(pool, cookie).await);
-    if from_page {
-        request = request
+/// How a request to switch two-factor off is sent.
+#[derive(Clone, Copy)]
+enum Sent {
+    /// The settings page's plain form, with its token in a field.
+    Page,
+    /// An htmx request.
+    Htmx,
+    /// An API client's DELETE, with the code in JSON.
+    Api,
+}
+
+/// Switching two-factor off with `code`, sent as `sent` says: the answer's
+/// status, body and `Location`.
+async fn disable(
+    pool: &PgPool,
+    cookie: &str,
+    sent: Sent,
+    code: &str,
+) -> (StatusCode, String, Option<String>) {
+    let token = csrf_of(pool, cookie).await;
+    let request = match sent {
+        Sent::Page => Request::builder()
+            .method("POST")
+            .uri("/api/v1/auth/totp/disable")
+            .header("cookie", cookie)
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body(Body::from(format!("csrf_token={token}&code={code}"))),
+        Sent::Htmx => Request::builder()
+            .method("POST")
+            .uri("/api/v1/auth/totp/disable")
+            .header("cookie", cookie)
+            .header("x-csrf-token", token)
             .header("hx-request", "true")
-            .header("hx-target", "totp-status")
-            .header("hx-current-url", format!("https://{DOMAIN}/auth/totp"));
-    }
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body(Body::from(format!("code={code}"))),
+        Sent::Api => Request::builder()
+            .method("DELETE")
+            .uri("/api/v1/auth/totp")
+            .header("cookie", cookie)
+            .header("x-csrf-token", token)
+            .header("content-type", "application/json")
+            .body(Body::from(serde_json::json!({ "code": code }).to_string())),
+    };
     let response = build_router(test_state(pool.clone()))
-        .oneshot(request.body(Body::empty()).expect("disable request"))
+        .oneshot(request.expect("disable request"))
         .await
         .expect("the router is infallible");
     let status = response.status();
+    let location = response
+        .headers()
+        .get("location")
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned);
     let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
         .await
         .expect("answer body");
-    (status, String::from_utf8_lossy(&bytes).into_owned())
+    (
+        status,
+        String::from_utf8_lossy(&bytes).into_owned(),
+        location,
+    )
+}
+
+/// The TOTP page at `uri`, as the signed-in browser loads it.
+async fn totp_page_at(pool: &PgPool, cookie: &str, uri: &str) -> String {
+    let response = build_router(test_state(pool.clone()))
+        .oneshot(
+            Request::builder()
+                .uri(uri)
+                .header("cookie", cookie)
+                .body(Body::empty())
+                .expect("page request"),
+        )
+        .await
+        .expect("the router is infallible");
+    let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
+        .await
+        .expect("page body");
+    String::from_utf8_lossy(&bytes).into_owned()
+}
+
+/// The code of the step after the current one, which a code just accepted
+/// leaves usable.
+fn next_code(secret_base32: &str) -> String {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("the clock reads after 1970")
+        .as_secs();
+    code_at(secret_base32, now + 30)
 }
 
 /// The page shown to a member with two-factor enabled.
@@ -361,9 +427,9 @@ async fn enabled_page(pool: &PgPool, cookie: &str) -> String {
     String::from_utf8_lossy(&bytes).into_owned()
 }
 
-/// The page's Disable form swaps its answer over the line saying two-factor
-/// is enabled, so it is answered with a line saying it is now disabled; an
-/// API client gets 204 and no body.
+/// The page's Disable form, a plain form with a current code, goes back to
+/// the page, which says two-factor is now disabled; an htmx request is told
+/// and announces it; an API client gets 204 and no body.
 #[sqlx::test(migrations = "../../migrations")]
 #[ignore = "requires a database; run with --include-ignored"]
 async fn the_disable_form_says_two_factor_is_disabled(pool: PgPool) {
@@ -379,12 +445,33 @@ async fn the_disable_form_says_two_factor_is_disabled(pool: PgPool) {
     let page = enabled_page(&pool, &cookie).await;
     assert!(
         page.contains(r#"<div id="totp-status">"#)
-            && page.contains(r#"hx-delete="/api/v1/auth/totp""#)
-            && page.contains(r##"hx-target="#totp-status""##),
+            && page.contains(r#"<form method="post" action="/api/v1/auth/totp/disable""#)
+            && page.contains(r#"name="code""#),
         "the page no longer renders the Disable form this test replays: {page}"
     );
 
-    let (status, body) = disable(&pool, &cookie, true).await;
+    let (status, _, location) = disable(&pool, &cookie, Sent::Page, &next_code(&secret)).await;
+    assert_eq!(
+        (status, location.as_deref()),
+        (StatusCode::SEE_OTHER, Some("/auth/totp?disable=off"))
+    );
+    assert!(
+        !two_factor_enabled(&pool, member).await,
+        "the form must disable two-factor"
+    );
+    let page = totp_page_at(&pool, &cookie, "/auth/totp?disable=off").await;
+    assert!(
+        page.contains("Two-factor authentication is disabled."),
+        "the page must say that two-factor is disabled"
+    );
+
+    let secret = open_enrolment_page(&pool, &cookie).await;
+    assert_eq!(
+        submit_as_json(&pool, &cookie, &current_code(&secret)).await,
+        StatusCode::OK,
+        "two-factor must be enabled again"
+    );
+    let (status, body, _) = disable(&pool, &cookie, Sent::Htmx, &next_code(&secret)).await;
     assert_eq!(
         (
             status,
@@ -395,21 +482,19 @@ async fn the_disable_form_says_two_factor_is_disabled(pool: PgPool) {
             )),
         ),
         (StatusCode::OK, true, true),
-        "the page must show and announce that two-factor is disabled: {body}"
+        "an htmx request must be told and announce that two-factor is disabled: {body}"
     );
-    assert!(
-        !two_factor_enabled(&pool, member).await,
-        "the form must disable two-factor"
-    );
+    assert!(!two_factor_enabled(&pool, member).await);
 
     let secret = open_enrolment_page(&pool, &cookie).await;
     assert_eq!(
         submit_as_json(&pool, &cookie, &current_code(&secret)).await,
         StatusCode::OK,
-        "two-factor must be enabled again"
+        "two-factor must be enabled a third time"
     );
+    let (status, body, _) = disable(&pool, &cookie, Sent::Api, &next_code(&secret)).await;
     assert_eq!(
-        disable(&pool, &cookie, false).await,
+        (status, body),
         (StatusCode::NO_CONTENT, String::new()),
         "an API client must get 204 and no body"
     );
@@ -484,4 +569,330 @@ async fn set_up_never_replaces_a_verified_secret(pool: PgPool) {
         "a second set-up replaced the verified secret"
     );
     assert!(before.1, "the secret was not verified to begin with");
+}
+
+// ..... What switching two-factor on and off asks for .....
+
+/// Two-factor switched on for `actor_id` with the current code, sent as
+/// JSON: the secret, and the recovery codes the answer shows once.
+async fn switched_on(pool: &PgPool, cookie: &str) -> (String, Vec<String>) {
+    let secret = open_enrolment_page(pool, cookie).await;
+    let response = build_router(test_state(pool.clone()))
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/auth/totp/verify")
+                .header("cookie", cookie)
+                .header("x-csrf-token", csrf_of(pool, cookie).await)
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({ "code": current_code(&secret) }).to_string(),
+                ))
+                .expect("JSON request"),
+        )
+        .await
+        .expect("the router is infallible");
+    assert_eq!(response.status(), StatusCode::OK);
+    let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
+        .await
+        .expect("answer body");
+    let json: serde_json::Value = serde_json::from_slice(&bytes).expect("a JSON answer");
+    let codes = json["recovery_codes"]
+        .as_array()
+        .expect("recovery codes")
+        .iter()
+        .map(|c| c.as_str().expect("a code").to_owned())
+        .collect();
+    (secret, codes)
+}
+
+/// Switching two-factor on spends its code: the same code signs nobody in
+/// afterwards. The answer shows ten recovery codes, once; the page's form
+/// gets them as a list.
+#[sqlx::test(migrations = "../../migrations")]
+#[ignore = "requires a database; run with --include-ignored"]
+async fn enrolment_spends_its_code_and_shows_the_recovery_codes(pool: PgPool) {
+    let member = insert_person(&pool, "member").await;
+    let cookie = session_cookie(&pool, member, "member").await;
+    let secret = open_enrolment_page(&pool, &cookie).await;
+    let code = current_code(&secret);
+    let response = build_router(test_state(pool.clone()))
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/auth/totp/verify")
+                .header("cookie", &cookie)
+                .header("x-csrf-token", csrf_of(&pool, &cookie).await)
+                .header("hx-request", "true")
+                .header("content-type", "application/x-www-form-urlencoded")
+                .body(Body::from(format!("code={code}")))
+                .expect("form request"),
+        )
+        .await
+        .expect("the router is infallible");
+    assert_eq!(response.status(), StatusCode::OK);
+    let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
+        .await
+        .expect("answer body");
+    let body = String::from_utf8_lossy(&bytes);
+    assert_eq!(body.matches("<li>").count(), 10, "{body}");
+
+    let outcome = noombat_identity::totp::verify_sign_in_code(&pool, member, &code, None)
+        .await
+        .expect("the code checks");
+    assert!(
+        matches!(outcome, noombat_identity::totp::CodeOutcome::Used { .. }),
+        "{outcome:?}"
+    );
+}
+
+/// An enabled secret is not verified again.
+#[sqlx::test(migrations = "../../migrations")]
+#[ignore = "requires a database; run with --include-ignored"]
+async fn verifying_an_enabled_secret_is_refused(pool: PgPool) {
+    let member = insert_person(&pool, "member").await;
+    let cookie = session_cookie(&pool, member, "member").await;
+    let (secret, _) = switched_on(&pool, &cookie).await;
+    assert_eq!(
+        submit_as_json(&pool, &cookie, &next_code(&secret)).await,
+        StatusCode::BAD_REQUEST
+    );
+}
+
+/// The session alone cannot switch two-factor off: without a code, or with
+/// a wrong one, the secret stays, whether from the page or the API.
+#[sqlx::test(migrations = "../../migrations")]
+#[ignore = "requires a database; run with --include-ignored"]
+async fn disabling_needs_a_code(pool: PgPool) {
+    let member = insert_person(&pool, "member").await;
+    let cookie = session_cookie(&pool, member, "member").await;
+    let (secret, _) = switched_on(&pool, &cookie).await;
+    let wrong = (0..1_000_000)
+        .map(|n| format!("{n:06}"))
+        .find(|c| (-2..=2).all(|s| *c != code_at(&secret, (now_secs() as i64 + 30 * s) as u64)))
+        .expect("a wrong code");
+
+    let (status, _, location) = disable(&pool, &cookie, Sent::Page, &wrong).await;
+    assert_eq!(
+        (status, location.as_deref()),
+        (StatusCode::SEE_OTHER, Some("/auth/totp?disable=wrong"))
+    );
+    let page = totp_page_at(&pool, &cookie, "/auth/totp?disable=wrong").await;
+    assert!(
+        page.contains(r#"id="totp-disable-alert" role="alert""#)
+            && page.contains(r#"aria-invalid="true" aria-describedby="totp-disable-alert""#),
+        "the page does not say why"
+    );
+    assert!(two_factor_enabled(&pool, member).await);
+    let (status, body, _) = disable(&pool, &cookie, Sent::Htmx, &wrong).await;
+    assert_eq!(status, StatusCode::OK, "an htmx request gets its message");
+    assert!(body.contains(r#"role="status""#), "{body}");
+    let (status, _, _) = disable(&pool, &cookie, Sent::Api, &wrong).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    // The fourth code in a row not accepted already waits.
+    let (status, _, _) = disable(&pool, &cookie, Sent::Api, "").await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+    assert!(
+        two_factor_enabled(&pool, member).await,
+        "disabled without a code"
+    );
+}
+
+fn now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("the clock reads after 1970")
+        .as_secs()
+}
+
+/// An account with a password sends its auth key to switch two-factor on.
+#[sqlx::test(migrations = "../../migrations")]
+#[ignore = "requires a database; run with --include-ignored"]
+async fn enrolment_needs_the_password_of_an_account_with_one(pool: PgPool) {
+    let member = insert_person(&pool, "member").await;
+    let key = "ab".repeat(32);
+    sqlx::query("UPDATE actors SET auth_key_hash = $1 WHERE id = $2")
+        .bind(noombat_identity::registration::hash_auth_key(&key).expect("key hashed"))
+        .bind(member)
+        .execute(&pool)
+        .await
+        .expect("password fixture");
+    let cookie = session_cookie(&pool, member, "member").await;
+    let secret = open_enrolment_page(&pool, &cookie).await;
+    let verify = |body: serde_json::Value| {
+        let pool = pool.clone();
+        let cookie = cookie.clone();
+        async move {
+            build_router(test_state(pool.clone()))
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/api/v1/auth/totp/verify")
+                        .header("cookie", &cookie)
+                        .header("x-csrf-token", csrf_of(&pool, &cookie).await)
+                        .header("content-type", "application/json")
+                        .body(Body::from(body.to_string()))
+                        .expect("JSON request"),
+                )
+                .await
+                .expect("the router is infallible")
+                .status()
+        }
+    };
+    let code = current_code(&secret);
+    assert_eq!(
+        verify(serde_json::json!({ "code": code })).await,
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        verify(serde_json::json!({ "code": code, "auth_key": "cd".repeat(32) })).await,
+        StatusCode::FORBIDDEN
+    );
+    // The right password with a wrong code is told apart from a wrong
+    // password, which the page's script keys on.
+    let wrong = (0..1_000_000)
+        .map(|n| format!("{n:06}"))
+        .find(|c| (-2..=2).all(|s| *c != code_at(&secret, (now_secs() as i64 + 30 * s) as u64)))
+        .expect("a wrong code");
+    assert_eq!(
+        verify(serde_json::json!({ "code": wrong, "auth_key": key })).await,
+        StatusCode::BAD_REQUEST
+    );
+    assert!(!two_factor_enabled(&pool, member).await);
+    assert_eq!(
+        verify(serde_json::json!({ "code": code, "auth_key": key })).await,
+        StatusCode::OK
+    );
+    assert!(two_factor_enabled(&pool, member).await);
+    let page = enabled_page(&pool, &cookie).await;
+    assert!(page.contains(r#"action="/api/v1/auth/logout""#));
+}
+
+/// New recovery codes need a current code, and replace the old ones.
+#[sqlx::test(migrations = "../../migrations")]
+#[ignore = "requires a database; run with --include-ignored"]
+async fn new_recovery_codes_need_a_code_and_replace_the_old(pool: PgPool) {
+    let member = insert_person(&pool, "member").await;
+    let cookie = session_cookie(&pool, member, "member").await;
+    let (secret, old) = switched_on(&pool, &cookie).await;
+    let renew = |code: String| {
+        let pool = pool.clone();
+        let cookie = cookie.clone();
+        async move {
+            let response = build_router(test_state(pool.clone()))
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/api/v1/auth/totp/recovery-codes")
+                        .header("cookie", &cookie)
+                        .header("x-csrf-token", csrf_of(&pool, &cookie).await)
+                        .header("content-type", "application/json")
+                        .body(Body::from(serde_json::json!({ "code": code }).to_string()))
+                        .expect("JSON request"),
+                )
+                .await
+                .expect("the router is infallible");
+            let status = response.status();
+            let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
+                .await
+                .expect("answer body");
+            (status, String::from_utf8_lossy(&bytes).into_owned())
+        }
+    };
+    let (status, _) = renew("000000".to_owned()).await;
+    assert_ne!(status, StatusCode::OK, "renewed without a right code");
+    let (status, body) = renew(next_code(&secret)).await;
+    assert_eq!(status, StatusCode::OK);
+    let json: serde_json::Value = serde_json::from_str(&body).expect("a JSON answer");
+    assert_eq!(json["recovery_codes"].as_array().map(Vec::len), Some(10));
+    let outcome = noombat_identity::totp::verify_sign_in_code(&pool, member, &old[0], None)
+        .await
+        .expect("the code checks");
+    assert!(
+        matches!(outcome, noombat_identity::totp::CodeOutcome::Wrong { .. }),
+        "an old recovery code still works: {outcome:?}"
+    );
+}
+
+/// A member who lost only the authenticator signs in with a recovery code,
+/// and from the settings page can then make new codes and switch
+/// two-factor off with recovery codes too: both inputs take one, and both
+/// forms post, so a code never sits in a URL. A wrong code sent back from
+/// the new codes form is told beside that form.
+#[sqlx::test(migrations = "../../migrations")]
+#[ignore = "requires a database; run with --include-ignored"]
+async fn a_recovery_code_renews_the_codes_and_switches_two_factor_off(pool: PgPool) {
+    let member = insert_person(&pool, "member").await;
+    let cookie = session_cookie(&pool, member, "member").await;
+    let (_, codes) = switched_on(&pool, &cookie).await;
+
+    let page = enabled_page(&pool, &cookie).await;
+    let recovery_pattern = "|[0-9A-Za-z]{4}(-?[0-9A-Za-z]{4}){3}\"";
+    for id in ["totp-disable-code", "totp-recovery-code"] {
+        let input = page
+            .split("<input")
+            .find(|tag| tag.contains(&format!(r#"id="{id}""#)))
+            .unwrap_or_else(|| panic!("no {id} input"));
+        assert!(
+            input.contains(recovery_pattern) && input.contains(r#"maxlength="19""#),
+            "{id} refuses a recovery code: {input}"
+        );
+    }
+    assert!(
+        page.contains(r#"method="post" action="/api/v1/auth/totp/recovery-codes""#),
+        "the new codes form falls back to a GET"
+    );
+
+    let renew = |code: &str| {
+        let pool = pool.clone();
+        let cookie = cookie.clone();
+        let code = code.to_owned();
+        async move {
+            let token = csrf_of(&pool, &cookie).await;
+            build_router(test_state(pool.clone()))
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/api/v1/auth/totp/recovery-codes")
+                        .header("cookie", &cookie)
+                        .header("content-type", "application/x-www-form-urlencoded")
+                        .body(Body::from(format!("csrf_token={token}&code={code}")))
+                        .expect("form request"),
+                )
+                .await
+                .expect("the router is infallible")
+        }
+    };
+    let refused = renew("wrong-code-here-x").await;
+    assert_eq!(refused.status(), StatusCode::SEE_OTHER);
+    assert_eq!(
+        refused
+            .headers()
+            .get("location")
+            .and_then(|v| v.to_str().ok()),
+        Some("/auth/totp?renew=wrong")
+    );
+    let told = totp_page_at(&pool, &cookie, "/auth/totp?renew=wrong").await;
+    assert!(
+        told.contains(r#"id="totp-renew-alert" role="alert""#)
+            && told.contains(r#"aria-describedby="totp-renew-alert""#),
+        "the page does not say why"
+    );
+
+    let renewed = renew(&codes[0]).await;
+    assert_eq!(renewed.status(), StatusCode::OK);
+    let bytes = axum::body::to_bytes(renewed.into_body(), 1 << 20)
+        .await
+        .expect("answer body");
+    let body = String::from_utf8_lossy(&bytes);
+    assert_eq!(body.matches("<li>").count(), 10, "{body}");
+    let fresh: Vec<String> = body
+        .split("<li>")
+        .skip(1)
+        .map(|item| item.split("</li>").next().unwrap_or_default().to_owned())
+        .collect();
+
+    let (status, _, _) = disable(&pool, &cookie, Sent::Api, &fresh[0]).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    assert!(!two_factor_enabled(&pool, member).await);
 }

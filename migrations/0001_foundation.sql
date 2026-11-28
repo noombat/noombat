@@ -279,15 +279,37 @@ CREATE INDEX idx_sessions_active_actor ON sessions (actor_id) WHERE revoked_at I
 
 -- ..... TOTP 2FA .....
 
--- Each actor may enrol at most one TOTP secret. The secret is stored
--- as a base32-encoded string.
--- TO-DO: Application-level encryption of `secret` column.
+-- Each actor may enrol at most one TOTP secret.
 CREATE TABLE totp_secrets (
     id          UUID PRIMARY KEY DEFAULT gen_random_uuid(),
     actor_id    UUID NOT NULL UNIQUE REFERENCES actors(id) ON DELETE CASCADE,
-    secret      TEXT NOT NULL, -- base32-encoded TOTP secret
+    -- The base32 secret, sealed with the instance's envelope key when one
+    -- is configured.
+    secret      TEXT NOT NULL,
     verified    BOOLEAN NOT NULL DEFAULT FALSE, -- TRUE after first successful verification
-    created_at  TIMESTAMPTZ NOT NULL DEFAULT now()
+    created_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
+    -- The time step of the last code accepted, so no code is accepted
+    -- twice; NULL until one is.
+    last_used_step BIGINT,
+    -- Codes tried in a row and not accepted, reset only by an accepted one;
+    -- past a few free ones each try waits longer, and past a ceiling the
+    -- authenticator's codes are refused.
+    failed_codes   INTEGER NOT NULL DEFAULT 0 CHECK (failed_codes >= 0),
+    -- When the last of those codes was tried, which the next wait counts
+    -- from.
+    failed_at      TIMESTAMPTZ
+);
+
+-- One-time recovery codes, issued when two-factor is turned on. Each holds
+-- the code's hex SHA-256, never the code, and is spent once. Turning
+-- two-factor off removes them with the secret.
+CREATE TABLE totp_recovery_codes (
+    id          UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    actor_id    UUID NOT NULL REFERENCES totp_secrets(actor_id) ON DELETE CASCADE,
+    code_hash   TEXT NOT NULL,
+    used_at     TIMESTAMPTZ, -- non-NULL = spent
+    created_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
+    UNIQUE (actor_id, code_hash)
 );
 
 -- ..... OAUTH CLIENT CACHE .....

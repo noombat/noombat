@@ -54,6 +54,9 @@ pub struct OrcidAuthResult {
     pub username: String,
     pub orcid: String,
     pub is_new: bool,
+    /// True when the flow linked the iD to the account that started it,
+    /// which signs nobody in.
+    pub linked: bool,
 }
 
 /// Build the ORCID authorisation URL.
@@ -99,6 +102,13 @@ pub async fn build_authorise_url(
 }
 
 /// Handle the OAuth callback from ORCID.
+///
+/// `browser_actor` is the account whose session the finishing browser
+/// still holds: a link flow links only for the account that started it.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the provider's configuration, the redirect's two values and the browser's session"
+)]
 pub async fn handle_callback(
     pool: &PgPool,
     http_client: &reqwest::Client,
@@ -107,6 +117,7 @@ pub async fn handle_callback(
     code: &str,
     state: &str,
     allow_registration: bool,
+    browser_actor: Option<Uuid>,
 ) -> Result<OrcidAuthResult> {
     // Validate and consume the OAuth state, recovering the account to link
     // to if this flow was started as a link rather than as a sign-in.
@@ -119,6 +130,7 @@ pub async fn handle_callback(
     .fetch_optional(pool)
     .await?
     .ok_or(NoombatError::Forbidden)?;
+    crate::oauth_util::refuse_a_link_without_its_session(link_actor_id, browser_actor)?;
 
     let redirect_uri = format!("https://{our_domain}/api/v1/auth/orcid/callback");
 
@@ -188,6 +200,7 @@ pub async fn handle_callback(
             username,
             orcid: token.orcid,
             is_new: false,
+            linked: true,
         });
     }
 
@@ -227,6 +240,7 @@ pub async fn handle_callback(
         username,
         orcid: token.orcid,
         is_new,
+        linked: false,
     })
 }
 

@@ -2,7 +2,8 @@
 // SPDX-FileCopyrightText: 2026 Gabriel Henrique Lopes Gomes Alves Nunes
 
 /**
- * Client-side split key derivation for Noombat authentication.
+ * Client-side split key derivation for Noombat authentication, and the
+ * forms that send a password-derived key.
  *
  * Derives a master key from the user's password via PBKDF2-SHA256
  * (600,000 iterations), then splits it into two independent keys
@@ -18,11 +19,15 @@
  *
  * The session itself is the server's: signing in sets cookies the script
  * cannot read, and the server renews them on page loads, so nothing here
- * stores a token or refreshes one.
+ * stores a token or refreshes one. A two-factor account's sign-in finishes
+ * on the server's code page. A form marked `data-step-up` asks for the
+ * password again before a step that adds or removes a way in, and sends
+ * only the key derived from it.
  */
 
 import { provisionChat } from "./chat/provision";
 import { holdBearer } from "./chat/session";
+import { refusalMessage } from "./csrf";
 import { showFormAlert as showError } from "./ui/alert";
 
 const PBKDF2_ITERATIONS = 600_000;
@@ -137,6 +142,32 @@ function getInstanceDomain(): string {
   return window.location.hostname;
 }
 
+/** The page that asks a two-factor account for its code. */
+export const CODE_PAGE = "/auth/sign-in/code";
+
+/** The server's own words in an error body, when it sent any. */
+export function errorContent(body: unknown): string | null {
+  const content = (body as { content?: unknown } | null)?.content;
+  return typeof content === "string" && content.length > 0 ? content : null;
+}
+
+/**
+ * Where a login answer leads: home once signed in, the code page when the
+ * account has two-factor sign-in on, or a message, `null` meaning the
+ * form's own. A refused password is answered with a bare "forbidden",
+ * which the form's own message says better.
+ */
+export function afterLogin(
+  status: number,
+  body: unknown,
+): { go: string } | { message: string | null } {
+  if (status >= 200 && status < 300) return { go: "/" };
+  const code = (body as Record<string, unknown> | null)?.["noombat:errorCode"];
+  if (status === 400 && code === "TOTP_REQUIRED") return { go: CODE_PAGE };
+  if (status === 403) return { message: null };
+  return { message: errorContent(body) };
+}
+
 /**
  * Intercept the login form: derive the auth key from the password
  * and populate the hidden field before submission.
@@ -163,36 +194,17 @@ function setupLoginForm(): void {
     // Clear the raw password from the DOM before submission.
     passwordInput.value = "";
 
-    // Submit as JSON to the API endpoint.
-    const totpInput = document.getElementById("login-totp") as HTMLInputElement | null;
-    const body: Record<string, string> = {
-      username,
-      auth_key: authKey,
-    };
-    if (totpInput?.value) {
-      body.totp_code = totpInput.value;
-    }
-
     try {
       const resp = await fetch("/api/v1/auth/login", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(body),
+        body: JSON.stringify({ username, auth_key: authKey }),
       });
-
-      if (resp.ok) {
-        window.location.href = "/";
-      } else if (resp.status === 400) {
-        const data = await resp.json();
-        if (data.error?.includes("TOTP")) {
-          // Reveal the TOTP field.
-          document.getElementById("totp-group")?.classList.remove("hidden");
-          (document.getElementById("login-totp") as HTMLInputElement)?.focus();
-        } else {
-          showError(form, data.error || "Login failed.");
-        }
+      const next = afterLogin(resp.status, await resp.json().catch(() => null));
+      if ("go" in next) {
+        window.location.assign(next.go);
       } else {
-        showError(form, "Invalid username or password.");
+        showError(form, next.message ?? "Invalid username or password.");
       }
     } catch {
       showError(form, "Network error. Please try again.");
@@ -273,8 +285,8 @@ function setupRegisterForm(): void {
 
         window.location.href = "/";
       } else {
-        const data = await resp.json().catch(() => ({}));
-        showError(form, data.error || "Registration failed.");
+        const data = await resp.json().catch(() => null);
+        showError(form, errorContent(data) ?? "Registration failed.");
       }
     } catch {
       showError(form, "Network error. Please try again.");
@@ -282,9 +294,98 @@ function setupRegisterForm(): void {
   });
 }
 
+// ..... Step-up forms .....
+
+/** The parts of a step-up form read here. */
+export interface StepUpForm {
+  dataset: DOMStringMap;
+  querySelector(selector: string): Element | null;
+}
+
+/**
+ * Fill a step-up form's hidden `auth_key` from the password typed into it,
+ * as the login form derives its key, then `send` the form and clear the
+ * password. The password is cleared only after `send`, because htmx checks
+ * the form's fields again as it sends, and the password field is required;
+ * it has no name, so it is never part of what is sent. A form that asks
+ * for no password is sent with nothing filled, resolving to false.
+ */
+export async function sendStepUp(
+  form: StepUpForm,
+  domain: string,
+  send: () => void,
+): Promise<boolean> {
+  const password = form.querySelector("[data-step-up-password]") as HTMLInputElement | null;
+  const key = form.querySelector("[data-step-up-key]") as HTMLInputElement | null;
+  const username = form.dataset.stepUp;
+  if (!password || !key || !username) {
+    send();
+    return false;
+  }
+  key.value = await deriveAuthKey(password.value, username, domain);
+  send();
+  password.value = "";
+  return true;
+}
+
+/**
+ * What to tell a member whose step-up form the server refused: a refused
+ * password is answered with a bare "forbidden", and anything else with the
+ * server's own words when it sent any.
+ */
+export function stepUpRefusal(status: number, body: unknown): string {
+  if (status === 403) return "That password is not right.";
+  return errorContent(body) ?? "That did not work. Please try again.";
+}
+
+/** The parts of htmx's `htmx:confirm` detail read here. */
+interface HtmxConfirmDetail {
+  issueRequest: (skipConfirmation?: boolean) => void;
+}
+
+/**
+ * Derive the key before each step-up form is sent. An htmx form's request
+ * is held at `htmx:confirm` and sent once the key is in; a plain form is
+ * submitted again by script. A refusal htmx would not swap in is shown
+ * above the form, but for those the page already shows at its top (an
+ * ended session, a CSRF refusal).
+ */
+function setupStepUpForms(): void {
+  for (const form of document.querySelectorAll<HTMLFormElement>("form[data-step-up]")) {
+    if (!form.querySelector("[data-step-up-password]")) continue;
+
+    if (form.hasAttribute("hx-post")) {
+      form.addEventListener("htmx:confirm", (event) => {
+        if (event.target !== form) return;
+        event.preventDefault();
+        const { issueRequest } = (event as CustomEvent<HtmxConfirmDetail>).detail;
+        void sendStepUp(form, getInstanceDomain(), () => issueRequest(true));
+      });
+      form.addEventListener("htmx:responseError", (event) => {
+        const xhr = (event as CustomEvent<{ xhr: XMLHttpRequest }>).detail.xhr;
+        if (refusalMessage(xhr) !== null) return;
+        let body: unknown = null;
+        try {
+          body = JSON.parse(xhr.responseText);
+        } catch {
+          // Not an error document: the fallback says all there is.
+        }
+        showError(form, stepUpRefusal(xhr.status, body));
+      });
+      continue;
+    }
+
+    form.addEventListener("submit", (event) => {
+      event.preventDefault();
+      void sendStepUp(form, getInstanceDomain(), () => form.submit());
+    });
+  }
+}
+
 // ..... Initialisation .....
 
 document.addEventListener("DOMContentLoaded", () => {
   setupLoginForm();
   setupRegisterForm();
+  setupStepUpForms();
 });

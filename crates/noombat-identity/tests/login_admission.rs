@@ -10,7 +10,7 @@
 //! status: an account that owns its username and has never been admitted.
 
 use noombat_core::error::NoombatError;
-use noombat_identity::login::{LoginRequest, verify_auth_key, verify_credentials};
+use noombat_identity::login::{LoginRequest, PasswordChecked, verify_auth_key, verify_credentials};
 use sqlx::PgPool;
 use uuid::Uuid;
 
@@ -70,7 +70,7 @@ async fn the_password_asked_again_is_checked_without_a_second_factor(pool: PgPoo
     assert!(
         matches!(
             verify_credentials(&pool, &login("with_totp")).await,
-            Err(NoombatError::BadRequest(_))
+            Ok(PasswordChecked::CodeDue(..))
         ),
         "signing in does ask for the code"
     );
@@ -104,12 +104,15 @@ async fn an_account_without_a_password_has_none_to_ask_again(pool: PgPool) {
 async fn an_active_account_signs_in(pool: PgPool) {
     let id = insert_actor(&pool, "active_user", "active").await;
 
-    let (actor_id, username, _role, _has_totp) = verify_credentials(&pool, &login("active_user"))
+    let checked = verify_credentials(&pool, &login("active_user"))
         .await
         .expect("an active account should sign in");
+    let PasswordChecked::SignIn(account) = checked else {
+        panic!("an account without two-factor owes no code, got {checked:?}");
+    };
 
-    assert_eq!(actor_id, id);
-    assert_eq!(username, "active_user");
+    assert_eq!(account.actor_id, id);
+    assert_eq!(account.username, "active_user");
 }
 
 #[ignore = "requires a database; run with --include-ignored"]
@@ -120,9 +123,10 @@ async fn a_silenced_account_still_signs_in(pool: PgPool) {
     // Silencing withholds reach, not access. This is the case that stops
     // the allowlist being written as `= 'active'`, which would look
     // tighter and would lock out every silenced account.
-    verify_credentials(&pool, &login("silenced_user"))
+    let checked = verify_credentials(&pool, &login("silenced_user"))
         .await
         .expect("a silenced account should still sign in");
+    assert!(matches!(checked, PasswordChecked::SignIn(_)));
 }
 
 #[ignore = "requires a database; run with --include-ignored"]
@@ -158,14 +162,71 @@ async fn the_refusal_is_the_status_and_not_the_key(pool: PgPool) {
     insert_actor(&pool, "twin_active", "active").await;
     insert_actor(&pool, "twin_pending", "pending").await;
 
-    verify_credentials(&pool, &login("twin_active"))
+    let checked = verify_credentials(&pool, &login("twin_active"))
         .await
         .expect("the fixture key does not verify, so the refusals below prove nothing");
+    assert!(matches!(checked, PasswordChecked::SignIn(_)));
 
     assert!(
         verify_credentials(&pool, &login("twin_pending"))
             .await
             .is_err(),
         "same key, same instance: only the status differs, and it did not decide"
+    );
+}
+
+/// A password accepted for an account with two-factor owes a code for that
+/// enrolment, and an unconfirmed set-up owes none.
+#[ignore = "requires a database; run with --include-ignored"]
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_two_factor_account_owes_a_code(pool: PgPool) {
+    let id = insert_actor(&pool, "coded", "active").await;
+    noombat_identity::totp::enrol_totp(&pool, id, "coded", DOMAIN)
+        .await
+        .expect("TOTP enrolment");
+    let unconfirmed = verify_credentials(&pool, &login("coded"))
+        .await
+        .expect("the key verifies");
+    assert!(
+        matches!(unconfirmed, PasswordChecked::SignIn(_)),
+        "a secret never confirmed is no second factor, got {unconfirmed:?}"
+    );
+
+    sqlx::query("UPDATE totp_secrets SET verified = TRUE WHERE actor_id = $1")
+        .bind(id)
+        .execute(&pool)
+        .await
+        .expect("TOTP confirmed");
+    let secret_id: Uuid = sqlx::query_scalar("SELECT id FROM totp_secrets WHERE actor_id = $1")
+        .bind(id)
+        .fetch_one(&pool)
+        .await
+        .expect("the secret");
+    let checked = verify_credentials(&pool, &login("coded"))
+        .await
+        .expect("the key verifies");
+    let PasswordChecked::CodeDue(account, enrolment) = checked else {
+        panic!("an account with two-factor must owe a code, got {checked:?}");
+    };
+    assert_eq!(account.actor_id, id);
+    assert_eq!(enrolment.secret_id, secret_id);
+    assert_eq!(enrolment.last_used_step, None);
+}
+
+/// When whether the account has two-factor cannot be read, the password
+/// signs nobody in.
+#[ignore = "requires a database; run with --include-ignored"]
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_enrolment_read_failing_refuses_a_password_sign_in(pool: PgPool) {
+    insert_actor(&pool, "unreadable", "active").await;
+    sqlx::query("ALTER TABLE totp_secrets RENAME TO gone")
+        .execute(&pool)
+        .await
+        .expect("fault injected");
+
+    let checked = verify_credentials(&pool, &login("unreadable")).await;
+    assert!(
+        matches!(checked, Err(NoombatError::Database(_))),
+        "a second factor that cannot be read must refuse, got {checked:?}"
     );
 }

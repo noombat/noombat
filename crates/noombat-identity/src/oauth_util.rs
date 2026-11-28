@@ -105,6 +105,21 @@ pub async fn link_identity(
     Ok(username)
 }
 
+/// Refuse a link flow finished anywhere but in a browser that still holds
+/// a live session of the account that started it: a link started just
+/// before sign-out, a suspension or the age limit links nothing.
+/// `link_actor_id` is the flow's account, `browser_actor` the account the
+/// browser's session stands for. A sign-in flow passes.
+pub fn refuse_a_link_without_its_session(
+    link_actor_id: Option<uuid::Uuid>,
+    browser_actor: Option<uuid::Uuid>,
+) -> Result<()> {
+    match link_actor_id {
+        Some(link) if browser_actor != Some(link) => Err(NoombatError::Forbidden),
+        _ => Ok(()),
+    }
+}
+
 /// Find the local actor an OAuth identity is already linked to.
 ///
 /// The `a.is_local = TRUE` filter matters: `actors` also holds remote
@@ -129,7 +144,13 @@ pub async fn find_linked_actor(
     .map_err(NoombatError::from)
 }
 
-/// Sign in an OAuth identity, or register a new local actor for it.
+/// Find the account an OAuth identity signs in to, or register a new local
+/// actor for it.
+///
+/// Nothing is signed in here: [`crate::session::create_session`] admits
+/// the account's status, and refuses an account with two-factor unless it
+/// is handed the proof that a code was accepted, which the callbacks' code
+/// step asks for.
 ///
 /// This is the single gate on OAuth account creation. Both providers'
 /// callbacks reach it, so `allow_registration` closes both doors at once.
@@ -195,6 +216,18 @@ mod tests {
     use noombat_core::actor::{ActorType, NewActor};
 
     const PROVIDER: &str = "mastodon";
+
+    /// A link flow finishes only for the account whose session the browser
+    /// still holds; a sign-in flow needs none.
+    #[test]
+    fn a_link_needs_the_session_of_the_account_that_started_it() {
+        let (alice, mallory) = (uuid::Uuid::new_v4(), uuid::Uuid::new_v4());
+        assert!(refuse_a_link_without_its_session(Some(alice), Some(alice)).is_ok());
+        assert!(refuse_a_link_without_its_session(Some(alice), None).is_err());
+        assert!(refuse_a_link_without_its_session(Some(alice), Some(mallory)).is_err());
+        assert!(refuse_a_link_without_its_session(None, None).is_ok());
+        assert!(refuse_a_link_without_its_session(None, Some(mallory)).is_ok());
+    }
     const EXTERNAL: &str = "alice@remote.example";
     const DOMAIN: &str = "local.test";
 

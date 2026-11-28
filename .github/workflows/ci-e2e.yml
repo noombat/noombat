@@ -384,6 +384,15 @@ jobs:
       - name: Seed the accounts the suite signs in as
         run: |
           AUTH_KEY_HASH='$argon2id$v=19$m=19456,t=2,p=1$CJK75/eF2NFDNvNV5I+DGQ$Eqae0tHj4wJ7vBCko4z+1OXz6HVocGWc8K3NAJibjL8'
+          # The two-factor walkthrough's accounts, one per browser project,
+          # each with the hash of the key the walkthrough's password gives
+          # its name: the same as scripts/e2e-stack.sh's.
+          CODE_FIREFOX_HASH='$argon2id$v=19$m=19456,t=2,p=1$HE32wNfJRmvAALwrDLHBvw$nCN8tA/c8pgkHdopxeBcFiwjO3GebBzC0YzvSAqaFbg'
+          CODE_CHROMIUM_HASH='$argon2id$v=19$m=19456,t=2,p=1$qxUWluTM+OEv5k9dOcWXlQ$rvW8cdtrV9IURg1pAYQqEL6z/RIeGdXy+dzVoOfC3Vg'
+          CODE_WEBKIT_HASH='$argon2id$v=19$m=19456,t=2,p=1$BUZ1Kipk+wRZDFPmZLpolQ$RGh79YNxAFZw6Y+2GNQLtCDD433MQYe81BpEkMfXCtI'
+          CODE_FIREFOX_MOBILE_HASH='$argon2id$v=19$m=19456,t=2,p=1$K7itvA3al4k2DTzuNOGmMQ$G9FMwHl4PtzbuKkgcCplR6puLB76XP/YVKM9gdUWjaE'
+          CODE_CHROMIUM_MOBILE_HASH='$argon2id$v=19$m=19456,t=2,p=1$tAtwzo0I11Abwe9LxOo8HQ$5frfMsjcIoimvU750tnfH+WVmFTpiXlw7cWo8QhYR7E'
+          CODE_WEBKIT_MOBILE_HASH='$argon2id$v=19$m=19456,t=2,p=1$tBOoeAvR3E/vo3JzKX8KXA$7Iqhswfakec0jKcNsUnoh40jhwzuuz8z9iYZfwGEpB8'
 
           PGPASSWORD=noombat psql -h postgres -U noombat -d noombat \
             -v ON_ERROR_STOP=1 -q -c "
@@ -394,12 +403,19 @@ jobs:
                    'http://localhost:8443/users/' || u.name,
                    u.name, 'localhost',
                    E'-----BEGIN PUBLIC KEY-----\nplaceholder\n-----END PUBLIC KEY-----',
-                   TRUE, u.role, '$AUTH_KEY_HASH'
-              FROM (VALUES ('e2e_admin', 'admin'),
-                           ('e2e_session_w0', 'user'),
-                           ('e2e_session_w1', 'user'),
-                           ('e2e_session_w2', 'user'),
-                           ('e2e_session_w3', 'user')) AS u(name, role)
+                   TRUE, u.role, u.hash
+              FROM (VALUES ('e2e_admin', 'admin', '$AUTH_KEY_HASH'),
+                           ('e2e_session_w0', 'user', '$AUTH_KEY_HASH'),
+                           ('e2e_session_w1', 'user', '$AUTH_KEY_HASH'),
+                           ('e2e_session_w2', 'user', '$AUTH_KEY_HASH'),
+                           ('e2e_session_w3', 'user', '$AUTH_KEY_HASH'),
+                           ('e2e_code_firefox', 'user', '$CODE_FIREFOX_HASH'),
+                           ('e2e_code_chromium', 'user', '$CODE_CHROMIUM_HASH'),
+                           ('e2e_code_webkit', 'user', '$CODE_WEBKIT_HASH'),
+                           ('e2e_code_firefox_mobile', 'user', '$CODE_FIREFOX_MOBILE_HASH'),
+                           ('e2e_code_chromium_mobile', 'user', '$CODE_CHROMIUM_MOBILE_HASH'),
+                           ('e2e_code_webkit_mobile', 'user', '$CODE_WEBKIT_MOBILE_HASH'))
+                   AS u(name, role, hash)
             ON CONFLICT (ap_id) DO UPDATE
                 SET instance_role = EXCLUDED.instance_role,
                     auth_key_hash = EXCLUDED.auth_key_hash;"
@@ -415,12 +431,13 @@ jobs:
                                        AND instance_role = 'admin')
                FROM actors
               WHERE is_local
-                AND (username = 'e2e_admin' OR username LIKE 'e2e_session_w%');")
-          if [ "$(echo "$seeded" | tr -d '[:space:]')" != "5:1" ]; then
-            echo "::error::expected 5 accounts with a credential and 1 administrator, got '${seeded:-none}'"
+                AND (username = 'e2e_admin' OR username LIKE 'e2e_session_w%'
+                     OR username LIKE 'e2e_code_%');")
+          if [ "$(echo "$seeded" | tr -d '[:space:]')" != "11:1" ]; then
+            echo "::error::expected 11 accounts with a credential and 1 administrator, got '${seeded:-none}'"
             exit 1
           fi
-          echo "administrator and session accounts seeded"
+          echo "administrator, session and code-step accounts seeded"
 
       - name: Install Playwright test dependencies
         id: deps

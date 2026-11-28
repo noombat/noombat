@@ -1402,6 +1402,235 @@ async fn a_missing_settings_row_changes_nothing(pool: PgPool) {
     );
 }
 
+// ..... Removing a member's second factor .....
+
+/// Two-factor switched on for `actor_id`, after its session was taken: the
+/// secret.
+async fn two_factor(pool: &PgPool, actor_id: Uuid, username: &str) -> String {
+    let enrolment = noombat_identity::totp::enrol_totp(pool, actor_id, username, DOMAIN)
+        .await
+        .expect("enrolled");
+    sqlx::query("UPDATE totp_secrets SET verified = TRUE WHERE actor_id = $1")
+        .bind(actor_id)
+        .execute(pool)
+        .await
+        .expect("TOTP confirmed");
+    enrolment.secret_base32
+}
+
+fn current_code(secret_base32: &str) -> String {
+    let secret = totp_rs::Secret::try_from_base32(secret_base32).expect("a base32 secret");
+    totp_rs::Builder::new()
+        .with_algorithm(totp_rs::Algorithm::SHA1)
+        .with_digits(6)
+        .with_step_duration(30)
+        .with_secret(secret)
+        .build()
+        .expect("the instance's TOTP parameters are valid")
+        .generate_current()
+        .to_string()
+}
+
+async fn has_two_factor(pool: &PgPool, actor_id: Uuid) -> bool {
+    noombat_identity::totp::enrolment(pool, actor_id)
+        .await
+        .expect("enrolment readable")
+        .is_some()
+}
+
+/// A removal as an API client sends it, in JSON.
+async fn remove(pool: &PgPool, bearer: &str, username: &str, code: &str) -> StatusCode {
+    send(
+        pool,
+        "POST",
+        &format!("/api/v1/admin/users/{username}/totp/remove"),
+        bearer,
+        Some((JSON, &format!(r#"{{"code":"{code}"}}"#))),
+    )
+    .await
+}
+
+/// An administrator, with a code of their own, removes a member's second
+/// factor: the member's next sign-in asks for no code.
+#[ignore = "requires a database; run with --include-ignored"]
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_admin_removes_a_members_second_factor(pool: PgPool) {
+    let admin_id = insert_person(&pool, "admin", "admin").await;
+    let admin = token_for(&pool, admin_id, "admin", InstanceRole::Admin).await;
+    let admins = two_factor(&pool, admin_id, "admin").await;
+    let member = insert_person(&pool, "member", "user").await;
+    two_factor(&pool, member, "member").await;
+    let signs_in_without_a_code = || async {
+        noombat_identity::session::create_session(
+            &pool,
+            &session_config(),
+            member,
+            "member",
+            InstanceRole::User,
+            noombat_identity::session::SessionContext::sign_in(),
+        )
+        .await
+        .is_ok()
+    };
+    assert!(!signs_in_without_a_code().await);
+    assert_eq!(
+        remove(&pool, &admin, "member", &current_code(&admins)).await,
+        StatusCode::NO_CONTENT
+    );
+    assert!(!has_two_factor(&pool, member).await);
+    assert!(
+        signs_in_without_a_code().await,
+        "the member's next sign-in still needs a code"
+    );
+    assert!(has_two_factor(&pool, admin_id).await);
+}
+
+/// The administrator needs a second factor of their own, and its current
+/// code.
+#[ignore = "requires a database; run with --include-ignored"]
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_admin_needs_a_code_of_their_own(pool: PgPool) {
+    let admin_id = insert_person(&pool, "admin", "admin").await;
+    let admin = token_for(&pool, admin_id, "admin", InstanceRole::Admin).await;
+    let member = insert_person(&pool, "member", "user").await;
+    let members = two_factor(&pool, member, "member").await;
+    let response = build_router(test_state(pool.clone()))
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/admin/users/member/totp/remove")
+                .header("authorization", format!("Bearer {admin}"))
+                .header("content-type", JSON)
+                .body(Body::from(format!(
+                    r#"{{"code":"{}"}}"#,
+                    current_code(&members)
+                )))
+                .expect("request"),
+        )
+        .await
+        .expect("the router is infallible");
+    assert_eq!(
+        response.status(),
+        StatusCode::FORBIDDEN,
+        "an admin without two-factor removed one"
+    );
+    let body = axum::body::to_bytes(response.into_body(), 1 << 20)
+        .await
+        .expect("answer body");
+    assert!(
+        String::from_utf8_lossy(&body).contains("set up two-factor on your own account first"),
+        "the refusal does not say what the admin lacks"
+    );
+    let admins = two_factor(&pool, admin_id, "admin").await;
+    let wrong = if current_code(&admins) == "000000" {
+        "111111"
+    } else {
+        "000000"
+    };
+    assert_eq!(
+        remove(&pool, &admin, "member", wrong).await,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        remove(&pool, &admin, "member", &current_code(&members)).await,
+        StatusCode::FORBIDDEN,
+        "the member's own code stood in for the admin's"
+    );
+    assert!(has_two_factor(&pool, member).await);
+}
+
+/// An administrator cannot remove their own second factor here.
+#[ignore = "requires a database; run with --include-ignored"]
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_admin_cannot_remove_their_own(pool: PgPool) {
+    let admin_id = insert_person(&pool, "admin", "admin").await;
+    let admin = token_for(&pool, admin_id, "admin", InstanceRole::Admin).await;
+    let admins = two_factor(&pool, admin_id, "admin").await;
+    assert_eq!(
+        remove(&pool, &admin, "admin", &current_code(&admins)).await,
+        StatusCode::BAD_REQUEST
+    );
+    assert!(has_two_factor(&pool, admin_id).await);
+}
+
+/// Members and moderators are refused the route, and a moderator's users
+/// page shows neither who has two-factor nor the form; an admin's shows
+/// both.
+#[ignore = "requires a database; run with --include-ignored"]
+#[sqlx::test(migrations = "../../migrations")]
+async fn only_an_admin_sees_and_removes_second_factors(pool: PgPool) {
+    let callers = member_and_moderator(&pool).await;
+    let target = insert_person(&pool, "target", "user").await;
+    let secret = two_factor(&pool, target, "target").await;
+    for (who, token) in &callers {
+        assert_eq!(
+            remove(&pool, token, "target", &current_code(&secret)).await,
+            StatusCode::FORBIDDEN,
+            "{who}"
+        );
+    }
+    assert!(has_two_factor(&pool, target).await);
+
+    let moderator = &callers[1].1;
+    let page = page_as(
+        &pool,
+        &format!("__Host-noombat_session={moderator}"),
+        "/admin/users",
+    )
+    .await;
+    assert!(!page.contains("/totp/remove"), "a moderator sees the form");
+    assert!(
+        !page.contains("Two-factor on"),
+        "a moderator sees the status"
+    );
+
+    let admin_id = insert_person(&pool, "admin", "admin").await;
+    let admin = token_for(&pool, admin_id, "admin", InstanceRole::Admin).await;
+    let page = page_as(
+        &pool,
+        &format!("__Host-noombat_session={admin}"),
+        "/admin/users",
+    )
+    .await;
+    assert!(page.contains("/api/v1/admin/users/target/totp/remove"));
+    assert!(page.contains("Two-factor on"));
+}
+
+/// A removal refused for a member with no second factor changes nothing,
+/// and is refused before the administrator's code is checked: the same
+/// code then removes another member's.
+#[ignore = "requires a database; run with --include-ignored"]
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_member_without_a_second_factor_is_refused_before_the_code_is_spent(pool: PgPool) {
+    let admin_id = insert_person(&pool, "admin", "admin").await;
+    let admin = token_for(&pool, admin_id, "admin", InstanceRole::Admin).await;
+    let admins = two_factor(&pool, admin_id, "admin").await;
+    let pending = insert_person(&pool, "pending", "user").await;
+    noombat_identity::totp::enrol_totp(&pool, pending, "pending", DOMAIN)
+        .await
+        .expect("enrolment started, never confirmed");
+    let member = insert_person(&pool, "member", "user").await;
+    two_factor(&pool, member, "member").await;
+
+    let code = current_code(&admins);
+    assert_eq!(
+        remove(&pool, &admin, "pending", &code).await,
+        StatusCode::CONFLICT
+    );
+    let left: i64 = sqlx::query_scalar("SELECT count(*) FROM totp_secrets WHERE actor_id = $1")
+        .bind(pending)
+        .fetch_one(&pool)
+        .await
+        .expect("secrets readable");
+    assert_eq!(left, 1, "the unconfirmed enrolment was deleted");
+    assert_eq!(
+        remove(&pool, &admin, "member", &code).await,
+        StatusCode::NO_CONTENT,
+        "the refusal spent the administrator's code"
+    );
+    assert!(!has_two_factor(&pool, member).await);
+}
+
 /// The CSRF token a page's plain form carries, as the browser posts it.
 fn form_token(page: &str) -> String {
     let (_, rest) = page
@@ -1448,6 +1677,126 @@ async fn post_from_page(
         String::new()
     };
     (status, location, landed)
+}
+
+/// The users page tells the administrator how a removal went, without the
+/// page's script: each answer sends the browser back to the page, which
+/// says it.
+#[ignore = "requires a database; run with --include-ignored"]
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_users_page_says_how_a_removal_went(pool: PgPool) {
+    let admin_id = insert_person(&pool, "admin", "admin").await;
+    let admin = token_for(&pool, admin_id, "admin", InstanceRole::Admin).await;
+    let cookie = format!("__Host-noombat_session={admin}");
+    let admins = two_factor(&pool, admin_id, "admin").await;
+    let member = insert_person(&pool, "member", "user").await;
+    two_factor(&pool, member, "member").await;
+    insert_person(&pool, "plain", "user").await;
+    let page = "/admin/users";
+    let remove_from_page = |username: &'static str, code: String| {
+        let (pool, cookie) = (pool.clone(), cookie.clone());
+        async move {
+            post_from_page(
+                &pool,
+                &cookie,
+                page,
+                &format!("/api/v1/admin/users/{username}/totp/remove"),
+                &format!("code={code}"),
+            )
+            .await
+        }
+    };
+    let wrong = || {
+        if current_code(&admins) == "000000" {
+            "111111".to_owned()
+        } else {
+            "000000".to_owned()
+        }
+    };
+
+    let shown = page_as(&pool, &cookie, page).await;
+    assert!(
+        shown.contains(r#"<form method="post" action="/api/v1/admin/users/member/totp/remove""#),
+        "the removal is not a plain form"
+    );
+    assert!(!shown.contains("hx-post=\"/api/v1/admin/users/member/totp/remove"));
+
+    for (username, code, why, said) in [
+        ("member", wrong(), "wrong", "That code was not accepted"),
+        (
+            "admin",
+            current_code(&admins),
+            "own",
+            "from your own settings",
+        ),
+        (
+            "plain",
+            current_code(&admins),
+            "none",
+            "no two-factor sign-in to remove",
+        ),
+    ] {
+        let (status, location, landed) = remove_from_page(username, code).await;
+        assert_eq!(status, StatusCode::SEE_OTHER, "{why}");
+        assert_eq!(location, format!("/admin/users?removal={why}"));
+        assert!(landed.contains(said), "{why}: the page does not say it");
+        assert!(landed.contains(r#"role="alert""#), "{why}");
+    }
+    assert!(has_two_factor(&pool, member).await);
+    assert!(has_two_factor(&pool, admin_id).await);
+
+    for (failed, why, said) in [
+        (3, "wait", "Try again later"),
+        (20, "stopped", "Code entry stopped"),
+    ] {
+        sqlx::query(
+            "UPDATE totp_secrets SET failed_codes = $2, failed_at = now() WHERE actor_id = $1",
+        )
+        .bind(admin_id)
+        .bind(failed)
+        .execute(&pool)
+        .await
+        .expect("wrong codes counted");
+        let (status, location, landed) = remove_from_page("member", current_code(&admins)).await;
+        assert_eq!(status, StatusCode::SEE_OTHER, "{why}");
+        assert_eq!(location, format!("/admin/users?removal={why}"));
+        assert!(landed.contains(said), "{why}: the page does not say it");
+    }
+    sqlx::query("UPDATE totp_secrets SET failed_codes = 0, failed_at = NULL WHERE actor_id = $1")
+        .bind(admin_id)
+        .execute(&pool)
+        .await
+        .expect("count reset");
+    assert!(has_two_factor(&pool, member).await);
+
+    let (status, location, landed) = remove_from_page("member", current_code(&admins)).await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+    assert_eq!(location, "/admin/users?removal=removed");
+    assert!(
+        landed.contains("Two-factor sign-in removed") && landed.contains(r#"role="status""#),
+        "the page does not say the removal was done"
+    );
+    assert!(
+        !landed.contains("/api/v1/admin/users/member/totp/remove"),
+        "the page still offers the member's removal"
+    );
+    assert!(!has_two_factor(&pool, member).await);
+
+    let second_id = insert_person(&pool, "second", "admin").await;
+    let second = token_for(&pool, second_id, "second", InstanceRole::Admin).await;
+    two_factor(&pool, member, "member").await;
+    let (status, location, landed) = post_from_page(
+        &pool,
+        &format!("__Host-noombat_session={second}"),
+        page,
+        "/api/v1/admin/users/member/totp/remove",
+        "code=123456",
+    )
+    .await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+    assert_eq!(location, "/admin/users?removal=need_own");
+    assert!(landed.contains("Set up two-factor on your own account first"));
+    assert!(has_two_factor(&pool, member).await);
 }
 
 /// The settings page tells the administrator how a save of the limit
