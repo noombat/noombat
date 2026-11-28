@@ -1000,3 +1000,527 @@ async fn the_settings_pages_announcement_form_is_answered_with_the_item_the_page
         "the answer is not the item the page lists: {item}"
     );
 }
+
+// ..... The session age limit .....
+
+fn session_config() -> noombat_identity::session::SessionConfig {
+    noombat_identity::session::SessionConfig {
+        jwt_secret: JWT_SECRET.to_owned(),
+        domain: DOMAIN.to_owned(),
+        access_ttl_secs: 900,
+        refresh_ttl_secs: 2_592_000,
+    }
+}
+
+/// A session for `actor_id`, signed in `days` ago and not yet expired.
+async fn session_from(
+    pool: &PgPool,
+    actor_id: Uuid,
+    username: &str,
+    days: i32,
+) -> noombat_identity::session::SessionTokens {
+    let tokens = noombat_identity::session::create_session(
+        pool,
+        &session_config(),
+        actor_id,
+        username,
+        InstanceRole::User,
+        noombat_identity::session::SessionContext::sign_in(),
+    )
+    .await
+    .expect("session created");
+    sqlx::query(
+        "UPDATE sessions SET created_at = now() - make_interval(days => $2), \
+                             expires_at = now() + interval '1 day' WHERE id = $1",
+    )
+    .bind(tokens.session_id)
+    .bind(days)
+    .execute(pool)
+    .await
+    .expect("session backdated");
+    tokens
+}
+
+/// Whether the access token reads as its member.
+async fn reads(pool: &PgPool, bearer: &str) -> bool {
+    build_router(test_state(pool.clone()))
+        .oneshot(
+            Request::builder()
+                .uri("/settings/account")
+                .header("authorization", format!("Bearer {bearer}"))
+                .body(Body::empty())
+                .expect("request"),
+        )
+        .await
+        .expect("the router is infallible")
+        .status()
+        == StatusCode::OK
+}
+
+/// Whether a page load holding only the refresh cookie renews.
+async fn renews(pool: &PgPool, refresh_token: &str) -> bool {
+    build_router(test_state(pool.clone()))
+        .oneshot(
+            Request::builder()
+                .uri("/settings/account")
+                .header("cookie", format!("__Host-noombat_refresh={refresh_token}"))
+                .body(Body::empty())
+                .expect("request"),
+        )
+        .await
+        .expect("the router is infallible")
+        .headers()
+        .get_all("set-cookie")
+        .iter()
+        .any(|v| v.as_bytes().starts_with(b"__Host-noombat_refresh="))
+}
+
+async fn revoked(pool: &PgPool, session_id: Uuid) -> bool {
+    sqlx::query_scalar("SELECT revoked_at IS NOT NULL FROM sessions WHERE id = $1")
+        .bind(session_id)
+        .fetch_one(pool)
+        .await
+        .expect("session readable")
+}
+
+async fn stored_limit(pool: &PgPool) -> i32 {
+    sqlx::query_scalar("SELECT session_max_age_days FROM instance_settings")
+        .fetch_one(pool)
+        .await
+        .expect("limit readable")
+}
+
+/// The limit's own form, as an API client sends it.
+async fn set_limit(pool: &PgPool, admin: &str, fields: &str) -> StatusCode {
+    send(
+        pool,
+        "PATCH",
+        "/api/v1/admin/settings",
+        admin,
+        Some((FORM, fields)),
+    )
+    .await
+}
+
+/// Imposing a limit ends every older session at once, its access token,
+/// refresh cookie and row; younger ones read on; removing the limit later
+/// brings none back.
+#[ignore = "requires a database; run with --include-ignored"]
+#[sqlx::test(migrations = "../../migrations")]
+async fn imposing_a_session_limit_ends_older_sessions_for_good(pool: PgPool) {
+    let admin_id = insert_person(&pool, "admin", "admin").await;
+    let admin = token_for(&pool, admin_id, "admin", InstanceRole::Admin).await;
+    let member = insert_person(&pool, "member", "user").await;
+    let old = session_from(&pool, member, "member", 8).await;
+    let young = session_from(&pool, member, "member", 1).await;
+
+    assert_eq!(
+        set_limit(
+            &pool,
+            &admin,
+            "session_max_age_days=7&session_max_age_days_shown=0"
+        )
+        .await,
+        StatusCode::OK
+    );
+    assert_eq!(stored_limit(&pool).await, 7);
+    assert!(
+        !reads(&pool, &old.access_token).await,
+        "the old token reads"
+    );
+    assert!(
+        !renews(&pool, &old.refresh_token).await,
+        "the old cookie renews"
+    );
+    assert!(revoked(&pool, old.session_id).await, "the old row stands");
+    assert!(
+        reads(&pool, &young.access_token).await,
+        "the young token stopped"
+    );
+    assert!(renews(&pool, &young.refresh_token).await);
+    let capped: bool = sqlx::query_scalar(
+        "SELECT expires_at <= created_at + interval '7 days' FROM sessions WHERE id = $1",
+    )
+    .bind(young.session_id)
+    .fetch_one(&pool)
+    .await
+    .expect("session readable");
+    assert!(capped, "a renewal slid past the limit");
+
+    assert_eq!(
+        set_limit(
+            &pool,
+            &admin,
+            "session_max_age_days=0&session_max_age_days_shown=7"
+        )
+        .await,
+        StatusCode::OK
+    );
+    assert!(
+        !reads(&pool, &old.access_token).await,
+        "removing the limit revived a session"
+    );
+    assert!(!renews(&pool, &old.refresh_token).await);
+}
+
+/// Moves a session's sign-in back to `days` ago, leaving its row unrevoked.
+async fn signed_in_days_ago(pool: &PgPool, session_id: Uuid, days: i32) {
+    sqlx::query("UPDATE sessions SET created_at = now() - make_interval(days => $2) WHERE id = $1")
+        .bind(session_id)
+        .bind(days)
+        .execute(pool)
+        .await
+        .expect("session backdated");
+}
+
+/// A session that crossed the limit after it was set, ended by the checks
+/// but never revoked, is revoked when the limit is raised or removed, so
+/// neither change brings it back.
+#[ignore = "requires a database; run with --include-ignored"]
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_session_the_limit_ended_stays_ended_when_it_is_raised_or_removed(pool: PgPool) {
+    let admin_id = insert_person(&pool, "admin", "admin").await;
+    let admin = token_for(&pool, admin_id, "admin", InstanceRole::Admin).await;
+    let member = insert_person(&pool, "member", "user").await;
+    let first = session_from(&pool, member, "member", 1).await;
+    let second = session_from(&pool, member, "member", 1).await;
+    assert_eq!(
+        set_limit(
+            &pool,
+            &admin,
+            "session_max_age_days=7&session_max_age_days_shown=0"
+        )
+        .await,
+        StatusCode::OK
+    );
+
+    signed_in_days_ago(&pool, first.session_id, 8).await;
+    assert!(
+        !reads(&pool, &first.access_token).await,
+        "an over-age token reads"
+    );
+    assert!(
+        !revoked(&pool, first.session_id).await,
+        "the checks revoked the row"
+    );
+    assert_eq!(
+        set_limit(
+            &pool,
+            &admin,
+            "session_max_age_days=30&session_max_age_days_shown=7"
+        )
+        .await,
+        StatusCode::OK
+    );
+    assert!(
+        revoked(&pool, first.session_id).await,
+        "raising the limit left a session it had ended unrevoked"
+    );
+    assert!(
+        !reads(&pool, &first.access_token).await,
+        "raising the limit revived a session"
+    );
+    assert!(!renews(&pool, &first.refresh_token).await);
+    assert!(
+        !revoked(&pool, second.session_id).await,
+        "a session within both limits was revoked"
+    );
+
+    signed_in_days_ago(&pool, second.session_id, 31).await;
+    assert_eq!(
+        set_limit(
+            &pool,
+            &admin,
+            "session_max_age_days=0&session_max_age_days_shown=30"
+        )
+        .await,
+        StatusCode::OK
+    );
+    assert!(
+        revoked(&pool, second.session_id).await,
+        "removing the limit left a session it had ended unrevoked"
+    );
+    assert!(
+        !reads(&pool, &second.access_token).await,
+        "removing the limit revived a session"
+    );
+    assert!(!renews(&pool, &second.refresh_token).await);
+}
+
+/// A page showing a limit since changed changes nothing.
+#[ignore = "requires a database; run with --include-ignored"]
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_stale_page_cannot_change_the_limit(pool: PgPool) {
+    let admin_id = insert_person(&pool, "admin", "admin").await;
+    let admin = token_for(&pool, admin_id, "admin", InstanceRole::Admin).await;
+    let member = insert_person(&pool, "member", "user").await;
+    let old = session_from(&pool, member, "member", 8).await;
+    assert_eq!(
+        set_limit(
+            &pool,
+            &admin,
+            "session_max_age_days=7&session_max_age_days_shown=5"
+        )
+        .await,
+        StatusCode::CONFLICT
+    );
+    assert_eq!(stored_limit(&pool).await, 0);
+    assert!(!revoked(&pool, old.session_id).await);
+}
+
+/// The page shows the limit in its own form; out-of-range values and a
+/// missing shown value are refused naming the field; 0 turns it off; and
+/// the main form never touches it.
+#[ignore = "requires a database; run with --include-ignored"]
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_settings_page_shows_and_sets_the_session_limit(pool: PgPool) {
+    let admin_id = insert_person(&pool, "admin", "admin").await;
+    let admin = token_for(&pool, admin_id, "admin", InstanceRole::Admin).await;
+    for fields in [
+        "session_max_age_days=-1&session_max_age_days_shown=0",
+        "session_max_age_days=3651&session_max_age_days_shown=0",
+        "session_max_age_days=7",
+    ] {
+        assert_eq!(
+            set_limit(&pool, &admin, fields).await,
+            StatusCode::BAD_REQUEST,
+            "{fields}"
+        );
+    }
+    assert_eq!(stored_limit(&pool).await, 0);
+    assert_eq!(
+        set_limit(
+            &pool,
+            &admin,
+            "session_max_age_days=30&session_max_age_days_shown=0"
+        )
+        .await,
+        StatusCode::OK
+    );
+    assert_eq!(
+        set_limit(
+            &pool,
+            &admin,
+            "registration_mode=open&index_remote_posts=false"
+        )
+        .await,
+        StatusCode::OK
+    );
+    assert_eq!(
+        stored_limit(&pool).await,
+        30,
+        "the main form changed the limit"
+    );
+
+    let cookie = format!("__Host-noombat_session={admin}");
+    let page = page_as(&pool, &cookie, "/admin/settings").await;
+    let tags = page.split("<input").collect::<Vec<_>>();
+    assert!(
+        tags.iter()
+            .any(|t| t.contains(r#"name="session_max_age_days""#) && t.contains(r#"value="30""#)),
+        "the page does not show the limit"
+    );
+    assert!(
+        tags.iter()
+            .any(|t| t.contains(r#"name="session_max_age_days_shown""#)
+                && t.contains(r#"value="30""#))
+    );
+    assert!(page.contains(r#"aria-describedby="session-max-age-note""#));
+
+    assert_eq!(
+        set_limit(
+            &pool,
+            &admin,
+            "session_max_age_days=0&session_max_age_days_shown=30"
+        )
+        .await,
+        StatusCode::OK
+    );
+    assert_eq!(stored_limit(&pool).await, 0);
+}
+
+/// A settings page whose settings cannot be read refuses rather than show
+/// defaults a save would post back.
+#[ignore = "requires a database; run with --include-ignored"]
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_settings_page_refuses_when_its_settings_cannot_be_read(pool: PgPool) {
+    let admin_id = insert_person(&pool, "admin", "admin").await;
+    let admin = token_for(&pool, admin_id, "admin", InstanceRole::Admin).await;
+    sqlx::query("ALTER TABLE instance_settings RENAME COLUMN organization_period_cap_unit TO gone")
+        .execute(&pool)
+        .await
+        .expect("column renamed");
+    let response = build_router(test_state(pool.clone()))
+        .oneshot(
+            Request::builder()
+                .uri("/admin/settings")
+                .header("cookie", format!("__Host-noombat_session={admin}"))
+                .body(Body::empty())
+                .expect("request"),
+        )
+        .await
+        .expect("the router is infallible");
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let page = axum::body::to_bytes(response.into_body(), 4 * 1024 * 1024)
+        .await
+        .expect("body read");
+    let page = String::from_utf8_lossy(&page);
+    assert!(
+        page.contains("<html") && page.contains("cannot be read just now"),
+        "the refusal is not a page saying why: {page}"
+    );
+    assert!(
+        !page.contains("session_max_age_days"),
+        "an unread settings form was rendered"
+    );
+}
+
+/// With no settings row, setting the limit changes and ends nothing.
+#[ignore = "requires a database; run with --include-ignored"]
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_missing_settings_row_changes_nothing(pool: PgPool) {
+    let admin_id = insert_person(&pool, "admin", "admin").await;
+    let admin = token_for(&pool, admin_id, "admin", InstanceRole::Admin).await;
+    let member = insert_person(&pool, "member", "user").await;
+    let old = session_from(&pool, member, "member", 8).await;
+    sqlx::query("DELETE FROM instance_settings")
+        .execute(&pool)
+        .await
+        .expect("row removed");
+    let status = set_limit(
+        &pool,
+        &admin,
+        "session_max_age_days=7&session_max_age_days_shown=0",
+    )
+    .await;
+    assert!(!status.is_success(), "{status}");
+    assert!(!revoked(&pool, old.session_id).await);
+    assert_eq!(
+        set_limit(&pool, &admin, "registration_mode=open").await,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "an update touching no row answered ok"
+    );
+}
+
+/// The CSRF token a page's plain form carries, as the browser posts it.
+fn form_token(page: &str) -> String {
+    let (_, rest) = page
+        .split_once(r#"name="csrf_token" value=""#)
+        .expect("the page has a form carrying the CSRF token");
+    rest.split('"').next().unwrap_or_default().to_owned()
+}
+
+/// A page's plain form posted as a browser posts it, from `page`, with the
+/// token the page carries, then the page the answer sends the browser to:
+/// the answer's status, where it sends the browser, and that page.
+async fn post_from_page(
+    pool: &PgPool,
+    cookie: &str,
+    page: &str,
+    action: &str,
+    fields: &str,
+) -> (StatusCode, String, String) {
+    let token = form_token(&page_as(pool, cookie, page).await);
+    let response = build_router(test_state(pool.clone()))
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(action)
+                .header("cookie", cookie)
+                .header("origin", format!("https://{DOMAIN}"))
+                .header("sec-fetch-site", "same-origin")
+                .header("content-type", FORM)
+                .body(Body::from(format!("csrf_token={token}&{fields}")))
+                .expect("form request"),
+        )
+        .await
+        .expect("the router is infallible");
+    let status = response.status();
+    let location = response
+        .headers()
+        .get("location")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default()
+        .to_owned();
+    let landed = if location.starts_with('/') {
+        page_as(pool, cookie, &location).await
+    } else {
+        String::new()
+    };
+    (status, location, landed)
+}
+
+/// The settings page tells the administrator how a save of the limit
+/// went, without the page's script: each answer sends the browser back to
+/// the page, which says it and shows the limit now stored.
+#[ignore = "requires a database; run with --include-ignored"]
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_limit_form_says_how_a_save_went(pool: PgPool) {
+    let admin_id = insert_person(&pool, "admin", "admin").await;
+    let admin = token_for(&pool, admin_id, "admin", InstanceRole::Admin).await;
+    let cookie = format!("__Host-noombat_session={admin}");
+    let page = "/admin/settings";
+    let action = "/api/v1/admin/settings/session-limit";
+    let shows = |landed: &str, days: &str| {
+        landed.split("<input").any(|tag| {
+            tag.contains(r#"name="session_max_age_days""#)
+                && tag.contains(&format!(r#"value="{days}""#))
+        })
+    };
+
+    let shown = page_as(&pool, &cookie, page).await;
+    assert!(
+        shown.contains(&format!(r#"<form method="post" action="{action}""#)),
+        "the limit form is not a plain form"
+    );
+
+    let (status, location, landed) = post_from_page(
+        &pool,
+        &cookie,
+        page,
+        action,
+        "session_max_age_days=30&session_max_age_days_shown=0",
+    )
+    .await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+    assert_eq!(location, "/admin/settings?limit=saved");
+    assert!(landed.contains("The session age limit is saved"));
+    assert!(
+        shows(&landed, "30"),
+        "the page does not show the saved limit"
+    );
+    assert_eq!(stored_limit(&pool).await, 30);
+
+    for (fields, why, said) in [
+        (
+            "session_max_age_days=7&session_max_age_days_shown=0",
+            "changed",
+            "so yours was not saved",
+        ),
+        (
+            "session_max_age_days=-1&session_max_age_days_shown=30",
+            "invalid",
+            "from 0 to 3650",
+        ),
+        (
+            "session_max_age_days=3651&session_max_age_days_shown=30",
+            "invalid",
+            "from 0 to 3650",
+        ),
+        (
+            "session_max_age_days=&session_max_age_days_shown=30",
+            "invalid",
+            "from 0 to 3650",
+        ),
+    ] {
+        let (status, location, landed) = post_from_page(&pool, &cookie, page, action, fields).await;
+        assert_eq!(status, StatusCode::SEE_OTHER, "{fields}");
+        assert_eq!(location, format!("/admin/settings?limit={why}"));
+        assert!(
+            landed.contains(said) && landed.contains(r#"id="session-limit-alert" role="alert""#),
+            "{fields}: the page does not say it"
+        );
+        assert!(shows(&landed, "30"), "{fields}");
+        assert_eq!(stored_limit(&pool).await, 30, "{fields}");
+    }
+}

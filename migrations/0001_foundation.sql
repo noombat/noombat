@@ -247,8 +247,9 @@ CREATE TABLE actor_aliases (
 -- One row per session. The access token is a short-lived JWT naming its
 -- row; it reads only while the row's sign-in still stands. A browser's
 -- refresh cookie slides `expires_at` forward in place; the API's refresh
--- revokes the row and inserts a successor carrying the same `csrf_token`,
--- so the rows of one sign-in share `(actor_id, csrf_token)`.
+-- revokes the row and inserts a successor carrying the same `csrf_token`
+-- and `created_at`, so the rows of one sign-in share `(actor_id,
+-- csrf_token)`.
 CREATE TABLE sessions (
     id              UUID PRIMARY KEY DEFAULT gen_random_uuid(),
     actor_id        UUID NOT NULL REFERENCES actors(id) ON DELETE CASCADE,
@@ -257,7 +258,12 @@ CREATE TABLE sessions (
     refresh_token   TEXT NOT NULL UNIQUE,
     user_agent      TEXT,
     ip_addr         TEXT,
+    -- When the sign-in this row continues happened: a rotation copies it,
+    -- and the instance's session age limit counts from it.
     created_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
+    -- No write sets it past `created_at` plus the age limit; every check
+    -- applies the limit as well, so a row written before the limit was set
+    -- ends at it too.
     expires_at      TIMESTAMPTZ NOT NULL,
     revoked_at      TIMESTAMPTZ, -- non-NULL = revoked
     -- What a write authenticated by the session cookie must also carry:
@@ -1279,6 +1285,10 @@ CREATE TABLE instance_settings (
         CHECK (organization_period_cap_amount > 0),
     organization_period_cap_unit   TEXT NOT NULL DEFAULT 'years'
         CHECK (organization_period_cap_unit IN ('hours', 'days', 'weeks', 'months', 'years')),
+    -- How many days a session lasts from its sign-in (`sessions.created_at`),
+    -- however recently it was used. 0 is no limit.
+    session_max_age_days     INTEGER NOT NULL DEFAULT 0
+        CHECK (session_max_age_days BETWEEN 0 AND 3650),
     updated_at               TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 

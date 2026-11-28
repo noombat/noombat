@@ -149,11 +149,11 @@ Environment variables take precedence.
 
 ### Authentication
 
-| Key                | Env Var                    | Description                                                                                                                             |
-|--------------------|----------------------------|-----------------------------------------------------------------------------------------------------------------------------------------|
-| `jwt_secret`       | `NOOMBAT_JWT_SECRET`       | JWT signing secret (HS256, ≥ 32 bytes). Required for production.                                                                        |
-| `access_ttl_secs`  | `NOOMBAT_ACCESS_TTL_SECS`  | How long one access token lasts, in seconds (default `900`): how often a browser renews its session, and how long a bearer token reads. |
-| `refresh_ttl_secs` | `NOOMBAT_REFRESH_TTL_SECS` | How long a browser stays signed in without a request, in seconds (default `2592000`).                                                   |
+| Key                | Env Var                    | Description                                                                                                                                           |
+|--------------------|----------------------------|-------------------------------------------------------------------------------------------------------------------------------------------------------|
+| `jwt_secret`       | `NOOMBAT_JWT_SECRET`       | JWT signing secret (HS256, ≥ 32 bytes). Required for production.                                                                                      |
+| `access_ttl_secs`  | `NOOMBAT_ACCESS_TTL_SECS`  | How long one access token lasts, in seconds (default `900`): how often a browser renews its session, and how long a bearer token reads.               |
+| `refresh_ttl_secs` | `NOOMBAT_REFRESH_TTL_SECS` | How long a browser stays signed in without a request, in seconds (default `2592000`); the administrator's session age limit can end a session sooner. |
 
 ### Registration and federation
 
@@ -252,6 +252,7 @@ Do not use `SSL_CERT_FILE` for this. It replaces the trust store rather than ext
 | `/api/v1/chat/ws`                         | GET    | Chat WebSocket (upgrade).                                                                                                |
 | `/api/v1/admin/actors/{id}/suspend`       | POST   | Suspend an actor (moderator/admin).                                                                                      |
 | `/api/v1/admin/actors/{id}/unsuspend`     | POST   | Unsuspend an actor (moderator/admin; not an erased one).                                                                 |
+| `/api/v1/admin/settings/session-limit`    | POST   | Set the session age limit (admin; the settings page's form, with the value it showed).                                   |
 | `/api/v1/admin/chat-reports/{id}/resolve` | POST   | Resolve a chat report (moderator/admin).                                                                                 |
 | `/api/v1/admin/chat-reports`              | GET    | List open chat reports (moderator/admin).                                                                                |
 | `/api/v1/admin/reports`                   | GET    | List open AP reports (moderator/admin).                                                                                  |

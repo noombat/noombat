@@ -459,3 +459,12 @@ feed_loaded_none: "No more posts."
 
 # Signing out.
 auth_sign_out: "Sign out"
+admin_session_limit_label: "Session age limit, in days"
+admin_session_limit_note: "Counted from each sign-in: a session ends that many days after it, however recently it was used. Setting or lowering the limit signs out at once everyone who signed in longer ago, your own session included; raising or removing it brings no one back. 0 turns it off."
+admin_session_limit_save: "Save the limit"
+admin_session_limit_changed: "The limit was changed elsewhere after you opened the page, so yours was not saved. The value below is the one now in force."
+admin_session_limit_invalid: "Enter a number of days from 0 to 3650; 0 turns the limit off."
+admin_session_limit_saved: "The session age limit is saved."
+admin_settings_unavailable_title: "Settings not shown"
+admin_settings_unavailable: "The instance settings cannot be read just now, so the page is not shown. Try again shortly."
+admin_settings_try_again: "Try again"

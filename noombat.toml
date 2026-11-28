@@ -25,7 +25,8 @@ open_registrations = true
 # access_ttl_secs = 900
 
 # How long a browser stays signed in without a request, in seconds (default:
-# 2592000 = 30 days).
+# 2592000 = 30 days); the administrator's session age limit can end a session
+# sooner.
 # refresh_ttl_secs = 2592000
 
 # ORCID OAuth credentials (obtain from https://orcid.org/developer-tools).

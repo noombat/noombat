@@ -282,8 +282,8 @@ async fn handle_ws(
         };
         if is_members_doing(&client_msg) {
             // The member acts only while the web session stands: a socket
-            // opened before sign-out or a suspension closes at their next
-            // message.
+            // opened before sign-out, a suspension or the age limit closes
+            // at their next message.
             if let Some(closing) = session_gate(&pool, session_id).await {
                 let _ = send_json(&mut socket, &closing).await;
                 break;
@@ -495,9 +495,9 @@ mod tests {
             })
     }
 
-    /// The socket's gate: a session that stands passes; a revoked one
-    /// closes as ended; one that cannot be read closes on a code the page
-    /// connects again after.
+    /// The socket's gate: a session that stands passes; a revoked one and
+    /// one past the age limit close as ended; one that cannot be read
+    /// closes on a code the page connects again after.
     #[ignore = "requires a database; run with --include-ignored"]
     #[sqlx::test(migrations = "../../migrations")]
     async fn the_socket_acts_only_while_its_session_stands(pool: sqlx::PgPool) {
@@ -537,6 +537,26 @@ mod tests {
             .expect("revoked");
         assert_eq!(gate(&pool, revoked).await, Some(ErrorCode::SessionEnded));
 
+        sqlx::query("UPDATE sessions SET created_at = now() - interval '8 days' WHERE id = $1")
+            .bind(live)
+            .execute(&pool)
+            .await
+            .expect("backdated");
+        assert_eq!(gate(&pool, live).await, None, "no limit is set");
+        sqlx::query("UPDATE instance_settings SET session_max_age_days = 7")
+            .execute(&pool)
+            .await
+            .expect("limit set");
+        assert_eq!(
+            gate(&pool, live).await,
+            Some(ErrorCode::SessionEnded),
+            "past the limit"
+        );
+
+        sqlx::query("UPDATE instance_settings SET session_max_age_days = 0")
+            .execute(&pool)
+            .await
+            .expect("limit removed");
         sqlx::query("ALTER TABLE sessions RENAME TO gone")
             .execute(&pool)
             .await

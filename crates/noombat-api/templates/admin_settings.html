@@ -130,6 +130,41 @@
             </button>
         </form>
 
+        <!-- The session limit has its own form, so saving the settings above
+             never sends it, and it carries the value this page showed. A
+             plain form: the answer is this page again, saying how the save
+             went. -->
+        <form method="post" action="/api/v1/admin/settings/session-limit" class="space-y-2 mb-8">
+            <input type="hidden" name="csrf_token" value="{{ csrf.value().unwrap_or_default() }}">
+            {% if let Some(key) = limit_notice %}
+            <div id="session-limit-notice" role="status"
+                 class="bg-bg-success-subtle border border-border-success text-text-success rounded px-4 py-3 text-sm">
+                {{ i18n.t(key) }}
+            </div>
+            {% endif %}
+            {% if let Some(key) = limit_alert %}
+            <div id="session-limit-alert" role="alert"
+                 class="bg-bg-danger-subtle border border-border-danger text-text-danger rounded px-4 py-3 text-sm">
+                {{ i18n.t(key) }}
+            </div>
+            {% endif %}
+            <label for="session-max-age-days" class="block text-sm font-semibold">
+                {{ i18n.t("admin_session_limit_label") }}
+            </label>
+            <p id="session-max-age-note" class="text-sm text-text-secondary">
+                {{ i18n.t("admin_session_limit_note") }}
+            </p>
+            <input id="session-max-age-days" name="session_max_age_days" type="number"
+                   min="0" max="3650" required value="{{ session_max_age_days }}"
+                   aria-describedby="session-max-age-note{% if limit_alert.is_some() %} session-limit-alert{% endif %}"
+                   class="border border-border-default rounded px-3 py-1 bg-bg-raised text-text-primary text-sm">
+            <input type="hidden" name="session_max_age_days_shown" value="{{ session_max_age_days }}">
+            <button type="submit"
+                    class="bg-bg-brand text-text-on-brand rounded px-4 py-1 text-sm hover:opacity-90">
+                {{ i18n.t("admin_session_limit_save") }}
+            </button>
+        </form>
+
         <!-- Announcements -->
         <section class="mt-10">
             <h2 class="text-xl font-bold mb-4">{{ i18n.t("admin_announcements_heading") }}</h2>

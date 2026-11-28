@@ -58,6 +58,10 @@ pub fn router() -> Router<AppState> {
         )
         .route("/api/v1/admin/users/{username}/role", post(set_user_role))
         .route("/api/v1/admin/settings", patch(update_settings))
+        .route(
+            "/api/v1/admin/settings/session-limit",
+            post(set_session_limit),
+        )
         .route("/api/v1/admin/announcements", post(create_announcement))
         .route(
             "/api/v1/admin/announcements/{id}",
@@ -547,6 +551,7 @@ struct InstanceSettingsRow {
     organization_period_cap_count: i32,
     organization_period_cap_amount: i32,
     organization_period_cap_unit: String,
+    session_max_age_days: i32,
 }
 
 impl Default for InstanceSettingsRow {
@@ -564,6 +569,7 @@ impl Default for InstanceSettingsRow {
             organization_period_cap_count: 10,
             organization_period_cap_amount: 1,
             organization_period_cap_unit: "years".to_owned(),
+            session_max_age_days: 0,
         }
     }
 }
@@ -604,6 +610,19 @@ struct SettingsAdminPage {
     /// set the form offers is the set the CHECK constraint accepts.
     period_units: Vec<(&'static str, &'static str)>,
     announcements: Vec<AnnouncementEntry>,
+    /// Days from sign-in after which every session ends; 0 is off.
+    session_max_age_days: i32,
+    /// That the limit form's last save was done, by translation key.
+    limit_notice: Option<&'static str>,
+    /// Why the limit form's last save was refused, by translation key.
+    limit_alert: Option<&'static str>,
+}
+
+#[derive(Deserialize)]
+struct SettingsQuery {
+    /// How the limit form's last save went, as [`set_session_limit`] sends
+    /// it back here.
+    limit: Option<String>,
 }
 
 struct AnnouncementEntry {
@@ -637,6 +656,10 @@ struct AnnouncementItem {
     ann: AnnouncementEntry,
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "each argument is an extractor the page needs"
+)]
 async fn settings_page(
     State(state): State<AppState>,
     i18n: I18n,
@@ -644,26 +667,46 @@ async fn settings_page(
     contrast: Contrast,
     csrf: CsrfToken,
     viewer: Option<axum::Extension<Viewer>>,
+    headers: axum::http::HeaderMap,
+    axum::extract::Query(query): axum::extract::Query<SettingsQuery>,
 ) -> Response {
     if let Err(r) = require_admin(&viewer) {
         return *r;
     }
     let uname = nav_username(&viewer);
+    let (limit_notice, limit_alert) = match query.limit.as_deref() {
+        Some("saved") => (Some("admin_session_limit_saved"), None),
+        Some("changed") => (None, Some("admin_session_limit_changed")),
+        Some("invalid") => (None, Some("admin_session_limit_invalid")),
+        _ => (None, None),
+    };
 
-    let settings: InstanceSettingsRow = sqlx::query_as(
+    let settings: Result<Option<InstanceSettingsRow>, sqlx::Error> = sqlx::query_as(
         "SELECT registration_mode, default_job_approval, analytics_retention_days, \
                 index_remote_posts, organization_creation_enabled, \
                 organization_rate_limit_count, organization_rate_limit_amount, \
                 organization_rate_limit_unit, organization_concurrent_cap, \
                 organization_period_cap_count, organization_period_cap_amount, \
-                organization_period_cap_unit \
+                organization_period_cap_unit, session_max_age_days \
          FROM instance_settings LIMIT 1",
     )
     .fetch_optional(&state.pool)
-    .await
-    .ok()
-    .flatten()
-    .unwrap_or_default();
+    .await;
+    // Defaults rendered for an unread row would post back unseen: a limit
+    // shown as 0 switches it off.
+    let settings = match settings {
+        Ok(settings) => settings.unwrap_or_default(),
+        Err(e) => {
+            tracing::error!(error = %e, "instance settings not read");
+            return crate::csrf::refused_page_saying(
+                &headers,
+                StatusCode::SERVICE_UNAVAILABLE,
+                "admin_settings_unavailable_title",
+                i18n.t("admin_settings_unavailable"),
+                ("/admin/settings", "admin_settings_try_again"),
+            );
+        }
+    };
 
     let announcement_rows: Vec<AnnouncementRow> = sqlx::query_as(
         "SELECT id, content, active, created_at FROM announcements \
@@ -698,11 +741,14 @@ async fn settings_page(
         organization_period_cap_unit: settings.organization_period_cap_unit,
         period_units: PERIOD_UNITS.to_vec(),
         announcements,
+        session_max_age_days: settings.session_max_age_days,
+        limit_notice,
+        limit_alert,
     }
     .into_response()
 }
 
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
 struct UpdateSettingsRequest {
     registration_mode: Option<String>,
     default_job_approval: Option<bool>,
@@ -729,14 +775,74 @@ struct UpdateSettingsRequest {
     organization_period_cap_count: Option<i32>,
     organization_period_cap_amount: Option<i32>,
     organization_period_cap_unit: Option<String>,
+    /// Days from sign-in after which every session ends; 0 is off. Sent
+    /// only by its own form, with the value the page showed.
+    session_max_age_days: Option<i32>,
+    session_max_age_days_shown: Option<i32>,
 }
 
+/// The largest session age limit, in days, as the CHECK constraint allows.
+const MAX_SESSION_AGE_DAYS: i32 = 3650;
+
+/// `PATCH /api/v1/admin/settings`: the settings page's main form, and API
+/// clients, the session limit included.
 async fn update_settings(
     State(state): State<AppState>,
     viewer: Option<axum::Extension<Viewer>>,
     Form(body): Form<UpdateSettingsRequest>,
-) -> Result<impl IntoResponse, ApiError> {
+) -> Result<Json<serde_json::Value>, ApiError> {
+    change_settings(&state, &viewer, body).await?;
+    Ok(Json(serde_json::json!({ "ok": true })))
+}
+
+/// The settings page's limit form. A field left empty, or not a number,
+/// reads as out of range.
+#[derive(Deserialize)]
+struct SessionLimitForm {
+    #[serde(default)]
+    session_max_age_days: String,
+    #[serde(default)]
+    session_max_age_days_shown: String,
+}
+
+/// `POST /api/v1/admin/settings/session-limit`: the settings page's limit
+/// form, a plain one. The answer sends the browser back to the page, which
+/// shows the limit now stored and says how the save went.
+async fn set_session_limit(
+    State(state): State<AppState>,
+    viewer: Option<axum::Extension<Viewer>>,
+    Form(form): Form<SessionLimitForm>,
+) -> Result<Response, ApiError> {
     require_admin_api(&viewer)?;
+    let number = |field: &str| field.trim().parse::<i32>().ok();
+    let outcome = match (
+        number(&form.session_max_age_days),
+        number(&form.session_max_age_days_shown),
+    ) {
+        (Some(days), Some(shown)) => {
+            let body = UpdateSettingsRequest {
+                session_max_age_days: Some(days),
+                session_max_age_days_shown: Some(shown),
+                ..UpdateSettingsRequest::default()
+            };
+            match change_settings(&state, &viewer, body).await {
+                Ok(()) => "saved",
+                Err(ApiError(NoombatError::Conflict(_))) => "changed",
+                Err(ApiError(NoombatError::BadRequest(_))) => "invalid",
+                Err(e) => return Err(e),
+            }
+        }
+        _ => "invalid",
+    };
+    Ok(Redirect::to(&format!("/admin/settings?limit={outcome}")).into_response())
+}
+
+async fn change_settings(
+    state: &AppState,
+    viewer: &Option<axum::Extension<Viewer>>,
+    body: UpdateSettingsRequest,
+) -> Result<(), ApiError> {
+    require_admin_api(viewer)?;
 
     // Checked here, not left to the CHECK constraints. A constraint
     // violation reaches the caller through the catch-all arm of the error
@@ -809,7 +915,60 @@ async fn update_settings(
         }
     }
 
-    sqlx::query(
+    let limit = match body.session_max_age_days {
+        None => None,
+        Some(days) if !(0..=MAX_SESSION_AGE_DAYS).contains(&days) => {
+            return Err(ApiError(NoombatError::BadRequest(format!(
+                "session_max_age_days must be between 0 and {MAX_SESSION_AGE_DAYS}; 0 turns it off"
+            ))));
+        }
+        Some(days) => Some((
+            days,
+            body.session_max_age_days_shown.ok_or_else(|| {
+                ApiError(NoombatError::BadRequest(
+                    "session_max_age_days_shown is required with session_max_age_days".into(),
+                ))
+            })?,
+        )),
+    };
+
+    let mut tx = state.pool.begin().await.map_err(NoombatError::from)?;
+    if let Some((days, shown)) = limit {
+        let stored: i32 = sqlx::query_scalar(
+            "SELECT session_max_age_days FROM instance_settings LIMIT 1 FOR UPDATE",
+        )
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(NoombatError::from)?
+        .ok_or_else(missing_settings)?;
+        if stored != shown {
+            return Err(ApiError(NoombatError::Conflict(
+                "the session limit was changed meanwhile; reload the page".into(),
+            )));
+        }
+        if stored != days {
+            sqlx::query(
+                "UPDATE instance_settings SET session_max_age_days = $1, updated_at = now()",
+            )
+            .bind(days)
+            .execute(&mut *tx)
+            .await
+            .map_err(NoombatError::from)?;
+            // Sessions a limit has ended stay ended when it is raised or removed.
+            sqlx::query(
+                "UPDATE sessions SET revoked_at = now() WHERE revoked_at IS NULL AND ( \
+                     ($1 > 0 AND created_at + make_interval(days => $1) <= now()) \
+                  OR ($2 > 0 AND created_at + make_interval(days => $2) <= now()))",
+            )
+            .bind(stored)
+            .bind(days)
+            .execute(&mut *tx)
+            .await
+            .map_err(NoombatError::from)?;
+        }
+    }
+
+    let updated = sqlx::query(
         r#"UPDATE instance_settings SET
                registration_mode = COALESCE($1, registration_mode),
                default_job_approval = COALESCE($2, default_job_approval),
@@ -837,11 +996,22 @@ async fn update_settings(
     .bind(body.organization_period_cap_count)
     .bind(body.organization_period_cap_amount)
     .bind(&body.organization_period_cap_unit)
-    .execute(&state.pool)
+    .execute(&mut *tx)
     .await
     .map_err(NoombatError::from)?;
+    if updated.rows_affected() == 0 {
+        return Err(missing_settings());
+    }
+    tx.commit().await.map_err(NoombatError::from)?;
 
-    Ok(Json(serde_json::json!({ "ok": true })))
+    Ok(())
+}
+
+/// The refusal when the instance has no settings row to change.
+fn missing_settings() -> ApiError {
+    ApiError(NoombatError::ServiceUnavailable(
+        "this instance has no settings row; nothing was changed".into(),
+    ))
 }
 
 // ..... ANNOUNCEMENTS .....

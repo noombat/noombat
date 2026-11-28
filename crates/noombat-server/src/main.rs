@@ -117,7 +117,8 @@ struct Config {
     #[serde(default = "default_access_ttl")]
     access_ttl_secs: i64,
     /// How long a browser stays signed in without a request, in seconds
-    /// (default: 2592000 = 30 days).
+    /// (default: 2592000 = 30 days); the administrator's session age limit
+    /// can end a session sooner.
     #[serde(default = "default_refresh_ttl")]
     refresh_ttl_secs: i64,
     /// ORCID OAuth client ID.

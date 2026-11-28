@@ -460,3 +460,12 @@ feed_loaded_none: "Não há mais publicações."
 
 # Sair.
 auth_sign_out: "Sair"
+admin_session_limit_label: "Limite de idade da sessão, em dias"
+admin_session_limit_note: "Contado a partir de cada acesso: uma sessão termina esse número de dias depois dele, por mais recente que tenha sido o uso. Definir ou reduzir o limite desconecta na hora todos que entraram há mais tempo, inclusive sua própria sessão; aumentá-lo ou removê-lo não traz ninguém de volta. 0 desativa."
+admin_session_limit_save: "Salvar o limite"
+admin_session_limit_changed: "O limite foi alterado em outro lugar depois que você abriu a página, então o seu não foi salvo. O valor abaixo é o que vale agora."
+admin_session_limit_invalid: "Digite um número de dias de 0 a 3650; 0 desativa o limite."
+admin_session_limit_saved: "O limite de idade da sessão está salvo."
+admin_settings_unavailable_title: "Configurações não exibidas"
+admin_settings_unavailable: "As configurações da instância não podem ser lidas agora, então a página não é exibida. Tente novamente em instantes."
+admin_settings_try_again: "Tentar novamente"

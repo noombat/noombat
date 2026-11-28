@@ -325,17 +325,32 @@ pub(crate) fn refused_page(
     let i18n = I18n {
         locale: negotiate_locale(headers),
     };
+    let message = i18n.t(message_key);
+    refused_page_saying(headers, StatusCode::FORBIDDEN, title_key, message, back)
+}
+
+/// As [`refused_page`], with its status and a message already written.
+pub(crate) fn refused_page_saying(
+    headers: &HeaderMap,
+    status: StatusCode,
+    title_key: &str,
+    message: String,
+    back: (&'static str, &str),
+) -> Response {
+    let i18n = I18n {
+        locale: negotiate_locale(headers),
+    };
     let page = RefusedPage {
         theme: crate::theme::from_headers(headers),
         contrast: crate::theme::contrast_from_headers(headers),
         csrf: CsrfToken::absent(),
         title: i18n.t(title_key),
-        message: i18n.t(message_key),
+        message,
         back_href: back.0,
         back_label: i18n.t(back.1),
         i18n,
     };
-    (StatusCode::FORBIDDEN, page).into_response()
+    (status, page).into_response()
 }
 
 /// Refused as coming from elsewhere, in the form its asker reads.

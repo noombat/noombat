@@ -14,8 +14,15 @@
 //!
 //! The rows of one sign-in are its lineage: they share `actor_id` and
 //! `csrf_token`, which a rotation copies. A sign-in stands while a row of
-//! its lineage is unrevoked and unexpired, and signing out revokes the
-//! whole lineage.
+//! its lineage is unrevoked, unexpired and within the age limit, and
+//! signing out revokes the whole lineage.
+//!
+//! The age limit is the instance's `session_max_age_days`, counted from
+//! the sign-in (`created_at`, which a rotation also copies): past it a
+//! session ends however recently it was used. Every check that a session
+//! stands applies it, reading the setting each time, so lowering the limit
+//! ends older sessions at once, and no write of `expires_at` reaches past
+//! it.
 //!
 //! Every issuing transaction admits the account before it writes a row: a
 //! sign-in takes the actor row's lock through its `UPDATE`, a rotation
@@ -35,6 +42,29 @@ use uuid::Uuid;
 /// clocks that disagree.
 pub const ACCESS_TOKEN_LEEWAY_SECS: u64 = 60;
 
+/// The instance's session age limit as an interval, NULL when it is off or
+/// the settings row is missing. A scalar subquery, never a join: a missing
+/// row must mean no limit, not no sessions.
+macro_rules! age_limit {
+    () => {
+        "(SELECT make_interval(days => i.session_max_age_days) FROM instance_settings i \
+          WHERE i.session_max_age_days > 0 LIMIT 1)"
+    };
+}
+
+/// Whether the session row `$alias` is within the age limit.
+macro_rules! age_rule {
+    ($alias:literal) => {
+        concat!(
+            "COALESCE(",
+            $alias,
+            ".created_at + ",
+            age_limit!(),
+            " > now(), TRUE)"
+        )
+    };
+}
+
 /// Whether some row of `$alias`'s lineage still stands.
 macro_rules! lineage_stands {
     ($alias:literal) => {
@@ -43,7 +73,9 @@ macro_rules! lineage_stands {
             $alias,
             ".actor_id AND l.csrf_token = ",
             $alias,
-            ".csrf_token AND l.revoked_at IS NULL AND l.expires_at > now())"
+            ".csrf_token AND l.revoked_at IS NULL AND l.expires_at > now() AND ",
+            age_rule!("l"),
+            ")"
         )
     };
 }
@@ -114,7 +146,8 @@ pub struct SessionTokens {
     /// The row the access token names.
     #[serde(skip)]
     pub session_id: Uuid,
-    /// Whole seconds until the row expires: the refresh cookie's lifetime.
+    /// Whole seconds until the row expires: the refresh cookie's lifetime,
+    /// which the age limit can make shorter than the refresh TTL.
     #[serde(skip)]
     pub refresh_expires_in: i64,
 }
@@ -176,6 +209,8 @@ pub struct SessionContext<'a> {
     pub origin: SessionOrigin,
     /// The CSRF token a rotation carries over; a sign-in makes a new one.
     pub csrf_token: Option<&'a str>,
+    /// The sign-in time a rotation carries over; a sign-in is now.
+    pub signed_in_at: Option<DateTime<Utc>>,
 }
 
 impl<'a> SessionContext<'a> {
@@ -191,17 +226,19 @@ impl<'a> SessionContext<'a> {
             ip_addr: None,
             origin: SessionOrigin::SignIn,
             csrf_token: None,
+            signed_in_at: None,
         }
     }
 
     /// A refresh-token rotation, with no client details recorded, keeping
-    /// the rotated session's CSRF token.
-    pub fn refresh(csrf_token: &'a str) -> Self {
+    /// the rotated session's CSRF token and sign-in time.
+    pub fn refresh(csrf_token: &'a str, signed_in_at: DateTime<Utc>) -> Self {
         Self {
             user_agent: None,
             ip_addr: None,
             origin: SessionOrigin::Refresh,
             csrf_token: Some(csrf_token),
+            signed_in_at: Some(signed_in_at),
         }
     }
 }
@@ -280,8 +317,12 @@ async fn insert(
 
     let refresh_expires_in: i64 = sqlx::query_scalar(concat!(
         "INSERT INTO sessions AS s \
-             (id, actor_id, refresh_token, user_agent, ip_addr, csrf_token, expires_at) \
-         VALUES ($1, $2, $3, $4, $5, $6, now() + make_interval(secs => $7::double precision)) \
+             (id, actor_id, refresh_token, user_agent, ip_addr, csrf_token, \
+              created_at, expires_at) \
+         SELECT $1, $2, $3, $4, $5, $6, c.at, \
+                LEAST(now() + make_interval(secs => $8::double precision), c.at + ",
+        age_limit!(),
+        ") FROM (SELECT COALESCE($7::timestamptz, now()) AS at) c \
          RETURNING ",
         seconds_left!("s")
     ))
@@ -291,6 +332,7 @@ async fn insert(
     .bind(context.user_agent)
     .bind(context.ip_addr)
     .bind(&csrf_token)
+    .bind(context.signed_in_at)
     .bind(config.refresh_ttl_secs)
     .fetch_one(&mut *conn)
     .await?;
@@ -355,9 +397,9 @@ pub struct Renewal {
 
 /// Renew the session `refresh_token` names, if it still stands for an
 /// account that may sign in: one statement slides its `expires_at` to the
-/// refresh TTL from now, and an access token is minted for the same row.
-/// Nothing is spent, so concurrent renewals and lost answers cost nothing.
-/// `None` when the token names no such session.
+/// refresh TTL from now, never past the age limit, and an access token is
+/// minted for the same row. Nothing is spent, so concurrent renewals and
+/// lost answers cost nothing. `None` when the token names no such session.
 ///
 /// `page_load` says the request is a top-level navigation: such a renewal
 /// records the account as active (`last_sign_in_at`) at most once a day,
@@ -372,10 +414,13 @@ pub async fn renew_session(
     type Row = (Uuid, Uuid, String, InstanceRole, ActorStatus, String, i64);
     let row: Option<Row> = sqlx::query_as(concat!(
         "UPDATE sessions s \
-         SET expires_at = now() + make_interval(secs => $2::double precision) \
-         FROM actors a \
-         WHERE s.refresh_token = $1 AND s.revoked_at IS NULL AND s.expires_at > now() \
-           AND a.id = s.actor_id AND ",
+         SET expires_at = LEAST(now() + make_interval(secs => $2::double precision), \
+                                s.created_at + ",
+        age_limit!(),
+        ") FROM actors a \
+         WHERE s.refresh_token = $1 AND s.revoked_at IS NULL AND s.expires_at > now() AND ",
+        age_rule!("s"),
+        " AND a.id = s.actor_id AND ",
         admitted!("a"),
         " RETURNING s.id, s.actor_id, a.username, a.instance_role, a.actor_status, s.csrf_token, ",
         seconds_left!("s")
@@ -539,29 +584,39 @@ pub fn verify_access_token(token: &str, config: &SessionConfig) -> Result<Access
 /// Rotate a session through the API: a new access/refresh token pair, and
 /// the old refresh token revoked, once. One transaction finds the row,
 /// takes its lineage's lock, admits the account, revokes the row and
-/// inserts a successor with the same CSRF token; a second use of the token
-/// finds it revoked and mints nothing.
+/// inserts a successor with the same CSRF token and sign-in time; a second
+/// use of the token finds it revoked and mints nothing.
 pub async fn refresh_session(
     pool: &PgPool,
     config: &SessionConfig,
     old_refresh_token: &str,
 ) -> Result<SessionTokens> {
     let mut tx = pool.begin().await?;
-    let row = sqlx::query_as::<_, (Uuid, Uuid, String, InstanceRole, String)>(concat!(
-        "SELECT s.id, s.actor_id, a.username, a.instance_role, s.csrf_token \
-         FROM sessions s JOIN actors a ON a.id = s.actor_id \
-         WHERE s.refresh_token = $1 AND s.revoked_at IS NULL AND s.expires_at > now() AND ",
-        admitted!("a")
-    ))
-    .bind(crate::email::hash_token(old_refresh_token))
-    .fetch_optional(&mut *tx)
-    .await?
-    .ok_or(NoombatError::Forbidden)?;
-    let (session_id, actor_id, username, role, csrf_token) = row;
+    // The successor carries the old sign-in time, so a limit set meanwhile
+    // must not miss it: this waits for a change of the limit in progress,
+    // which takes the settings row FOR UPDATE, and holds that change off
+    // until the successor is committed for it to see.
+    sqlx::query("SELECT 1 FROM instance_settings FOR KEY SHARE")
+        .execute(&mut *tx)
+        .await?;
+    let row =
+        sqlx::query_as::<_, (Uuid, Uuid, String, InstanceRole, String, DateTime<Utc>)>(concat!(
+            "SELECT s.id, s.actor_id, a.username, a.instance_role, s.csrf_token, s.created_at \
+             FROM sessions s JOIN actors a ON a.id = s.actor_id \
+             WHERE s.refresh_token = $1 AND s.revoked_at IS NULL AND s.expires_at > now() AND ",
+            age_rule!("s"),
+            " AND ",
+            admitted!("a")
+        ))
+        .bind(crate::email::hash_token(old_refresh_token))
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or(NoombatError::Forbidden)?;
+    let (session_id, actor_id, username, role, csrf_token, signed_in_at) = row;
 
     lock_lineage(&mut tx, actor_id, &csrf_token).await?;
 
-    let context = SessionContext::refresh(&csrf_token);
+    let context = SessionContext::refresh(&csrf_token, signed_in_at);
     admit(&mut tx, actor_id, &context).await?;
     let revoked =
         sqlx::query("UPDATE sessions SET revoked_at = now() WHERE id = $1 AND revoked_at IS NULL")
@@ -871,6 +926,14 @@ mod tests {
 
     // ..... The session store .....
 
+    /// A 30-day refresh lifetime, so a limit of days is what caps a row.
+    fn long_config() -> SessionConfig {
+        SessionConfig {
+            refresh_ttl_secs: 2_592_000,
+            ..test_config()
+        }
+    }
+
     async fn insert_actor(pool: &PgPool, username: &str, status: &str) -> Uuid {
         let id = Uuid::new_v4();
         sqlx::query(
@@ -911,6 +974,26 @@ mod tests {
         .fetch_one(pool)
         .await
         .unwrap()
+    }
+
+    async fn set_limit(pool: &PgPool, days: i32) {
+        sqlx::query("UPDATE instance_settings SET session_max_age_days = $1")
+            .bind(days)
+            .execute(pool)
+            .await
+            .unwrap();
+    }
+
+    /// Move the sign-in `days` into the past, leaving the expiry ahead.
+    async fn signed_in_days_ago(pool: &PgPool, session: Uuid, days: i32) {
+        sqlx::query(
+            "UPDATE sessions SET created_at = now() - make_interval(days => $2) WHERE id = $1",
+        )
+        .bind(session)
+        .bind(days)
+        .execute(pool)
+        .await
+        .unwrap();
     }
 
     async fn renews(pool: &PgPool, config: &SessionConfig, token: &str) -> Option<Renewal> {
@@ -1084,8 +1167,8 @@ mod tests {
     #[ignore = "requires a database; run with --include-ignored"]
     #[sqlx::test(migrations = "../../migrations")]
     async fn a_session_that_ended_neither_renews_nor_reads(pool: PgPool) {
-        let config = test_config();
-        let setups: [(&str, &str); 5] = [
+        let config = long_config();
+        let setups: [(&str, &str); 6] = [
             (
                 "revoked",
                 "UPDATE sessions SET revoked_at = now() WHERE actor_id = $1",
@@ -1093,6 +1176,10 @@ mod tests {
             (
                 "expired",
                 "UPDATE sessions SET expires_at = now() - interval '1 second' WHERE actor_id = $1",
+            ),
+            (
+                "over the age limit",
+                "UPDATE sessions SET created_at = now() - interval '8 days' WHERE actor_id = $1",
             ),
             (
                 "suspended",
@@ -1108,6 +1195,7 @@ mod tests {
                  WHERE id = $1) UPDATE sessions SET revoked_at = now() WHERE actor_id = $1",
             ),
         ];
+        set_limit(&pool, 7).await;
         for (n, (case, setup)) in setups.into_iter().enumerate() {
             let actor = insert_actor(&pool, &format!("member{n}"), "active").await;
             let tokens = sign_in(&pool, &config, actor).await;
@@ -1141,6 +1229,125 @@ mod tests {
                 "{case}: refreshed"
             );
         }
+    }
+
+    #[ignore = "requires a database; run with --include-ignored"]
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn renewal_never_slides_past_the_limit(pool: PgPool) {
+        let config = long_config();
+        let alice = insert_actor(&pool, "alice", "active").await;
+        let tokens = sign_in(&pool, &config, alice).await;
+        set_limit(&pool, 7).await;
+        signed_in_days_ago(&pool, tokens.session_id, 6).await;
+
+        let renewed = renews(&pool, &config, &tokens.refresh_token)
+            .await
+            .expect("within the limit");
+        assert!(
+            (86_390..=86_400).contains(&renewed.refresh_expires_in),
+            "a day is left of the limit, got {}",
+            renewed.refresh_expires_in
+        );
+        let capped: bool = sqlx::query_scalar(
+            "SELECT abs(EXTRACT(EPOCH FROM expires_at - (created_at + interval '7 days'))) < 5 \
+             FROM sessions WHERE id = $1",
+        )
+        .bind(tokens.session_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert!(capped, "the expiry is the sign-in plus the limit");
+    }
+
+    #[ignore = "requires a database; run with --include-ignored"]
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn a_sign_in_under_a_short_limit_expires_at_the_limit(pool: PgPool) {
+        let config = long_config();
+        let alice = insert_actor(&pool, "alice", "active").await;
+        set_limit(&pool, 1).await;
+        let tokens = sign_in(&pool, &config, alice).await;
+        assert!(
+            (86_390..=86_400).contains(&tokens.refresh_expires_in),
+            "a day, not the refresh lifetime, got {}",
+            tokens.refresh_expires_in
+        );
+    }
+
+    #[ignore = "requires a database; run with --include-ignored"]
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn with_no_limit_a_session_renews_at_any_age(pool: PgPool) {
+        let config = long_config();
+        let alice = insert_actor(&pool, "alice", "active").await;
+        let tokens = sign_in(&pool, &config, alice).await;
+        signed_in_days_ago(&pool, tokens.session_id, 400).await;
+        assert!(
+            renews(&pool, &config, &tokens.refresh_token)
+                .await
+                .is_some()
+        );
+
+        sqlx::query("DELETE FROM instance_settings")
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert!(
+            renews(&pool, &config, &tokens.refresh_token)
+                .await
+                .is_some(),
+            "no settings row is no limit"
+        );
+        assert!(reads(&pool, alice, tokens.session_id).await);
+        let bob = insert_actor(&pool, "bob", "active").await;
+        let fresh = sign_in(&pool, &config, bob).await;
+        assert!(
+            (config.refresh_ttl_secs - 5..=config.refresh_ttl_secs)
+                .contains(&fresh.refresh_expires_in),
+            "a sign-in with no settings row lasts the refresh lifetime"
+        );
+    }
+
+    /// The API's refresh is single use, and its successor keeps the
+    /// sign-in time, so the age limit still counts from the sign-in.
+    #[ignore = "requires a database; run with --include-ignored"]
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn an_api_refresh_is_single_use_and_keeps_the_sign_in_time(pool: PgPool) {
+        let config = long_config();
+        let alice = insert_actor(&pool, "alice", "active").await;
+        let first = sign_in(&pool, &config, alice).await;
+        signed_in_days_ago(&pool, first.session_id, 2).await;
+
+        let second = refresh_session(&pool, &config, &first.refresh_token)
+            .await
+            .expect("refreshes");
+        assert_eq!(second.csrf_token, first.csrf_token);
+        let same: bool = sqlx::query_scalar(
+            "SELECT a.created_at = b.created_at FROM sessions a, sessions b \
+             WHERE a.id = $1 AND b.id = $2",
+        )
+        .bind(first.session_id)
+        .bind(second.session_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert!(same, "the successor carries the sign-in time");
+
+        let replayed = refresh_session(&pool, &config, &first.refresh_token).await;
+        assert!(
+            matches!(replayed, Err(NoombatError::Forbidden)),
+            "{replayed:?}"
+        );
+        assert_eq!(
+            rows(&pool, alice).await,
+            (2, 1),
+            "a second use mints nothing"
+        );
+
+        set_limit(&pool, 1).await;
+        let past = refresh_session(&pool, &config, &second.refresh_token).await;
+        assert!(
+            matches!(past, Err(NoombatError::Forbidden)),
+            "past the limit, got {past:?}"
+        );
     }
 
     /// Sign-out ends every row of the sign-in, by token or by id, and

@@ -1,12 +1,13 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // SPDX-FileCopyrightText: 2026 Gabriel Henrique Lopes Gomes Alves Nunes
 
-//! A browser's session renews itself from its refresh cookie and ends at
-//! sign-out.
+//! A browser's session renews itself from its refresh cookie, ends at
+//! sign-out, and never outlives the instance's age limit.
 //!
 //! Nothing here sleeps on time passing. A browser that dropped its access
 //! cookie is one that does not send it; an expired access token is minted
-//! already expired; time passing is a backdated `expires_at`.
+//! already expired; time passing is a backdated `expires_at` or
+//! `created_at`.
 
 use axum::body::Body;
 use axum::http::{Request, Response, StatusCode, header};
@@ -255,6 +256,27 @@ async fn seconds_left(pool: &PgPool, session_id: Uuid) -> i64 {
     .fetch_one(pool)
     .await
     .expect("session readable")
+}
+
+async fn set_limit(pool: &PgPool, days: i32) {
+    sqlx::query("UPDATE instance_settings SET session_max_age_days = $1")
+        .bind(days)
+        .execute(pool)
+        .await
+        .expect("limit set");
+}
+
+/// Move the session's sign-in back `days`, keeping its expiry ahead.
+async fn signed_in_days_ago(pool: &PgPool, session_id: Uuid, days: i32) {
+    sqlx::query(
+        "UPDATE sessions SET created_at = now() - make_interval(days => $2), \
+                             expires_at = now() + interval '1 day' WHERE id = $1",
+    )
+    .bind(session_id)
+    .bind(days)
+    .execute(pool)
+    .await
+    .expect("session backdated");
 }
 
 /// Add a skill with the page's token, holding `cookies`: 201 when it went
@@ -944,6 +966,204 @@ async fn a_page_load_renewal_counts_as_activity_once_a_day(pool: PgPool) {
     set_at(2).await;
     navigate(&state, "/settings", &refresh(&tokens)).await;
     assert!(hours_ago().await > 1.9, "counted twice in a day");
+}
+
+// ..... The age limit .....
+
+/// With no limit, a session signed in long ago renews.
+#[ignore = "requires a database; run with --include-ignored"]
+#[sqlx::test(migrations = "../../migrations")]
+async fn with_no_limit_a_session_renews_at_any_age(pool: PgPool) {
+    let state = test_state(pool.clone());
+    let alice = person(&pool, "alice").await;
+    let tokens = sign_in(&pool, alice, "alice").await;
+    signed_in_days_ago(&pool, tokens.session_id, 400).await;
+    assert!(settings_shown(&state, &refresh(&tokens), "alice").await);
+}
+
+/// Past the limit a session renews nothing, though its expiry is ahead.
+#[ignore = "requires a database; run with --include-ignored"]
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_session_past_the_limit_does_not_renew(pool: PgPool) {
+    let state = test_state(pool.clone());
+    let alice = person(&pool, "alice").await;
+    let tokens = sign_in(&pool, alice, "alice").await;
+    set_limit(&pool, 7).await;
+    signed_in_days_ago(&pool, tokens.session_id, 8).await;
+    let response = navigate(&state, "/settings", &refresh(&tokens)).await;
+    assert!(set_cookies(&response).is_empty());
+    assert!(!shown_signed_in(&text(response).await, "alice"));
+}
+
+/// Past the limit an access token reads nothing at once, with no
+/// revocation having run; the API refresh refuses it too.
+#[ignore = "requires a database; run with --include-ignored"]
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_access_token_past_the_limit_reads_nothing(pool: PgPool) {
+    let state = test_state(pool.clone());
+    let alice = person(&pool, "alice").await;
+    let tokens = sign_in(&pool, alice, "alice").await;
+    set_limit(&pool, 7).await;
+    signed_in_days_ago(&pool, tokens.session_id, 8).await;
+    assert!(!settings_shown(&state, &access(&tokens), "alice").await);
+    assert_eq!(live_rows(&pool, alice).await, 1, "a revocation ran");
+    let refreshed =
+        noombat_identity::session::refresh_session(&pool, &session_config(), &tokens.refresh_token)
+            .await;
+    assert!(refreshed.is_err(), "the API refresh outlived the limit");
+}
+
+/// A renewal never slides the expiry past the limit, and the refresh
+/// cookie lasts only until then.
+#[ignore = "requires a database; run with --include-ignored"]
+#[sqlx::test(migrations = "../../migrations")]
+async fn renewal_never_slides_past_the_limit(pool: PgPool) {
+    let state = test_state(pool.clone());
+    let alice = person(&pool, "alice").await;
+    let tokens = sign_in(&pool, alice, "alice").await;
+    set_limit(&pool, 7).await;
+    signed_in_days_ago(&pool, tokens.session_id, 6).await;
+    let response = navigate(&state, "/settings", &refresh(&tokens)).await;
+    let set = set_cookies(&response);
+    let cookie = set_cookie(&set, "__Host-noombat_refresh").expect("renewed");
+    let max_age: i64 = cookie
+        .split("; ")
+        .find_map(|a| a.strip_prefix("Max-Age="))
+        .and_then(|v| v.parse().ok())
+        .expect("a lifetime");
+    assert!((86_300..=86_400).contains(&max_age), "{max_age}");
+    let left = seconds_left(&pool, tokens.session_id).await;
+    assert!((86_300..=86_400).contains(&left), "{left}");
+}
+
+/// A sign-in under a one-day limit gets a one-day refresh cookie.
+#[ignore = "requires a database; run with --include-ignored"]
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_sign_in_under_a_short_limit_gets_a_short_refresh_cookie(pool: PgPool) {
+    let state = test_state(pool.clone());
+    person(&pool, "alice").await;
+    set_limit(&pool, 1).await;
+    let body = serde_json::json!({ "username": "alice", "auth_key": KEY }).to_string();
+    let response = send(
+        &state,
+        "POST",
+        "/api/v1/auth/login",
+        &[("content-type", "application/json")],
+        Body::from(body),
+    )
+    .await;
+    let set = set_cookies(&response);
+    let cookie = set_cookie(&set, "__Host-noombat_refresh").expect("a refresh cookie");
+    let max_age: i64 = cookie
+        .split("; ")
+        .find_map(|a| a.strip_prefix("Max-Age="))
+        .and_then(|v| v.parse().ok())
+        .expect("a lifetime");
+    assert!((86_390..=86_400).contains(&max_age), "{max_age}");
+}
+
+/// An API refresh carries the sign-in time to its successor, so the limit
+/// still counts from the sign-in.
+#[ignore = "requires a database; run with --include-ignored"]
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_api_refresh_keeps_the_sign_in_time(pool: PgPool) {
+    let alice = person(&pool, "alice").await;
+    let tokens = sign_in(&pool, alice, "alice").await;
+    signed_in_days_ago(&pool, tokens.session_id, 6).await;
+    let next =
+        noombat_identity::session::refresh_session(&pool, &session_config(), &tokens.refresh_token)
+            .await
+            .expect("refreshed");
+    let (before, carried): (chrono::DateTime<chrono::Utc>, chrono::DateTime<chrono::Utc>) =
+        sqlx::query_as(
+            "SELECT (SELECT created_at FROM sessions WHERE id = $1), \
+                    (SELECT created_at FROM sessions WHERE id = $2)",
+        )
+        .bind(tokens.session_id)
+        .bind(next.session_id)
+        .fetch_one(&pool)
+        .await
+        .expect("rows readable");
+    assert_eq!(before, carried);
+    set_limit(&pool, 5).await;
+    assert!(
+        noombat_identity::session::refresh_session(&pool, &session_config(), &next.refresh_token)
+            .await
+            .is_err()
+    );
+}
+
+/// With no settings row there is no limit, not no sessions.
+#[ignore = "requires a database; run with --include-ignored"]
+#[sqlx::test(migrations = "../../migrations")]
+async fn with_no_settings_row_there_is_no_limit(pool: PgPool) {
+    let state = test_state(pool.clone());
+    let alice = person(&pool, "alice").await;
+    let tokens = sign_in(&pool, alice, "alice").await;
+    signed_in_days_ago(&pool, tokens.session_id, 400).await;
+    sqlx::query("DELETE FROM instance_settings")
+        .execute(&pool)
+        .await
+        .expect("settings removed");
+    assert!(settings_shown(&state, &refresh(&tokens), "alice").await);
+    assert!(settings_shown(&state, &access(&tokens), "alice").await);
+}
+
+/// An API refresh started while an administrator is changing the limit
+/// waits for the change and then reads it: the session the new limit ends
+/// is not rotated into a successor, so removing the limit later brings
+/// nothing back.
+#[ignore = "requires a database; run with --include-ignored"]
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_api_refresh_during_a_limit_change_reads_the_new_limit(pool: PgPool) {
+    let alice = person(&pool, "alice").await;
+    let tokens = sign_in(&pool, alice, "alice").await;
+    signed_in_days_ago(&pool, tokens.session_id, 10).await;
+
+    // The change as the settings form makes it, held open.
+    let mut change = pool.begin().await.expect("a transaction");
+    sqlx::query("SELECT session_max_age_days FROM instance_settings FOR UPDATE")
+        .execute(&mut *change)
+        .await
+        .expect("the settings row held");
+    let refreshing = tokio::spawn({
+        let (pool, token, config) = (pool.clone(), tokens.refresh_token.clone(), session_config());
+        async move { noombat_identity::session::refresh_session(&pool, &config, &token).await }
+    });
+    // Until the refresh queues behind the change, or has already finished.
+    for _ in 0..250 {
+        let queued: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM pg_stat_activity \
+             WHERE datname = current_database() AND wait_event_type = 'Lock'",
+        )
+        .fetch_one(&pool)
+        .await
+        .expect("activity readable");
+        if queued > 0 || refreshing.is_finished() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    sqlx::query("UPDATE instance_settings SET session_max_age_days = 7")
+        .execute(&mut *change)
+        .await
+        .expect("limit set");
+    sqlx::query(
+        "UPDATE sessions SET revoked_at = now() \
+         WHERE revoked_at IS NULL AND created_at + interval '7 days' <= now()",
+    )
+    .execute(&mut *change)
+    .await
+    .expect("over-age sessions revoked");
+    change.commit().await.expect("the change committed");
+
+    let refreshed = refreshing.await.expect("the refresh ran");
+    assert!(
+        matches!(refreshed, Err(noombat_core::error::NoombatError::Forbidden)),
+        "the refresh read the limit from before the change: {refreshed:?}"
+    );
+    set_limit(&pool, 0).await;
+    assert_eq!(live_rows(&pool, alice).await, 0, "a session came back");
 }
 
 // ..... The API's refresh from a browser holding a session .....
