@@ -26,12 +26,17 @@ use sqlx::PgPool;
 use tower::ServiceExt;
 use uuid::Uuid;
 
+#[path = "common/media.rs"]
+mod media;
+use media::MediaRoot;
+
 const DOMAIN: &str = "noombat.example";
 
 // ..... Harness .....
 
-fn test_state(pool: PgPool) -> AppState {
-    AppState {
+fn test_state(pool: PgPool) -> (AppState, MediaRoot) {
+    let media = MediaRoot::new("noombat-test-media");
+    let state = AppState {
         pool,
         domain: DOMAIN.to_owned(),
         public_port: 8443,
@@ -57,15 +62,14 @@ fn test_state(pool: PgPool) -> AppState {
         fed_rate_limit_window_secs: 60,
         cv_download_limit: 100_000,
         cv_download_window_secs: 60,
+        cv_template_dir: concat!(env!("CARGO_MANIFEST_DIR"), "/../../templates").into(),
         deletion_grace_days: 30,
         allow_unsigned_fetch: false,
         // A per-test directory: these tests never serve media, and a
         // shared path would let one test's objects outlive it.
-        media: noombat_api::media::MediaStore::local(
-            std::env::temp_dir().join(format!("noombat-test-media-{}", uuid::Uuid::new_v4())),
-        )
-        .expect("temp media root"),
-    }
+        media: media.store(),
+    };
+    (state, media)
 }
 
 async fn insert_actor(pool: &PgPool, username: &str) -> Uuid {
@@ -185,7 +189,8 @@ async fn anonymous_feed_serves_public_posts(pool: PgPool) {
     let author = insert_actor(&pool, "author").await;
     insert_post(&pool, author, "public", "<p>a public note</p>").await;
 
-    let body = feed_body(test_state(pool)).await;
+    let (state, _media) = test_state(pool);
+    let body = feed_body(state).await;
 
     assert!(
         body.contains("a public note"),
@@ -207,7 +212,8 @@ async fn anonymous_feed_omits_unlisted_posts(pool: PgPool) {
     // satisfy the assertion below by being empty.
     insert_post(&pool, author, "public", "<p>a public note</p>").await;
 
-    let body = feed_body(test_state(pool)).await;
+    let (state, _media) = test_state(pool);
+    let body = feed_body(state).await;
 
     assert!(
         body.contains("a public note"),
@@ -225,7 +231,7 @@ async fn anonymous_feed_omits_unlisted_posts(pool: PgPool) {
 #[ignore = "requires a database; run with --include-ignored"]
 #[sqlx::test(migrations = "../../migrations")]
 async fn the_page_asks_for_the_viewers_own_feed(pool: PgPool) {
-    let state = test_state(pool);
+    let (state, _media) = test_state(pool);
 
     // The query separator comes back escaped, and which form the
     // template engine picks is not the behaviour under test: a browser
@@ -257,7 +263,8 @@ async fn a_signed_in_viewer_sees_the_actors_they_follow(pool: PgPool) {
     insert_post(&pool, followed, "public", "<p>from someone followed</p>").await;
     insert_post(&pool, stranger, "public", "<p>from a stranger</p>").await;
 
-    let body = feed_body_at(test_state(pool), "/feed?page=1&user=viewer").await;
+    let (state, _media) = test_state(pool);
+    let body = feed_body_at(state, "/feed?page=1&user=viewer").await;
 
     assert!(
         body.contains("from someone followed"),
@@ -278,7 +285,8 @@ async fn a_viewer_who_follows_nobody_gets_the_public_timeline(pool: PgPool) {
     let stranger = insert_actor(&pool, "stranger").await;
     insert_post(&pool, stranger, "public", "<p>from a stranger</p>").await;
 
-    let body = feed_body_at(test_state(pool), "/feed?page=1&user=viewer").await;
+    let (state, _media) = test_state(pool);
+    let body = feed_body_at(state, "/feed?page=1&user=viewer").await;
 
     assert!(
         body.contains("from a stranger"),
@@ -304,7 +312,7 @@ async fn the_public_fallback_stops_after_the_first_page(pool: PgPool) {
         .await;
     }
 
-    let state = test_state(pool);
+    let (state, _media) = test_state(pool);
     let first = feed_body_at(state.clone(), "/feed?page=1&user=viewer").await;
     let second = feed_body_at(state, "/feed?page=2&user=viewer").await;
 
@@ -401,7 +409,7 @@ async fn a_followers_only_post_reaches_a_followers_home_feed(pool: PgPool) {
             .expect("hashtag linked");
     }
 
-    let state = test_state(pool);
+    let (state, _media) = test_state(pool);
     let stranger_feed = feed_body_as(state.clone(), stranger, "stranger").await;
     let impostor_feed = feed_body_naming(state.clone(), "follower", stranger, "stranger").await;
     let follower_feed = feed_body_as(state, follower, "follower").await;

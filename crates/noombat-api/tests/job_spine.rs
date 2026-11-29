@@ -59,6 +59,7 @@ fn state_on(pool: PgPool, domain: &str) -> AppState {
         fed_rate_limit_window_secs: 60,
         cv_download_limit: 100_000,
         cv_download_window_secs: 60,
+        cv_template_dir: concat!(env!("CARGO_MANIFEST_DIR"), "/../../templates").into(),
         media: noombat_api::media::MediaStore::local(std::env::temp_dir())
             .expect("a local media store over the temp dir"),
         deletion_grace_days: 30,

@@ -62,7 +62,7 @@ async fn apply(
             &state.pool,
             viewer.actor_id,
             &noombat_core::privacy::SectionVisibility::Private,
-            std::path::Path::new("templates"),
+            &state.cv_template_dir,
             "default",
             "apa",
         )

@@ -158,12 +158,11 @@ async fn download_cv(
     let viewer_id = viewer.as_ref().map(|p| p.actor_id);
     let effective_vis = resolve_cv_access(&state.pool, &actor, viewer_id).await?;
 
-    let template_dir = std::path::Path::new("templates");
     let pdf_bytes = noombat_identity::cv::generate_cv_pdf(
         &state.pool,
         actor.id,
         &effective_vis,
-        template_dir,
+        &state.cv_template_dir,
         &params.template,
         &params.citation_style,
     )
@@ -227,7 +226,8 @@ mod tests {
 
         sqlx::query(
             r#"INSERT INTO actors
-                   (id, actor_type, ap_id, username, domain, public_key_pem, is_local, actor_privacy)
+                   (id, actor_type, ap_id, username, domain, public_key_pem, is_local,
+                    actor_privacy)
                VALUES ($1, 'individual', $2, $3, 'noombat.example', 'PEM', TRUE, $4)"#,
         )
         .bind(id)

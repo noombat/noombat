@@ -28,10 +28,10 @@ use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use axum::response::Response;
 use meilisearch_sdk::client::Client;
-use meilisearch_sdk::tasks::Task;
 use noombat_api::build_router;
+use noombat_api::meilisearch::MeilisearchBackend;
 use noombat_api::rate_limit::FallbackRateLimiter;
-use noombat_api::search_sync::{IndexedPost, POSTS_FILTERABLE_ATTRIBUTES, post_document};
+use noombat_api::search_sync::{IndexedPost, post_document};
 use noombat_api::state::AppState;
 use noombat_core::actor::InstanceRole;
 use noombat_core::error::NoombatError;
@@ -82,6 +82,7 @@ fn test_state(pool: PgPool) -> AppState {
         fed_rate_limit_window_secs: 60,
         cv_download_limit: 100_000,
         cv_download_window_secs: 60,
+        cv_template_dir: concat!(env!("CARGO_MANIFEST_DIR"), "/../../templates").into(),
         media: noombat_api::media::MediaStore::local(std::env::temp_dir())
             .expect("a local media store over the temp dir"),
         deletion_grace_days: 30,
@@ -976,95 +977,19 @@ async fn insert_follow(pool: &PgPool, follower: Uuid, followed: Uuid) {
         .expect("follow fixture");
 }
 
-/// Meilisearch behind the trait the application searches through. Each
-/// write waits until the server has applied it.
-struct Meilisearch {
-    client: Client,
-}
-
-fn search_error(error: meilisearch_sdk::errors::Error) -> NoombatError {
-    NoombatError::Internal(format!("meilisearch: {error}"))
-}
-
-/// A finished Meilisearch task, as the trait reports an error.
-fn applied(outcome: Result<Task, meilisearch_sdk::errors::Error>) -> Result<(), NoombatError> {
-    match outcome {
-        Ok(Task::Succeeded { .. }) => Ok(()),
-        other => Err(NoombatError::Internal(format!(
-            "meilisearch task: {other:?}"
-        ))),
-    }
-}
-
-#[async_trait::async_trait]
-impl SearchBackend for Meilisearch {
-    async fn upsert(&self, index: &str, _id: &str, document: Value) -> Result<(), NoombatError> {
-        let task = self
-            .client
-            .index(index)
-            .add_or_replace(&[document], Some("id"))
-            .await
-            .map_err(search_error)?;
-        applied(task.wait_for_completion(&self.client, None, None).await)
-    }
-
-    async fn delete(&self, index: &str, id: &str) -> Result<(), NoombatError> {
-        let task = self
-            .client
-            .index(index)
-            .delete_document(id)
-            .await
-            .map_err(search_error)?;
-        applied(task.wait_for_completion(&self.client, None, None).await)
-    }
-
-    async fn search(
-        &self,
-        index: &str,
-        query: &str,
-        filters: Option<&str>,
-        limit: usize,
-        offset: usize,
-    ) -> Result<Vec<Value>, NoombatError> {
-        let index = self.client.index(index);
-        let mut search = index.search();
-        search.with_query(query);
-        search.with_limit(limit);
-        search.with_offset(offset);
-        if let Some(filter) = filters {
-            search.with_filter(filter);
-        }
-        let results = search.execute::<Value>().await.map_err(search_error)?;
-        Ok(results.hits.into_iter().map(|hit| hit.result).collect())
-    }
-}
-
-/// The Meilisearch at `MEILI_URL`, as the application's search backend.
+/// The server's Meilisearch backend at `MEILI_URL`, with the indices it
+/// sets up at startup.
 async fn meilisearch() -> Arc<dyn SearchBackend> {
     let url = std::env::var("MEILI_URL")
         .expect("this test needs a Meilisearch at MEILI_URL, as the integration job provides");
-    let client = Client::new(url, std::env::var("MEILI_KEY").ok()).expect("a Meilisearch client");
-    // An index already there fails this task, harmlessly.
-    let _ = client
-        .create_index("posts", Some("id"))
+    let key = std::env::var("MEILI_KEY").ok();
+    let backend =
+        MeilisearchBackend::new(&url, key.as_deref()).expect("a Meilisearch search backend");
+    backend
+        .ensure_indices()
         .await
-        .expect("Meilisearch takes the request for the posts index")
-        .wait_for_completion(&client, None, None)
-        .await;
-    // The server's filterable attributes, which a new Meilisearch lacks: the
-    // search route filters on `is_local` and `search_finds` on `actor_id`.
-    let outcome = client
-        .index("posts")
-        .set_filterable_attributes(POSTS_FILTERABLE_ATTRIBUTES)
-        .await
-        .expect("Meilisearch takes the posts index's settings")
-        .wait_for_completion(&client, None, None)
-        .await;
-    assert!(
-        matches!(outcome, Ok(Task::Succeeded { .. })),
-        "the posts index must be set up: {outcome:?}"
-    );
-    Arc::new(Meilisearch { client })
+        .expect("the indices the server searches are set up");
+    Arc::new(backend)
 }
 
 /// Index the note `post` that `insert_post` stored, as publishing does.

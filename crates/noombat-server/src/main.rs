@@ -7,7 +7,6 @@
 //! Loads configuration, runs migrations, spawns the delivery-queue worker,
 //! and starts the Axum HTTP listener.
 
-mod meilisearch;
 mod secret;
 
 use std::net::SocketAddr;
@@ -174,6 +173,10 @@ struct Config {
     /// CV download rate limit window in seconds (default 3600).
     #[serde(default = "default_cv_download_window")]
     cv_download_window_secs: i64,
+    /// Folder of the Typst CV templates (default `templates`, read from
+    /// the working directory, which is where the image puts them).
+    #[serde(default = "default_cv_template_dir")]
+    cv_template_dir: String,
     /// Typst compilations allowed to run at once (default 4). Compiling
     /// is CPU-bound, so this is really "cores you are willing to give
     /// to CV generation".
@@ -278,6 +281,9 @@ fn default_cv_download_limit() -> u32 {
 }
 fn default_cv_download_window() -> i64 {
     3600
+}
+fn default_cv_template_dir() -> String {
+    "templates".to_owned()
 }
 fn default_typst_concurrency() -> usize {
     4
@@ -638,7 +644,7 @@ async fn main() -> anyhow::Result<()> {
     // Meilisearch search backend (optional).
     let search: Option<Arc<dyn noombat_core::extension::SearchBackend>> =
         if let Some(ref meili_url) = config.meili_url {
-            match meilisearch::MeilisearchBackend::new(
+            match noombat_api::meilisearch::MeilisearchBackend::new(
                 meili_url,
                 config.meili_key.as_ref().map(Secret::expose),
             ) {
@@ -942,6 +948,7 @@ async fn main() -> anyhow::Result<()> {
         deletion_grace_days: config.deletion_grace_days,
         cv_download_limit: config.cv_download_limit as i64,
         cv_download_window_secs: config.cv_download_window_secs,
+        cv_template_dir: config.cv_template_dir.clone().into(),
         allow_unsigned_fetch: config.allow_unsigned_fetch,
         media: media_store,
     };
@@ -1674,6 +1681,34 @@ mod tests {
         // work while only one reaches the wire.
         assert!(parse_relay_policy(Some("VerifyOrFetch")).is_err());
         assert!(parse_relay_policy(Some("Verify")).is_err());
+    }
+
+    /// The template folder a configuration naming none gets is read from
+    /// the working directory, so the image must copy the templates there.
+    #[test]
+    fn the_default_cv_template_folder_is_where_the_image_puts_the_templates() {
+        let configured = config_with_jwt_secret("").cv_template_dir;
+        let dockerfile = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../Dockerfile");
+        let dockerfile = std::fs::read_to_string(dockerfile).expect("the Dockerfile");
+        let image = &dockerfile[dockerfile.rfind("\nFROM ").expect("an image stage")..];
+        let workdir = image
+            .lines()
+            .rev()
+            .find_map(|line| line.strip_prefix("WORKDIR "))
+            .expect("the image's working directory");
+        let folder = Path::new(workdir).join(&configured);
+        let copied = image.lines().any(|line| {
+            let words: Vec<&str> = line.split_whitespace().collect();
+            words.first() == Some(&"COPY")
+                && words.len() >= 3
+                && words[words.len() - 2].ends_with("/templates")
+                && Path::new(words[words.len() - 1]) == folder
+        });
+        assert!(
+            copied,
+            "the image copies no templates to {}, where the default {configured:?} reads",
+            folder.display()
+        );
     }
 
     fn migrations_dir() -> PathBuf {

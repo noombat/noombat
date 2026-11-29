@@ -173,6 +173,12 @@ Environment variables take precedence.
 | `open_registrations` | `NOOMBAT_OPEN_REGISTRATIONS` | Enable open registration (default `true`).                                 |
 | `redis_url`          | `NOOMBAT_REDIS_URL`          | Redis connection URL (rate-limit counters shared across server processes). |
 
+### CVs
+
+| Key               | Env Var                   | Description                                                                                                                                                                           |
+|-------------------|---------------------------|---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| `cv_template_dir` | `NOOMBAT_CV_TEMPLATE_DIR` | Folder of the Typst CV templates, for CV downloads and the CV sent with a job application (default `templates`, read from the server's working directory, where the image puts them). |
+
 ### ORCID integration
 
 | Key                   | Env Var                       | Description                                                                   |

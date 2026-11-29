@@ -194,6 +194,19 @@ impl ChatmailAdminClient {
         })
     }
 
+    /// A client for a stand-in sidecar at `base_url`, which may be plain
+    /// HTTP, as no real sidecar is. Only for tests: [`Self::new`] is what
+    /// the server calls, and this exists only with the `test-support`
+    /// feature.
+    #[cfg(feature = "test-support")]
+    pub fn for_a_stand_in(base_url: &str, secret: &str) -> Self {
+        Self {
+            base_url: base_url.trim_end_matches('/').to_owned(),
+            secret: secret.to_owned(),
+            http: client_trusting_the_relay(),
+        }
+    }
+
     /// `POST /admin/v1/accounts/{address}/rotate-password`
     ///
     /// Rotates the Chatmail password for the given address. Returns

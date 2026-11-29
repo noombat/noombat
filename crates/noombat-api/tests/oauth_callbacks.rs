@@ -34,6 +34,10 @@ use std::time::{Duration, Instant};
 use tower::ServiceExt;
 use uuid::Uuid;
 
+#[path = "common/media.rs"]
+mod media;
+use media::MediaRoot;
+
 const DOMAIN: &str = "noombat.example";
 const JWT_SECRET: &str = "test-secret-that-is-at-least-32-bytes-long";
 /// The iD the stand-in ORCID authenticates every code as.
@@ -74,9 +78,10 @@ async fn stand_in_orcid() -> String {
     format!("http://{addr}")
 }
 
-async fn test_state(pool: PgPool) -> AppState {
+async fn test_state(pool: PgPool) -> (AppState, MediaRoot) {
+    let media = MediaRoot::new("noombat-test-media");
     let orcid = stand_in_orcid().await;
-    AppState {
+    let state = AppState {
         pool,
         domain: DOMAIN.to_owned(),
         public_port: 8443,
@@ -112,13 +117,12 @@ async fn test_state(pool: PgPool) -> AppState {
         fed_rate_limit_window_secs: 60,
         cv_download_limit: 100_000,
         cv_download_window_secs: 60,
+        cv_template_dir: concat!(env!("CARGO_MANIFEST_DIR"), "/../../templates").into(),
         deletion_grace_days: 30,
         allow_unsigned_fetch: false,
-        media: noombat_api::media::MediaStore::local(
-            std::env::temp_dir().join(format!("noombat-test-media-{}", Uuid::new_v4())),
-        )
-        .expect("temp media root"),
-    }
+        media: media.store(),
+    };
+    (state, media)
 }
 
 async fn account(pool: &PgPool, username: &str, status: &str) -> Uuid {
@@ -407,7 +411,7 @@ async fn active_local_accounts(pool: &PgPool) -> i64 {
 #[ignore = "requires a database; run with --include-ignored"]
 #[sqlx::test(migrations = "../../migrations")]
 async fn a_sign_in_starts_only_from_this_instances_pages(pool: PgPool) {
-    let app = test_state(pool.clone()).await;
+    let (app, _media) = test_state(pool.clone()).await;
     for (uri, body) in [
         ("/api/v1/auth/orcid", ""),
         ("/api/v1/auth/mastodon", "handle=mallory%40evil.invalid"),
@@ -440,7 +444,7 @@ async fn a_sign_in_starts_only_from_this_instances_pages(pool: PgPool) {
 #[ignore = "requires a database; run with --include-ignored"]
 #[sqlx::test(migrations = "../../migrations")]
 async fn the_sign_in_page_starts_each_sign_in_with_a_post(pool: PgPool) {
-    let app = test_state(pool.clone()).await;
+    let (app, _media) = test_state(pool.clone()).await;
     let page = text(get(&app, "/auth/login", "").await).await;
     for action in ["/api/v1/auth/mastodon", "/api/v1/auth/orcid"] {
         assert!(
@@ -456,7 +460,7 @@ async fn the_sign_in_page_starts_each_sign_in_with_a_post(pool: PgPool) {
 #[ignore = "requires a database; run with --include-ignored"]
 #[sqlx::test(migrations = "../../migrations")]
 async fn a_start_answers_with_a_page_that_moves_on(pool: PgPool) {
-    let app = test_state(pool.clone()).await;
+    let (app, _media) = test_state(pool.clone()).await;
     let response = post_start(&app, "/api/v1/auth/orcid", "", "same-origin", "").await;
     assert_eq!(
         response
@@ -478,7 +482,7 @@ async fn a_start_answers_with_a_page_that_moves_on(pool: PgPool) {
 #[ignore = "requires a database; run with --include-ignored"]
 #[sqlx::test(migrations = "../../migrations")]
 async fn a_start_saying_nothing_of_its_origin_is_refused(pool: PgPool) {
-    let app = test_state(pool.clone()).await;
+    let (app, _media) = test_state(pool.clone()).await;
     for uri in ["/api/v1/auth/orcid", "/api/v1/auth/mastodon"] {
         let response = build_router(app.clone())
             .oneshot(
@@ -507,7 +511,7 @@ async fn a_browser_holding_a_suspended_session_can_start_a_sign_in(pool: PgPool)
         .execute(&pool)
         .await
         .expect("suspended after signing in");
-    let app = test_state(pool.clone()).await;
+    let (app, _media) = test_state(pool.clone()).await;
     let response = post_start(&app, "/api/v1/auth/orcid", "", "same-origin", &session).await;
     assert_eq!(response.status(), StatusCode::OK);
 }
@@ -517,7 +521,7 @@ async fn a_browser_holding_a_suspended_session_can_start_a_sign_in(pool: PgPool)
 #[ignore = "requires a database; run with --include-ignored"]
 #[sqlx::test(migrations = "../../migrations")]
 async fn a_callback_with_no_cookie_and_no_state_is_refused(pool: PgPool) {
-    let app = test_state(pool.clone()).await;
+    let (app, _media) = test_state(pool.clone()).await;
     let response = get(
         &app,
         "/api/v1/auth/orcid/callback?code=stand-in-code&state=",
@@ -535,7 +539,7 @@ async fn a_callback_with_no_cookie_and_no_state_is_refused(pool: PgPool) {
 #[sqlx::test(migrations = "../../migrations")]
 async fn the_browser_that_starts_an_orcid_sign_in_finishes_it(pool: PgPool) {
     let alice = linked_account(&pool, "alice", "active").await;
-    let app = test_state(pool.clone()).await;
+    let (app, _media) = test_state(pool.clone()).await;
 
     let (state_token, cookies) = start(&app, "/api/v1/auth/orcid", "").await;
     let response = finish(&app, &state_token, &cookies).await;
@@ -572,7 +576,7 @@ async fn the_browser_that_starts_an_orcid_sign_in_finishes_it(pool: PgPool) {
 async fn the_browser_that_starts_an_orcid_link_finishes_it(pool: PgPool) {
     let alice = account(&pool, "alice", "active").await;
     let session = signed_in_as(&pool, alice, "alice").await;
-    let app = test_state(pool.clone()).await;
+    let (app, _media) = test_state(pool.clone()).await;
 
     let (state_token, cookies) = start_link(&app, "/api/v1/auth/orcid/link", &session).await;
     let response = finish(&app, &state_token, &cookies).await;
@@ -607,7 +611,7 @@ async fn the_browser_that_starts_an_orcid_link_finishes_it(pool: PgPool) {
 async fn a_link_finished_after_a_suspension_links_nothing(pool: PgPool) {
     let alice = account(&pool, "alice", "active").await;
     let session = signed_in_as(&pool, alice, "alice").await;
-    let app = test_state(pool.clone()).await;
+    let (app, _media) = test_state(pool.clone()).await;
     let (state_token, cookies) = start_link(&app, "/api/v1/auth/orcid/link", &session).await;
     sqlx::query("UPDATE actors SET actor_status = 'suspended' WHERE id = $1")
         .bind(alice)
@@ -654,7 +658,7 @@ async fn linking_an_orcid_id_pushes_it_to_followers(pool: PgPool) {
         .expect("sent");
 
     let session = signed_in_as(&pool, alice, "alice").await;
-    let app = test_state(pool.clone()).await;
+    let (app, _media) = test_state(pool.clone()).await;
     let (state_token, cookies) = start_link(&app, "/api/v1/auth/orcid/link", &session).await;
     finish(&app, &state_token, &cookies).await;
 
@@ -681,7 +685,7 @@ async fn an_orcid_sign_in_finished_in_another_browser_is_refused(pool: PgPool) {
     // address, code and state included, to a browser holding none of her
     // cookies.
     let mallory = linked_account(&pool, "mallory", "active").await;
-    let app = test_state(pool.clone()).await;
+    let (app, _media) = test_state(pool.clone()).await;
     let (state_token, _mallorys_cookies) = start(&app, "/api/v1/auth/orcid", "").await;
 
     let response = finish(&app, &state_token, "").await;
@@ -714,7 +718,7 @@ async fn an_orcid_sign_in_finished_with_another_flows_cookies_is_refused(pool: P
     // The victim's browser starts its own sign-in first, so it holds whatever
     // cookies a flow sets: only a check that they match this state refuses it.
     let mallory = linked_account(&pool, "mallory", "active").await;
-    let app = test_state(pool.clone()).await;
+    let (app, _media) = test_state(pool.clone()).await;
     let (state_token, _mallorys_cookies) = start(&app, "/api/v1/auth/orcid", "").await;
     let (_victims_state, victims_cookies) = start(&app, "/api/v1/auth/orcid", "").await;
 
@@ -741,7 +745,7 @@ async fn an_orcid_link_finished_in_another_browser_links_nothing(pool: PgPool) {
     // Mallory's cookies.
     let mallory = account(&pool, "mallory", "active").await;
     let session = signed_in_as(&pool, mallory, "mallory").await;
-    let app = test_state(pool.clone()).await;
+    let (app, _media) = test_state(pool.clone()).await;
     let (state_token, _mallorys_cookies) =
         start_link(&app, "/api/v1/auth/orcid/link", &session).await;
     let sessions_before = sessions_of(&pool, mallory).await;
@@ -775,7 +779,7 @@ async fn an_orcid_link_finished_with_another_flows_cookies_links_nothing(pool: P
     let victim = account(&pool, "victim", "active").await;
     let mallorys_session = signed_in_as(&pool, mallory, "mallory").await;
     let victims_session = signed_in_as(&pool, victim, "victim").await;
-    let app = test_state(pool.clone()).await;
+    let (app, _media) = test_state(pool.clone()).await;
     let (state_token, _mallorys_cookies) =
         start_link(&app, "/api/v1/auth/orcid/link", &mallorys_session).await;
     let (_victims_state, victims_cookies) =
@@ -801,7 +805,7 @@ async fn an_orcid_link_finished_with_another_flows_cookies_links_nothing(pool: P
 #[ignore = "requires a database; run with --include-ignored"]
 async fn a_suspended_account_is_refused_at_the_orcid_callback(pool: PgPool) {
     let suspended = linked_account(&pool, "suspended_user", "suspended").await;
-    let app = test_state(pool.clone()).await;
+    let (app, _media) = test_state(pool.clone()).await;
     let (state_token, cookies) = start(&app, "/api/v1/auth/orcid", "").await;
 
     let response = finish(&app, &state_token, &cookies).await;
@@ -823,7 +827,7 @@ async fn a_pending_account_is_refused_at_the_orcid_callback(pool: PgPool) {
     // A check that refuses only suspended accounts would let an account still
     // awaiting approval in.
     let pending = linked_account(&pool, "pending_user", "pending").await;
-    let app = test_state(pool.clone()).await;
+    let (app, _media) = test_state(pool.clone()).await;
     let (state_token, cookies) = start(&app, "/api/v1/auth/orcid", "").await;
 
     let response = finish(&app, &state_token, &cookies).await;
@@ -840,7 +844,7 @@ async fn a_pending_account_is_refused_at_the_orcid_callback(pool: PgPool) {
 #[sqlx::test(migrations = "../../migrations")]
 async fn a_silenced_account_still_signs_in_at_the_orcid_callback(pool: PgPool) {
     let silenced = linked_account(&pool, "silenced_user", "silenced").await;
-    let app = test_state(pool.clone()).await;
+    let (app, _media) = test_state(pool.clone()).await;
     let (state_token, cookies) = start(&app, "/api/v1/auth/orcid", "").await;
 
     let response = finish(&app, &state_token, &cookies).await;
@@ -866,7 +870,7 @@ async fn a_totp_enrolled_account_is_not_signed_in_without_a_code(pool: PgPool) {
         .execute(&pool)
         .await
         .expect("TOTP confirmed");
-    let app = test_state(pool.clone()).await;
+    let (app, _media) = test_state(pool.clone()).await;
     let (state_token, cookies) = start(&app, "/api/v1/auth/orcid", "").await;
 
     let response = finish(&app, &state_token, &cookies).await;
@@ -889,7 +893,7 @@ async fn a_totp_enrolled_account_is_not_signed_in_without_a_code(pool: PgPool) {
 #[sqlx::test(migrations = "../../migrations")]
 async fn an_orcid_sign_up_on_an_open_instance_creates_an_active_account(pool: PgPool) {
     set_registration_mode(&pool, "open").await;
-    let app = test_state(pool.clone()).await;
+    let (app, _media) = test_state(pool.clone()).await;
     let (state_token, cookies) = start(&app, "/api/v1/auth/orcid", "").await;
 
     let response = finish(&app, &state_token, &cookies).await;
@@ -919,7 +923,7 @@ async fn an_orcid_sign_up_on_an_open_instance_creates_an_active_account(pool: Pg
 )]
 async fn an_orcid_sign_up_in_approval_mode_admits_no_one(pool: PgPool) {
     set_registration_mode(&pool, "approval").await;
-    let app = test_state(pool.clone()).await;
+    let (app, _media) = test_state(pool.clone()).await;
     let (state_token, cookies) = start(&app, "/api/v1/auth/orcid", "").await;
 
     let response = finish(&app, &state_token, &cookies).await;
@@ -940,7 +944,7 @@ async fn an_orcid_sign_up_in_approval_mode_admits_no_one(pool: PgPool) {
 #[should_panic(expected = "known defect: an ORCID sign-up in closed mode creates an account")]
 async fn an_orcid_sign_up_in_closed_mode_creates_nothing(pool: PgPool) {
     set_registration_mode(&pool, "closed").await;
-    let app = test_state(pool.clone()).await;
+    let (app, _media) = test_state(pool.clone()).await;
     let (state_token, cookies) = start(&app, "/api/v1/auth/orcid", "").await;
 
     let response = finish(&app, &state_token, &cookies).await;
@@ -959,9 +963,10 @@ async fn an_orcid_sign_up_in_closed_mode_creates_nothing(pool: PgPool) {
 #[sqlx::test(migrations = "../../migrations")]
 async fn the_configuration_flag_still_closes_orcid_sign_up(pool: PgPool) {
     set_registration_mode(&pool, "open").await;
+    let (state, _media) = test_state(pool.clone()).await;
     let app = AppState {
         open_registrations: false,
-        ..test_state(pool.clone()).await
+        ..state
     };
     let (state_token, cookies) = start(&app, "/api/v1/auth/orcid", "").await;
 
@@ -983,7 +988,7 @@ async fn a_mastodon_callback_from_another_browser_spends_nothing(pool: PgPool) {
     .execute(&pool)
     .await
     .expect("flow fixture");
-    let app = test_state(pool.clone()).await;
+    let (app, _media) = test_state(pool.clone()).await;
 
     let response = get(
         &app,
@@ -1013,7 +1018,7 @@ async fn a_mastodon_callback_in_its_own_browser_spends_its_flow(pool: PgPool) {
     .execute(&pool)
     .await
     .expect("flow fixture");
-    let app = test_state(pool.clone()).await;
+    let (app, _media) = test_state(pool.clone()).await;
 
     let response = get(
         &app,
@@ -1041,7 +1046,7 @@ async fn a_mastodon_callback_in_its_own_browser_spends_its_flow(pool: PgPool) {
 async fn a_closed_instance_still_signs_in_a_linked_orcid_account(pool: PgPool) {
     set_registration_mode(&pool, "closed").await;
     let alice = linked_account(&pool, "alice", "active").await;
-    let app = test_state(pool.clone()).await;
+    let (app, _media) = test_state(pool.clone()).await;
     let (state_token, cookies) = start(&app, "/api/v1/auth/orcid", "").await;
 
     let response = finish(&app, &state_token, &cookies).await;
@@ -1060,14 +1065,16 @@ async fn a_closed_instance_still_signs_in_a_linked_orcid_account(pool: PgPool) {
 const SHORT_TTL_SECS: i64 = 5;
 
 /// An instance whose access tokens last [`SHORT_TTL_SECS`].
-async fn short_lived(pool: PgPool) -> AppState {
-    AppState {
+async fn short_lived(pool: PgPool) -> (AppState, MediaRoot) {
+    let (state, media) = test_state(pool).await;
+    let state = AppState {
         session_config: Some(SessionConfig {
             access_ttl_secs: SHORT_TTL_SECS,
             ..session_config()
         }),
-        ..test_state(pool).await
-    }
+        ..state
+    };
+    (state, media)
 }
 
 /// Wait until the server refuses an access token a [`short_lived`] instance
@@ -1196,7 +1203,7 @@ async fn a_password_sign_in_outlasts_its_access_token(pool: PgPool) {
         .execute(&pool)
         .await
         .expect("password fixture");
-    let app = short_lived(pool.clone()).await;
+    let (app, _media) = short_lived(pool.clone()).await;
     let mut browser = Browser::default();
 
     let response = sign_in_by_password(&app, "member", &key).await;
@@ -1224,7 +1231,7 @@ async fn a_password_sign_in_outlasts_its_access_token(pool: PgPool) {
 #[ignore = "requires a database; run with --include-ignored"]
 async fn an_orcid_sign_in_outlasts_its_access_token(pool: PgPool) {
     linked_account(&pool, "alice", "active").await;
-    let app = short_lived(pool.clone()).await;
+    let (app, _media) = short_lived(pool.clone()).await;
 
     let (state_token, cookies) = start(&app, "/api/v1/auth/orcid", "").await;
     let mut browser = Browser::holding(&cookies);
@@ -1276,7 +1283,7 @@ fn current_code(secret_base32: &str) -> String {
 #[sqlx::test(migrations = "../../migrations")]
 async fn an_orcid_sign_in_with_two_factor_finishes_at_the_code_page(pool: PgPool) {
     let (alice, secret) = two_factor_account(&pool, "alice", "active").await;
-    let app = test_state(pool.clone()).await;
+    let (app, _media) = test_state(pool.clone()).await;
     let (state_token, cookies) = start(&app, "/api/v1/auth/orcid", "").await;
 
     let response = finish(&app, &state_token, &cookies).await;
@@ -1333,7 +1340,7 @@ async fn an_orcid_sign_in_with_two_factor_finishes_at_the_code_page(pool: PgPool
 #[sqlx::test(migrations = "../../migrations")]
 async fn a_suspended_two_factor_account_is_refused_before_the_code_step(pool: PgPool) {
     let (alice, _) = two_factor_account(&pool, "alice", "suspended").await;
-    let app = test_state(pool.clone()).await;
+    let (app, _media) = test_state(pool.clone()).await;
     let (state_token, cookies) = start(&app, "/api/v1/auth/orcid", "").await;
     let response = finish(&app, &state_token, &cookies).await;
     assert!(!sets(&response, "__Host-noombat_pending"));
@@ -1350,7 +1357,7 @@ async fn the_callback_refuses_when_two_factor_cannot_be_read(pool: PgPool) {
     let alice = linked_account(&pool, "alice", "active").await;
     let mallory = account(&pool, "mallory", "active").await;
     let held = signed_in_as(&pool, mallory, "mallory").await;
-    let app = test_state(pool.clone()).await;
+    let (app, _media) = test_state(pool.clone()).await;
     let (state_token, cookies) = start(&app, "/api/v1/auth/orcid", &held).await;
     sqlx::query("ALTER TABLE totp_secrets RENAME TO gone")
         .execute(&pool)
@@ -1389,7 +1396,7 @@ async fn a_two_factor_account_links_without_a_code(pool: PgPool) {
         .execute(&pool)
         .await
         .expect("TOTP confirmed");
-    let app = test_state(pool.clone()).await;
+    let (app, _media) = test_state(pool.clone()).await;
     let (state_token, cookies) = start_link(&app, "/api/v1/auth/orcid/link", &session).await;
     let response = finish(&app, &state_token, &cookies).await;
     assert_eq!(location(&response), Some("/settings/account"));
@@ -1403,7 +1410,7 @@ async fn a_two_factor_account_links_without_a_code(pool: PgPool) {
 async fn a_link_finished_after_sign_out_links_nothing(pool: PgPool) {
     let alice = account(&pool, "alice", "active").await;
     let session = signed_in_as(&pool, alice, "alice").await;
-    let app = test_state(pool.clone()).await;
+    let (app, _media) = test_state(pool.clone()).await;
     let (state_token, cookies) = start_link(&app, "/api/v1/auth/orcid/link", &session).await;
     sqlx::query("UPDATE sessions SET revoked_at = now() WHERE actor_id = $1")
         .bind(alice)
@@ -1423,7 +1430,7 @@ async fn a_link_finished_after_sign_out_links_nothing(pool: PgPool) {
 async fn a_link_finished_without_the_accounts_session_links_nothing(pool: PgPool) {
     let alice = account(&pool, "alice", "active").await;
     let session = signed_in_as(&pool, alice, "alice").await;
-    let app = test_state(pool.clone()).await;
+    let (app, _media) = test_state(pool.clone()).await;
     let (state_token, cookies) = start_link(&app, "/api/v1/auth/orcid/link", &session).await;
     let flow_only: String = cookies
         .split("; ")
@@ -1451,7 +1458,7 @@ async fn a_callback_in_a_browser_holding_another_session_ends_it(pool: PgPool) {
     )
     .await
     .expect("mallory signed in");
-    let app = test_state(pool.clone()).await;
+    let (app, _media) = test_state(pool.clone()).await;
     let holding = format!(
         "__Host-noombat_session={}; __Host-noombat_refresh={}",
         held.access_token, held.refresh_token
@@ -1496,7 +1503,7 @@ async fn a_password_account_without_two_factor_needs_its_password_to_start_a_lin
         .await
         .expect("password fixture");
     let session = signed_in_as(&pool, alice, "alice").await;
-    let app = test_state(pool.clone()).await;
+    let (app, _media) = test_state(pool.clone()).await;
     let uri = "/api/v1/auth/orcid/link";
     // The page's form, refused, goes back to the page, which says why.
     let sent_back = |response: Response| {

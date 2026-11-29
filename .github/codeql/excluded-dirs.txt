@@ -7,6 +7,7 @@
 # commit as the pattern that caused it.
 
 crates/noombat-api/tests
+crates/noombat-api/tests/common
 crates/noombat-federation/tests
 crates/noombat-identity/tests
 crates/noombat-server/tests

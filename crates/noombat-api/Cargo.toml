@@ -46,15 +46,17 @@ subtle = { workspace = true }
 
 image = { workspace = true }
 blurhash = { workspace = true }
+# The search backend the server runs. The tests also read Meilisearch
+# directly, because an upsert returns once its task is enqueued, not once
+# it succeeds.
+meilisearch-sdk = { workspace = true }
 
 [dev-dependencies]
+# Points the relay's admin client at a stand-in sidecar over plain HTTP.
+noombat-chat = { workspace = true, features = ["test-support"] }
 tempfile = { workspace = true }
 # Generates the codes an authenticator app would show.
 totp-rs = { workspace = true }
 # `ServiceExt::oneshot` drives the assembled Router in integration
 # tests without binding a socket.
 tower = { version = "0.5", features = ["util"] }
-# Asserting that Meilisearch accepts the documents we generate, which
-# cannot be observed from inside the process: upsert returns once the
-# task is enqueued, not once it succeeds.
-meilisearch-sdk = { workspace = true }

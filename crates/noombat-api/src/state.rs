@@ -85,6 +85,10 @@ pub struct AppState {
     pub cv_download_limit: i64,
     /// Window for [`Self::cv_download_limit`], in seconds.
     pub cv_download_window_secs: i64,
+    /// The folder of Typst CV templates, for CV downloads and the CV a job
+    /// application carries. A relative path is read from the server's
+    /// working directory.
+    pub cv_template_dir: std::path::PathBuf,
     /// Days between a deletion request and the erasure that completes
     /// it. Quoted to the user by the deletion API and acted on by the
     /// erasure worker, from this one value.

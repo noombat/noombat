@@ -3,11 +3,12 @@
 //! Meilisearch implementation of the [`SearchBackend`] trait.
 
 use meilisearch_sdk::client::Client;
-use noombat_api::search_sync::POSTS_FILTERABLE_ATTRIBUTES;
 use noombat_core::error::{NoombatError, Result};
 use noombat_core::extension::SearchBackend;
 use serde_json::Value;
 use tracing::debug;
+
+use crate::search_sync::POSTS_FILTERABLE_ATTRIBUTES;
 
 /// Concrete [`SearchBackend`] backed by a Meilisearch instance.
 pub struct MeilisearchBackend {

@@ -41,6 +41,10 @@ use sqlx::PgPool;
 use tower::ServiceExt;
 use uuid::Uuid;
 
+#[path = "common/media.rs"]
+mod media;
+use media::MediaRoot;
+
 const DOMAIN: &str = "noombat.example";
 const USERNAME: &str = "alice";
 const JWT_SECRET: &str = "test-secret-that-is-at-least-32-bytes-long";
@@ -99,8 +103,9 @@ fn session_config() -> SessionConfig {
     }
 }
 
-fn test_state(pool: PgPool, search: Arc<dyn SearchBackend>) -> AppState {
-    AppState {
+fn test_state(pool: PgPool, search: Arc<dyn SearchBackend>) -> (AppState, MediaRoot) {
+    let media = MediaRoot::new("noombat-test-media");
+    let state = AppState {
         pool,
         domain: DOMAIN.to_owned(),
         public_port: 8443,
@@ -126,15 +131,14 @@ fn test_state(pool: PgPool, search: Arc<dyn SearchBackend>) -> AppState {
         fed_rate_limit_window_secs: 60,
         cv_download_limit: 100_000,
         cv_download_window_secs: 60,
+        cv_template_dir: concat!(env!("CARGO_MANIFEST_DIR"), "/../../templates").into(),
         deletion_grace_days: 30,
         allow_unsigned_fetch: false,
         // A per-test directory: these tests never serve media, and a
         // shared path would let one test's objects outlive it.
-        media: noombat_api::media::MediaStore::local(
-            std::env::temp_dir().join(format!("noombat-test-media-{}", uuid::Uuid::new_v4())),
-        )
-        .expect("temp media root"),
-    }
+        media: media.store(),
+    };
+    (state, media)
 }
 
 async fn insert_actor(pool: &PgPool) -> Uuid {
@@ -207,12 +211,8 @@ async fn clearing_every_toggle_persists_every_false(pool: PgPool) {
     let token = access_token(&pool, actor_id).await;
     let search = Arc::new(RecordingSearch::default());
 
-    let status = post_privacy(
-        test_state(pool.clone(), search.clone()),
-        Some(&token),
-        "cv_download=self",
-    )
-    .await;
+    let (state, _media) = test_state(pool.clone(), search.clone());
+    let status = post_privacy(state, Some(&token), "cv_download=self").await;
     assert_eq!(status, StatusCode::NO_CONTENT, "the form should have saved");
 
     let privacy = stored_privacy(&pool, actor_id).await;
@@ -241,8 +241,9 @@ async fn ticked_toggles_persist_true(pool: PgPool) {
     let token = access_token(&pool, actor_id).await;
     let search = Arc::new(RecordingSearch::default());
 
+    let (state, _media) = test_state(pool.clone(), search);
     let status = post_privacy(
-        test_state(pool.clone(), search),
+        state,
         Some(&token),
         "discoverable=true&indexable=true&cv_download=followers",
     )
@@ -271,12 +272,8 @@ async fn going_undiscoverable_deletes_the_indexed_document(pool: PgPool) {
     let token = access_token(&pool, actor_id).await;
     let search = Arc::new(RecordingSearch::default());
 
-    let status = post_privacy(
-        test_state(pool.clone(), search.clone()),
-        Some(&token),
-        "indexable=true",
-    )
-    .await;
+    let (state, _media) = test_state(pool.clone(), search.clone());
+    let status = post_privacy(state, Some(&token), "indexable=true").await;
     assert_eq!(status, StatusCode::NO_CONTENT);
 
     // The delete is spawned, so allow the task to run.
@@ -299,12 +296,8 @@ async fn becoming_discoverable_reindexes(pool: PgPool) {
     let token = access_token(&pool, actor_id).await;
     let search = Arc::new(RecordingSearch::default());
 
-    let status = post_privacy(
-        test_state(pool.clone(), search.clone()),
-        Some(&token),
-        "discoverable=true",
-    )
-    .await;
+    let (state, _media) = test_state(pool.clone(), search.clone());
+    let status = post_privacy(state, Some(&token), "discoverable=true").await;
     assert_eq!(status, StatusCode::NO_CONTENT);
 
     tokio::time::sleep(Duration::from_millis(200)).await;
@@ -324,7 +317,8 @@ async fn an_anonymous_post_changes_nothing(pool: PgPool) {
     let search = Arc::new(RecordingSearch::default());
     let before = stored_privacy(&pool, actor_id).await;
 
-    let status = post_privacy(test_state(pool.clone(), search), None, "cv_download=self").await;
+    let (state, _media) = test_state(pool.clone(), search);
+    let status = post_privacy(state, None, "cv_download=self").await;
 
     assert_eq!(status, StatusCode::UNAUTHORIZED);
     assert_eq!(
@@ -499,19 +493,17 @@ async fn a_skill_added_without_a_visibility_is_followers_only(pool: PgPool) {
 /// `GET /settings/privacy` as the owner sees it.
 async fn privacy_page(pool: &PgPool, actor_id: Uuid) -> String {
     let token = access_token(pool, actor_id).await;
-    let response = build_router(test_state(
-        pool.clone(),
-        Arc::new(RecordingSearch::default()),
-    ))
-    .oneshot(
-        Request::builder()
-            .uri("/settings/privacy")
-            .header(header::AUTHORIZATION, format!("Bearer {token}"))
-            .body(Body::empty())
-            .expect("page request"),
-    )
-    .await
-    .expect("the router is infallible");
+    let (state, _media) = test_state(pool.clone(), Arc::new(RecordingSearch::default()));
+    let response = build_router(state)
+        .oneshot(
+            Request::builder()
+                .uri("/settings/privacy")
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .body(Body::empty())
+                .expect("page request"),
+        )
+        .await
+        .expect("the router is infallible");
     assert_eq!(
         response.status(),
         StatusCode::OK,

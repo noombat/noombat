@@ -12,11 +12,16 @@ use base64::engine::general_purpose::STANDARD;
 use noombat_api::build_router;
 use noombat_api::rate_limit::FallbackRateLimiter;
 use noombat_api::state::AppState;
+use noombat_chat::admin_client::ChatmailAdminClient;
 use noombat_core::privacy::ActorPrivacy;
 use noombat_federation::nodeinfo::NodeInfoFeatures;
 use sqlx::PgPool;
 use tower::ServiceExt;
 use uuid::Uuid;
+
+#[path = "common/domain_block.rs"]
+mod domain_block;
+use domain_block::block_through_the_form;
 
 const DOMAIN: &str = "noombat.example";
 const JWT_SECRET: &str = "test-secret-that-is-at-least-32-bytes-long";
@@ -151,6 +156,7 @@ fn test_state(pool: PgPool) -> AppState {
         fed_rate_limit_window_secs: 60,
         cv_download_limit: 100_000,
         cv_download_window_secs: 60,
+        cv_template_dir: concat!(env!("CARGO_MANIFEST_DIR"), "/../../templates").into(),
         media: noombat_api::media::MediaStore::local(std::env::temp_dir())
             .expect("a local media store over the temp dir"),
         deletion_grace_days: 30,
@@ -239,6 +245,17 @@ async fn send_with(
     headers: &[(&str, &str)],
     body: &[u8],
 ) -> Reply {
+    send_to(test_state(pool.clone()), method, uri, bearer, headers, body).await
+}
+
+async fn send_to(
+    state: AppState,
+    method: &str,
+    uri: &str,
+    bearer: Option<&str>,
+    headers: &[(&str, &str)],
+    body: &[u8],
+) -> Reply {
     let mut builder = Request::builder().method(method).uri(uri);
     if let Some(token) = bearer {
         builder = builder.header("authorization", format!("Bearer {token}"));
@@ -247,7 +264,7 @@ async fn send_with(
         builder = builder.header(*name, *value);
     }
     let request = builder.body(Body::from(body.to_vec())).expect("request");
-    let response = build_router(test_state(pool.clone()))
+    let response = build_router(state)
         .oneshot(request)
         .await
         .expect("the router is infallible");
@@ -1525,6 +1542,58 @@ async fn lookup_handle(pool: &PgPool, token: Option<&str>, handle: &str) -> Repl
     send(pool, "GET", &uri, token, &[]).await
 }
 
+/// The secret the relay's admin sidecar takes.
+const RELAY_SECRET: &str = "relay-admin-secret";
+
+/// [`lookup_handle`] on an instance whose relay's admin sidecar is at
+/// `relay`.
+async fn lookup_handle_with_relay(
+    pool: &PgPool,
+    token: Option<&str>,
+    handle: &str,
+    relay: &str,
+) -> Reply {
+    let state = AppState {
+        chatmail_admin_client: Some(ChatmailAdminClient::for_a_stand_in(relay, RELAY_SECRET)),
+        ..test_state(pool.clone())
+    };
+    let uri = format!("/api/v1/chat/keys/by-handle/{handle}");
+    send_to(state, "GET", &uri, token, &[], &[]).await
+}
+
+/// The relay's admin sidecar on a local port, over plain HTTP: its
+/// allowlist names `domains`, for the [`RELAY_SECRET`] only.
+async fn stand_in_relay(domains: &[&str]) -> String {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let base = format!("http://{}", listener.local_addr().expect("address"));
+    let body = serde_json::json!({ "domains": domains }).to_string();
+    let allowed = format!("authorization: bearer {RELAY_SECRET}\r\n");
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let mut request = vec![0; 4096];
+            let read = stream.read(&mut request).await.unwrap_or(0);
+            let request = String::from_utf8_lossy(&request[..read]).to_ascii_lowercase();
+            let response =
+                if request.starts_with("get /admin/v1/allowlist ") && request.contains(&allowed) {
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\
+                     Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                } else {
+                    "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        .to_owned()
+                };
+            let _ = stream.write_all(response.as_bytes()).await;
+        }
+    });
+    base
+}
+
 #[ignore = "requires a database; run with --include-ignored"]
 #[sqlx::test(migrations = "../../migrations")]
 async fn a_local_member_is_found_by_handle_under_the_same_rules(pool: PgPool) {
@@ -1652,26 +1721,6 @@ async fn a_member_elsewhere_is_not_offered_without_the_relay(pool: PgPool) {
     assert_eq!(reply.body, missing.body);
 }
 
-/// Blocks `domain`, url-encoded, through the route the domains page's form
-/// posts to, with the fields it posts, signed in as a moderator. Returns
-/// the answer's status.
-async fn block_through_the_form(pool: &PgPool, domain: &str) -> StatusCode {
-    let moderator: Uuid = sqlx::query_scalar(
-        "INSERT INTO actors (actor_type, ap_id, username, domain, public_key_pem, is_local, \
-                             instance_role) \
-         VALUES ('individual', $1, 'mod', $2, 'KEY', TRUE, 'moderator') RETURNING id",
-    )
-    .bind(format!("https://{DOMAIN}/users/mod"))
-    .bind(DOMAIN)
-    .fetch_one(pool)
-    .await
-    .expect("moderator fixture");
-    // A request's role is read from the account, not from the token.
-    let token = token_for(pool, moderator, "mod").await;
-    let body = format!("domain={domain}&restriction=block&reason=");
-    send_form(pool, "/api/v1/admin/domains", &token, body.as_bytes()).await
-}
-
 // Known defect: the domains form stores a domain as typed; remove `should_panic` once fixed.
 #[sqlx::test(migrations = "../../migrations")]
 #[ignore = "requires a database; run with --include-ignored"]
@@ -1680,31 +1729,32 @@ async fn block_through_the_form(pool: &PgPool, domain: &str) -> StatusCode {
 )]
 async fn a_chat_key_lookup_by_handle_refuses_a_host_blocked_with_a_trailing_space(pool: PgPool) {
     noombat_federation::http::set_allow_local_targets(true);
+    let alice = insert_member(&pool, "alice", true, true).await;
+    let alice_token = token_for(&pool, alice, "alice").await;
     let authority = other_instance().await;
-    let client = reqwest::Client::new();
-    let allowlist = vec!["chat.localhost".to_owned()];
-    // The route asks the relay for its allowlist first, over TLS only, which
-    // no test here can serve, so this calls the lookup the route makes.
-    let lookup = || {
-        noombat_federation::remote_chat_key::find_by_handle(
-            &pool, &client, "bob", &authority, &allowlist,
-        )
-    };
-    assert!(
-        lookup().await.expect("looked up").is_some(),
-        "the stand-in instance serves a bindable key"
+    let relay = stand_in_relay(&["chat.localhost"]).await;
+    let handle = format!("@bob@{authority}");
+    let lookup = || lookup_handle_with_relay(&pool, Some(&alice_token), &handle, &relay);
+
+    let before = lookup().await;
+    assert_eq!(
+        before.status,
+        StatusCode::OK,
+        "the route must find the stand-in instance's key before the block"
     );
+    assert_eq!(served_key(&before), key(REMOTE_BOB_KEY));
 
     // The stand-in's host; the lookup drops the handle's port.
     assert_eq!(
-        block_through_the_form(&pool, "localhost%20").await,
+        block_through_the_form(test_state(pool.clone()), "localhost%20").await,
         StatusCode::CREATED,
         "the domains form did not add the block"
     );
-    let found = lookup().await.expect("looked up");
+    let after = lookup().await;
 
-    assert!(
-        found.is_none(),
+    assert_eq!(
+        after.status,
+        StatusCode::NOT_FOUND,
         "known defect: a chat key is found on a host blocked with a trailing space"
     );
 }

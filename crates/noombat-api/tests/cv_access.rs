@@ -18,14 +18,14 @@
 //! path were renamed out from under it.
 //!
 //! Permitted downloads are driven end to end too, through the `typst` CLI
-//! and back out with `pdftotext`, which CI's integration job installs.
-//! Without them `a_public_cv_downloads_as_the_owners_pdf` skips and the
-//! known-defect test, which cannot skip, fails.
+//! and back out with `pdftotext`, which CI's integration job installs, as
+//! is the CV a job application stores, typeset from the same configured
+//! folder. Without the tools those two tests skip and the known-defect
+//! test, which cannot skip, fails.
 
 use std::io::Write;
 use std::path::Path;
 use std::process::{Command, Stdio};
-use std::sync::Once;
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
@@ -38,16 +38,22 @@ use sqlx::PgPool;
 use tower::ServiceExt;
 use uuid::Uuid;
 
+#[path = "common/media.rs"]
+mod media;
+use media::MediaRoot;
+
 const DOMAIN: &str = "noombat.example";
 const OWNER: &str = "owner";
+/// The repository's Typst templates, the ones the image ships.
+const TEMPLATES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../templates");
 
 /// An `AppState` over the test pool, every optional subsystem disabled.
 ///
 /// `redis: None` sends the rate limiter to its in-process fallback, and
 /// the ceilings are high because throttling is not what these probe.
-fn test_state(pool: PgPool) -> AppState {
-    at_the_repository_root();
-    AppState {
+fn test_state(pool: PgPool) -> (AppState, MediaRoot) {
+    let media = MediaRoot::new("noombat-test-media");
+    let state = AppState {
         pool,
         domain: DOMAIN.to_owned(),
         public_port: 8443,
@@ -73,15 +79,14 @@ fn test_state(pool: PgPool) -> AppState {
         fed_rate_limit_window_secs: 60,
         cv_download_limit: 100_000,
         cv_download_window_secs: 60,
+        cv_template_dir: TEMPLATES.into(),
         deletion_grace_days: 30,
         allow_unsigned_fetch: false,
         // A per-test directory: these tests never serve media, and a
         // shared path would let one test's objects outlive it.
-        media: noombat_api::media::MediaStore::local(
-            std::env::temp_dir().join(format!("noombat-test-media-{}", uuid::Uuid::new_v4())),
-        )
-        .expect("temp media root"),
-    }
+        media: media.store(),
+    };
+    (state, media)
 }
 
 async fn insert_actor(pool: &PgPool, username: &str, cv_download: CvDownload) -> Uuid {
@@ -114,7 +119,8 @@ async fn get_cv(pool: PgPool, username: &str) -> (StatusCode, String) {
         .body(Body::empty())
         .expect("request construction");
 
-    let response = build_router(test_state(pool))
+    let (state, _media) = test_state(pool);
+    let response = build_router(state)
         .oneshot(request)
         .await
         .expect("the router is infallible");
@@ -189,19 +195,6 @@ fn tools_present(test: &str) -> bool {
     false
 }
 
-/// The route reads its Typst templates from `templates/` in the working
-/// directory, which the image sets to the folder holding them. A test
-/// binary starts in its crate's folder, so every router built here moves
-/// the binary to the repository root first, once, and all of them see the
-/// same directory whichever test runs first.
-fn at_the_repository_root() {
-    static MOVED: Once = Once::new();
-    MOVED.call_once(|| {
-        std::env::set_current_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/../.."))
-            .expect("the repository root");
-    });
-}
-
 /// Anonymous `GET /users/{username}/cv`: the status, the content type and
 /// the bytes.
 async fn download_cv(pool: PgPool, username: &str) -> (StatusCode, Option<String>, Vec<u8>) {
@@ -209,7 +202,8 @@ async fn download_cv(pool: PgPool, username: &str) -> (StatusCode, Option<String
         .uri(format!("/users/{username}/cv"))
         .body(Body::empty())
         .expect("request construction");
-    let response = build_router(test_state(pool))
+    let (state, _media) = test_state(pool);
+    let response = build_router(state)
         .oneshot(request)
         .await
         .expect("the router is infallible");
@@ -229,18 +223,17 @@ async fn download_cv(pool: PgPool, username: &str) -> (StatusCode, Option<String
 /// directly: the route's own answer to a failure says only that one
 /// happened.
 async fn why_no_cv(pool: &PgPool, owner: Uuid) -> String {
-    let templates = concat!(env!("CARGO_MANIFEST_DIR"), "/../../templates");
     let typeset = noombat_identity::cv::generate_cv_pdf(
         pool,
         owner,
         &SectionVisibility::Public,
-        Path::new(templates),
+        Path::new(TEMPLATES),
         "default",
         "apa",
     )
     .await;
     match typeset {
-        Ok(_) => "it typesets when asked directly, so the route refused it".to_owned(),
+        Ok(_) => "it typesets when asked directly, so the fault is in the route".to_owned(),
         Err(error) => error.to_string(),
     }
 }
@@ -286,6 +279,88 @@ async fn a_public_cv_downloads_as_the_owners_pdf(pool: PgPool) {
     assert!(
         text_of(&pdf).contains(OWNER),
         "the PDF must be the owner's CV"
+    );
+}
+
+/// An application sent with its CV stores the applicant's CV, typeset
+/// from the configured folder like a download.
+#[ignore = "requires a database, typst and pdftotext; run with --include-ignored"]
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_application_sent_with_its_cv_stores_the_applicants_pdf(pool: PgPool) {
+    if !tools_present("an_application_sent_with_its_cv_stores_the_applicants_pdf") {
+        return;
+    }
+    let applicant = insert_actor(&pool, OWNER, CvDownload::default()).await;
+    let organization: Uuid = sqlx::query_scalar(
+        "INSERT INTO actors (actor_type, ap_id, username, domain, public_key_pem, is_local) \
+         VALUES ('organization', $1, 'acme', $2, 'PEM', TRUE) RETURNING id",
+    )
+    .bind(format!("https://{DOMAIN}/users/acme"))
+    .bind(DOMAIN)
+    .fetch_one(&pool)
+    .await
+    .expect("organization fixture");
+    let posting = noombat_jobs::NewJobPosting {
+        title: "Rust Engineer".to_owned(),
+        description_md: "Write Rust.".to_owned(),
+        location: None,
+        remote: None,
+        salary_min: None,
+        salary_max: None,
+        currency: None,
+        requirements: None,
+        expires_at: None,
+        publish: true,
+    };
+    let job = noombat_jobs::create_job(&pool, organization, None, DOMAIN, &posting)
+        .await
+        .expect("posting created");
+    let sessions = noombat_identity::session::SessionConfig {
+        jwt_secret: "test-secret-that-is-at-least-32-bytes-long".to_owned(),
+        domain: DOMAIN.to_owned(),
+        access_ttl_secs: 900,
+        refresh_ttl_secs: 2_592_000,
+    };
+    let token = noombat_identity::session::create_session(
+        &pool,
+        &sessions,
+        applicant,
+        OWNER,
+        noombat_core::actor::InstanceRole::User,
+        noombat_identity::session::SessionContext::sign_in(),
+    )
+    .await
+    .expect("session created")
+    .access_token;
+    let (mut state, _media) = test_state(pool.clone());
+    state.session_config = Some(sessions);
+
+    let request = Request::builder()
+        .method("POST")
+        .uri(format!("/jobs/{}/apply", job.id))
+        .header("content-type", "application/json")
+        .header("authorization", format!("Bearer {token}"))
+        .body(Body::from(r#"{"include_cv":true}"#))
+        .expect("request construction");
+    let response = build_router(state)
+        .oneshot(request)
+        .await
+        .expect("the router is infallible");
+    assert_eq!(response.status(), StatusCode::CREATED);
+
+    let snapshot: Option<Vec<u8>> = sqlx::query_scalar("SELECT cv_snapshot FROM job_applications")
+        .fetch_one(&pool)
+        .await
+        .expect("the application is stored");
+    let Some(pdf) = snapshot else {
+        panic!(
+            "the application was stored without its CV: {}",
+            why_no_cv(&pool, applicant).await
+        );
+    };
+    assert!(
+        text_of(&pdf).contains(OWNER),
+        "the stored PDF must be the applicant's CV"
     );
 }
 

@@ -77,6 +77,10 @@ integrity_proofs_enabled = true
 # Per-domain federation rate limit window in seconds (default 60).
 # fed_rate_limit_window_secs = 60
 
+# Folder of the Typst CV templates (default: "templates", read from the
+# working directory, where the image puts them).
+# cv_template_dir = "templates"
+
 # Relay verification policy for inbound relay traffic.
 # Values: "verify", "verify-or-fetch", "trust-relay".
 # Uncomment to activate relay support.

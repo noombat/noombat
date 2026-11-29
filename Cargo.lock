@@ -2625,11 +2625,9 @@ name = "noombat-server"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "async-trait",
  "axum",
  "dotenvy",
  "figment",
- "meilisearch-sdk",
  "noombat-api",
  "noombat-chat",
  "noombat-core",
@@ -2638,7 +2636,6 @@ dependencies = [
  "rand 0.10.4",
  "redis",
  "serde",
- "serde_json",
  "sqlx",
  "tempfile",
  "tokio",

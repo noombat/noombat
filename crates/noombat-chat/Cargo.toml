@@ -10,6 +10,11 @@ description = "IMAP/SMTP ciphertext relay for Chatmail (WebSocket to Chatmail br
 [lints]
 workspace = true
 
+[features]
+# A constructor for a stand-in sidecar over plain HTTP, for other crates'
+# tests. No build that ships enables it.
+test-support = []
+
 [dependencies]
 noombat-core = { workspace = true }
 noombat-openpgp = { workspace = true }

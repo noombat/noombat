@@ -41,6 +41,10 @@ use noombat_federation::nodeinfo::NodeInfoFeatures;
 use sqlx::PgPool;
 use tower::ServiceExt;
 
+#[path = "common/media.rs"]
+mod media;
+use media::MediaRoot;
+
 // ..... Fixtures .....
 
 /// The instance domain used for production-shaped assertions.
@@ -50,8 +54,9 @@ const DOMAIN: &str = "noombat.example";
 const PUBLIC_PORT: u16 = 8443;
 
 /// Build an `AppState` with every optional subsystem disabled.
-fn test_state(domain: &str) -> AppState {
-    AppState {
+fn test_state(domain: &str) -> (AppState, MediaRoot) {
+    let media = MediaRoot::new("noombat-test-media");
+    let state = AppState {
         // Lazy: no connection is opened unless a query runs, and none
         // does on the routes exercised here.
         pool: PgPool::connect_lazy("postgres://noombat:noombat@localhost/noombat")
@@ -82,20 +87,20 @@ fn test_state(domain: &str) -> AppState {
         fed_rate_limit_window_secs: 60,
         cv_download_limit: 100_000,
         cv_download_window_secs: 60,
+        cv_template_dir: concat!(env!("CARGO_MANIFEST_DIR"), "/../../templates").into(),
         deletion_grace_days: 30,
         allow_unsigned_fetch: false,
         // A per-test directory: these tests never serve media, and a
         // shared path would let one test's objects outlive it.
-        media: noombat_api::media::MediaStore::local(
-            std::env::temp_dir().join(format!("noombat-test-media-{}", uuid::Uuid::new_v4())),
-        )
-        .expect("temp media root"),
-    }
+        media: media.store(),
+    };
+    (state, media)
 }
 
 /// Issue a GET against the assembled router and return the response.
 async fn get(domain: &str, path: &str) -> axum::response::Response {
-    get_with(test_state(domain), path).await
+    let (state, _media) = test_state(domain);
+    get_with(state, path).await
 }
 
 /// Issue a GET against a router built from a caller-supplied state.
@@ -330,16 +335,19 @@ async fn policy_is_emitted_exactly_once() {
 // register route reachable from a test at all.
 
 /// A state whose operator has closed registration.
-fn closed_state(domain: &str) -> AppState {
-    AppState {
+fn closed_state(domain: &str) -> (AppState, MediaRoot) {
+    let (state, media) = test_state(domain);
+    let state = AppState {
         open_registrations: false,
-        ..test_state(domain)
-    }
+        ..state
+    };
+    (state, media)
 }
 
 #[tokio::test]
 async fn a_closed_instance_says_so_on_the_login_page() {
-    let body = body_string(get_with(closed_state("example.test"), "/auth/login").await).await;
+    let (state, _media) = closed_state("example.test");
+    let body = body_string(get_with(state, "/auth/login").await).await;
     assert!(
         body.contains("Registration is closed. You can still sign in below"),
         "a closed instance must say so where it offers the OAuth controls"
@@ -355,7 +363,8 @@ async fn a_closed_instance_still_offers_the_oauth_sign_in_controls() {
     // turn away new ones. The refusal is server-side, in
     // `oauth_util::sign_in_or_register`, and is pinned by that module's
     // own tests.
-    let body = body_string(get_with(closed_state("example.test"), "/auth/login").await).await;
+    let (state, _media) = closed_state("example.test");
+    let body = body_string(get_with(state, "/auth/login").await).await;
     assert!(
         body.contains("/api/v1/auth/mastodon"),
         "closing registration must not remove the sign-in path for accounts that already exist"
@@ -377,7 +386,8 @@ async fn a_closed_instance_refuses_password_registration() {
     // be mistaken for the guard. The `open_registrations` check runs
     // before the mailer check, so `mailer: None` does not turn this into
     // a 503.
-    let router = build_router(closed_state("example.test"));
+    let (state, _media) = closed_state("example.test");
+    let router = build_router(state);
     let request = Request::builder()
         .method("POST")
         .uri("/api/v1/auth/register")
@@ -450,12 +460,14 @@ async fn the_registration_form_asks_for_the_email_address_registration_requires(
 // instance without Redis has; the last test gives it Redis.
 
 /// A state with the server's default per-address limit.
-fn default_limits_state() -> AppState {
-    AppState {
+fn default_limits_state() -> (AppState, MediaRoot) {
+    let (state, media) = test_state(DOMAIN);
+    let state = AppState {
         rate_limit: DEFAULT_RATE_LIMIT.into(),
         rate_limit_window_secs: DEFAULT_RATE_WINDOW_SECS,
-        ..test_state(DOMAIN)
-    }
+        ..state
+    };
+    (state, media)
 }
 
 /// How often the fallback restores one spent request. Governor smooths
@@ -546,7 +558,8 @@ async fn status_past_the_default_budget(router: &Router, client: SocketAddr) -> 
 
 #[tokio::test]
 async fn the_request_past_the_default_budget_gets_429() {
-    let router = build_router(default_limits_state());
+    let (state, _media) = default_limits_state();
+    let router = build_router(state);
     let admitted = admitted_until_refused(&router, fallback_client()).await;
     assert!(
         admitted >= DEFAULT_RATE_LIMIT,
@@ -560,7 +573,8 @@ async fn a_client_past_the_default_budget_is_admitted_again_once_a_request_is_re
     // request every restore interval, where Redis restores the whole budget
     // when the window ends. So this asserts more than that the next window
     // admits the client again, and holds for the fallback only.
-    let router = build_router(default_limits_state());
+    let (state, _media) = default_limits_state();
+    let router = build_router(state);
     admitted_until_refused(&router, fallback_client()).await;
 
     // A refused client is owed a request within one interval; twice that
@@ -594,9 +608,10 @@ async fn with_redis_the_request_past_the_default_budget_gets_429() {
         );
         return;
     };
+    let (state, _media) = default_limits_state();
     let router = build_router(AppState {
         redis: Some(connection.clone()),
-        ..default_limits_state()
+        ..state
     });
     // An address no earlier run used: Redis keeps a client's count until its
     // window ends, across runs.

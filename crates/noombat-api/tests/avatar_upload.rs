@@ -41,6 +41,10 @@ use sqlx::PgPool;
 use tower::ServiceExt;
 use uuid::Uuid;
 
+#[path = "common/media.rs"]
+mod media;
+use media::MediaRoot;
+
 const DOMAIN: &str = "noombat.example";
 const USERNAME: &str = "alice";
 const JWT_SECRET: &str = "test-secret-that-is-at-least-32-bytes-long";
@@ -78,8 +82,8 @@ fn session_config() -> SessionConfig {
 }
 
 /// A state whose media root is unique to the test that built it.
-fn test_state(pool: PgPool) -> (AppState, std::path::PathBuf) {
-    let root = std::env::temp_dir().join(format!("noombat-avatar-test-{}", Uuid::new_v4()));
+fn test_state(pool: PgPool) -> (AppState, MediaRoot) {
+    let root = MediaRoot::new("noombat-avatar-test");
     let state = AppState {
         pool,
         domain: DOMAIN.to_owned(),
@@ -106,9 +110,10 @@ fn test_state(pool: PgPool) -> (AppState, std::path::PathBuf) {
         fed_rate_limit_window_secs: 60,
         cv_download_limit: 100_000,
         cv_download_window_secs: 60,
+        cv_template_dir: concat!(env!("CARGO_MANIFEST_DIR"), "/../../templates").into(),
         deletion_grace_days: 30,
         allow_unsigned_fetch: false,
-        media: noombat_api::media::MediaStore::local(&root).expect("temp media root"),
+        media: root.store(),
     };
     (state, root)
 }

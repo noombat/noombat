@@ -39,12 +39,17 @@ use sqlx::PgPool;
 use tower::ServiceExt;
 use uuid::Uuid;
 
+#[path = "common/media.rs"]
+mod media;
+use media::MediaRoot;
+
 const DOMAIN: &str = "noombat.example";
 
 // ..... Harness .....
 
-fn test_state(pool: PgPool) -> AppState {
-    AppState {
+fn test_state(pool: PgPool) -> (AppState, MediaRoot) {
+    let media = MediaRoot::new("noombat-test-media");
+    let state = AppState {
         pool,
         domain: DOMAIN.to_owned(),
         public_port: 8443,
@@ -72,15 +77,14 @@ fn test_state(pool: PgPool) -> AppState {
         fed_rate_limit_window_secs: 60,
         cv_download_limit: 100_000,
         cv_download_window_secs: 60,
+        cv_template_dir: concat!(env!("CARGO_MANIFEST_DIR"), "/../../templates").into(),
         deletion_grace_days: 30,
         allow_unsigned_fetch: false,
         // A per-test directory: these tests never serve media, and a
         // shared path would let one test's objects outlive it.
-        media: noombat_api::media::MediaStore::local(
-            std::env::temp_dir().join(format!("noombat-test-media-{}", uuid::Uuid::new_v4())),
-        )
-        .expect("temp media root"),
-    }
+        media: media.store(),
+    };
+    (state, media)
 }
 
 /// Insert an actor. `signed_in_days_ago` of `None` means the actor has
@@ -159,7 +163,8 @@ async fn active_windows_count_sign_ins(pool: PgPool) {
     // Remote actors are not this instance's users at all.
     insert_actor(&pool, "stranger", false, Some(1)).await;
 
-    let (total, month, half_year) = usage(test_state(pool)).await;
+    let (state, _media) = test_state(pool);
+    let (total, month, half_year) = usage(state).await;
 
     assert_eq!(total, 4, "total counts local actors only");
     assert_eq!(month, 1, "only the actor who signed in five days ago");
@@ -217,7 +222,8 @@ async fn a_touched_row_is_not_an_active_user(pool: PgPool) {
         "all three rows must have a fresh updated_at, otherwise this test is vacuous"
     );
 
-    let (total, month, half_year) = usage(test_state(pool)).await;
+    let (state, _media) = test_state(pool);
+    let (total, month, half_year) = usage(state).await;
 
     assert_eq!(total, 3);
     assert_eq!(
@@ -293,7 +299,8 @@ async fn a_sign_in_counts_without_any_other_row_change(pool: PgPool) {
          implementations apart"
     );
 
-    let (_, month, half_year) = usage(test_state(pool)).await;
+    let (state, _media) = test_state(pool);
+    let (_, month, half_year) = usage(state).await;
 
     assert_eq!(month, 1, "a sign-in two days ago is active this month");
     assert_eq!(half_year, 1, "and active this half-year");
@@ -400,14 +407,16 @@ async fn published_open_registrations(state: AppState) -> bool {
 #[should_panic(expected = "known defect: NodeInfo reports registration open in closed mode")]
 async fn open_registrations_follows_the_administrator_setting(pool: PgPool) {
     set_registration_mode(&pool, "open").await;
+    let (state, _media) = test_state(pool.clone());
     assert!(
-        published_open_registrations(test_state(pool.clone())).await,
+        published_open_registrations(state).await,
         "an instance open by both settings says so"
     );
 
     set_registration_mode(&pool, "closed").await;
+    let (state, _media) = test_state(pool);
     assert!(
-        !published_open_registrations(test_state(pool)).await,
+        !published_open_registrations(state).await,
         "known defect: NodeInfo reports registration open in closed mode"
     );
 }
@@ -418,9 +427,10 @@ async fn open_registrations_follows_the_administrator_setting(pool: PgPool) {
 #[sqlx::test(migrations = "../../migrations")]
 async fn the_configuration_flag_still_closes_registration_in_nodeinfo(pool: PgPool) {
     set_registration_mode(&pool, "open").await;
+    let (state, _media) = test_state(pool);
     let state = AppState {
         open_registrations: false,
-        ..test_state(pool)
+        ..state
     };
     assert!(
         !published_open_registrations(state).await,
