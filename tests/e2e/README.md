@@ -20,6 +20,7 @@ Playwright suite driving real browsers against a running Noombat stack. It cover
 | `session-ended.spec.ts`     | An htmx part asked for after the session ended says so            |
 | `htmx-fragments.spec.ts`    | What a modified server could send htmx, and what reaches the page |
 | `trusted-types.spec.ts`     | Trusted Types, as the server's policy requires them               |
+| `step-up-form.spec.ts`      | The TOTP form's password step-up through htmx, with no stack      |
 | `two-factor.ts`             | The walkthrough's accounts, their keys, and TOTP codes            |
 | `known-defect.ts`           | `knownDefect`: a known defect scoped to the step it breaks        |
 | `session.ts`                | Signs the seeded accounts in, and out through the navigation bar  |
@@ -35,6 +36,7 @@ This directory is its own pnpm project, `noombat-e2e`, separate from `frontend/`
 
 ```sh
 # Raise PostgreSQL, Redis, Meilisearch, Noombat and Caddy, and seed the fixtures.
+# The front end is built first when its build is missing or older than its source.
 scripts/e2e-stack.sh up
 
 # Once, to install the suite's own dependencies.
@@ -49,6 +51,8 @@ scripts/e2e-stack.sh down
 ```
 
 `scripts/e2e-stack.sh` also takes `status`.
+
+`step-up-form.spec.ts` needs no stack, only a front-end build (`pnpm --dir frontend build`): it serves its page, the built bundles and the form's answers itself, and refuses every other request.
 
 The stack serves the suite at `https://localhost:8443` through Caddy (`Caddyfile` here), with the server behind it on 8444, as production serves it behind TLS: WebKit keeps no `Secure` cookie over plain HTTP, so the session cookie would never reach it there.
 

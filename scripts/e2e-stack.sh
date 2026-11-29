@@ -26,6 +26,9 @@
 # THE FRONTEND BUILD IS REQUIRED, not optional. Without
 # `frontend/dist/assets-manifest.json` the served manifest 404s and the
 # asset-provenance test SKIPS rather than fails, which reads as a pass.
+# `up` builds the front end when there is no build or any file the build
+# reads is newer than it, and says which, so a run never tests a bundle
+# older than the source.
 #
 # Two traps this script encodes, both learned the hard way:
 #   - Never `pkill -f target/debug/noombat`. The pattern matches the
@@ -138,6 +141,44 @@ say() { printf '  %s\n' "$*"; }
 
 host_free() { df -Ph "$REPO" | awk 'NR==2 {print $4}'; }
 
+# For each place `pnpm build` reads, the first entry newer than the file
+# `$1`: in the source and in the folders a stylesheet names with
+# `@source` (whose class names Tailwind compiles in), a file or a folder,
+# so a deleted file counts too; among the front end's own top-level files
+# (its build script and configs, package.json, the lockfile), a file.
+# Nothing printed means the build is current.
+frontend_inputs_newer_than() {
+  local stamp="$1" css source dir
+  find "$REPO/frontend/src" -newer "$stamp" -print -quit
+  find "$REPO/frontend" -maxdepth 1 -type f -newer "$stamp" -print -quit
+  while IFS= read -r css; do
+    while IFS= read -r source; do
+      dir="$(cd "$(dirname "$css")/$source" 2>/dev/null && pwd)" || continue
+      find "$dir" -newer "$stamp" -print -quit
+    done < <(sed -n 's|^@source "\([^*"]*\)/\*[^"]*";$|\1|p' "$css")
+  done < <(find "$REPO/frontend/src" -name '*.css')
+}
+
+# Build the front end unless its build is newer than everything it reads.
+build_frontend() {
+  local manifest="$REPO/frontend/dist/.vite/manifest.json" newer
+  if [ -f "$manifest" ]; then
+    newer="$(frontend_inputs_newer_than "$manifest" | head -1)"
+    if [ -z "$newer" ]; then
+      say "front end: the build is newer than every file it reads; not rebuilt"
+      return 0
+    fi
+    say "front end: rebuilding, ${newer#"$REPO"/} is newer than the build"
+  else
+    say "front end: building, there is no build yet"
+  fi
+  mkdir -p "$RUN_DIR"
+  ( cd "$REPO/frontend" && pnpm build ) > "$RUN_DIR/frontend-build.log" 2>&1 || {
+    say "the front-end build failed; see $RUN_DIR/frontend-build.log"; return 1
+  }
+  say "front end built"
+}
+
 wait_for() {
   local what="$1" tries="$2"; shift 2
   local i
@@ -165,10 +206,7 @@ up() {
     say "cargo build failed"; return 1
   }
 
-  if [ ! -f "$REPO/frontend/dist/.vite/manifest.json" ]; then
-    say "no frontend build (frontend/dist/.vite/manifest.json); run 'pnpm build' in frontend/ first"
-    return 1
-  fi
+  build_frontend || return 1
   "$REPO/scripts/asset-manifest.sh" > "$REPO/frontend/dist/assets-manifest.json" || {
     say "asset manifest generation failed"; return 1
   }

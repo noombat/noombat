@@ -29,16 +29,9 @@ set -euo pipefail
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$REPO_ROOT"
 
-# Read from the Dockerfile's typst stage rather than pinned again here.
-# An unpinned tag would let the thing under test change without the test
-# changing, but a second copy of the digest is no better: Dependabot's
-# docker ecosystem reads Dockerfiles, not shell scripts, so it would
-# bump the runtime and leave the check validating the old compiler.
-TYPST_IMAGE="$(sed -n 's/^FROM \(ghcr\.io\/typst\/typst:[^ ]*\) AS typst$/\1/p' Dockerfile)"
-if [ -z "$TYPST_IMAGE" ]; then
-    echo "error: no digest-pinned typst stage found in Dockerfile" >&2
-    exit 1
-fi
+# The compiler the server image ships, as the Dockerfile's typst stage
+# names it.
+TYPST_IMAGE="$(scripts/pinned-typst.sh image)"
 MARKER="NB_EXEC_MARKER"
 
 CORPUS="$(mktemp -d)"

@@ -25,6 +25,7 @@ Development and maintenance scripts for the Noombat workspace.
 | `check-action-tags.sh`        | Check each pin is the release it names | After repinning any `uses:` by hand                        |
 | `check-workflow-startup.sh`   | Find workflows rejected before running | After a push, when a workflow seems not to have run        |
 | `check-release-tested.sh`     | Refuse a release main did not test     | Run by `release.yml`; by hand before tagging               |
+| `pinned-typst.sh`             | Print or install the shipped Typst     | When a check needs the server image's Typst binary         |
 | `chatmail-setup.sh`           | Chatmail DNS verification              | Before deploying a Chatmail relay on a new domain          |
 | `backup.sh`                   | Back up a Compose deployment           | On a schedule, on a deployed instance                      |
 
