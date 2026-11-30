@@ -38,7 +38,7 @@ services:
   # ..... DATABASES .....
 
   db:
-    image: docker.io/library/postgres:18-alpine@sha256:1018733457011bf88d81db98cf43aac6d5150afc18787dbe204771fedf80ff95
+    image: docker.io/library/postgres:19-alpine@sha256:cac45fb483caee3668946088a1c0532db89d5285c28dbfeac889b4068296e06f
     environment:
       POSTGRES_USER: interop
       POSTGRES_PASSWORD: interop
