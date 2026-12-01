@@ -282,7 +282,7 @@ describe("inbound decompression is bounded", () => {
     // The regression this guards is the ceiling quietly going away,
     // which no round-trip test notices.
     expect(Number.isFinite(MAX_DECOMPRESSED_BYTES)).toBe(true);
-    expect(MAX_DECOMPRESSED_BYTES).toBe(30 * 1024 * 1024);
+    expect(MAX_DECOMPRESSED_BYTES).toBe(50 * 1024 * 1024);
   });
 
   it("refuses a message that expands past the ceiling", async () => {

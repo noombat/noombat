@@ -146,13 +146,13 @@ export async function encryptMessage(
  * without bound in the reader's tab. Set to the relay's own per-message
  * ceiling, which never refuses what the relay already accepted.
  */
-export const MAX_DECOMPRESSED_BYTES = 30 * 1024 * 1024;
+export const MAX_DECOMPRESSED_BYTES = 50 * 1024 * 1024;
 
 /**
  * Decrypt an OpenPGP-encrypted message without signature verification.
  *
  * Use `decryptAndVerify` when the sender's public key is available.
- * `maxDecompressed` is overridable so a test need not build a thirty
+ * `maxDecompressed` is overridable so a test need not build a fifty
  * megabyte fixture.
  */
 export async function decryptMessage(

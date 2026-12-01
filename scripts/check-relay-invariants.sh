@@ -415,6 +415,16 @@ else
     say "only the submission port offers AUTH"
 fi
 
+# Both listeners advertise upstream Chatmail's default message ceiling,
+# exactly, so a peer's message within it is not refused here.
+if grep -q -E '^250.SIZE 52428800[[:space:]]*$' <<<"$ehlo_25" \
+    && grep -q -E '^250.SIZE 52428800[[:space:]]*$' <<<"$ehlo_465"; then
+    say "both listeners advertise the 50 MiB ceiling"
+else
+    fail "a listener advertises another ceiling than 52428800 (port 25:" \
+        "$(grep -o 'SIZE [0-9]*' <<<"$ehlo_25"), 465: $(grep -o 'SIZE [0-9]*' <<<"$ehlo_465"))"
+fi
+
 verdict="$(filter --port 10026 --body encrypted --tag OUT-MISMATCH \
     --from user@$MAIL_DOMAIN --header-from other@$MAIL_DOMAIN)"
 if [[ "$verdict" == *" 550 "* ]]; then

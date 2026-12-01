@@ -209,12 +209,17 @@ internal_mail_filter_classes = bounce
 # Change both together.
 header_size_limit = 102400
 
-# 30 MiB, matching the Chatmail reference relay's `max_message_size`
+# 50 MiB, matching the Chatmail reference relay's `max_message_size`
 # default rather than Postfix's own 10240000. Clients are written
-# against the reference: a 20 MiB attachment that every other Chatmail
-# host accepts would be permanently rejected here, which reads to the
-# user as this instance being broken.
-message_size_limit = 31457280
+# against the reference: an attachment that every other Chatmail host
+# accepts would be permanently rejected here, which reads to the user as
+# this instance being broken.
+message_size_limit = 52428800
+
+# No limit on a mailbox file, as the reference relay sets: Postfix's
+# default, 51200000, is below the message limit, a combination its
+# local delivery agent refuses as a configuration error.
+mailbox_size_limit = 0
 
 # ..... MISCELLANEOUS .....
 
