@@ -1514,6 +1514,32 @@ z4kgkIr9mFRf1cyPyxaFkcBr7LOiGrzzkNxh5AutO3g=
     }
 
     #[test]
+    fn a_long_version_value_is_refused_even_in_base64() {
+        // In a base64 part, armour lines are not mail lines, so a Version
+        // value could otherwise run as long as the message.
+        use base64::Engine as _;
+        let in_base64 = |version: &str| {
+            let armour = ARMOURED.replace('\n', "\r\n").replace(
+                "-----BEGIN PGP MESSAGE-----\r\n",
+                &format!("-----BEGIN PGP MESSAGE-----\r\nVersion: {version}\r\n"),
+            );
+            let encoded = base64::engine::general_purpose::STANDARD.encode(armour);
+            let lines: Vec<&str> = encoded
+                .as_bytes()
+                .chunks(76)
+                .map(|line| std::str::from_utf8(line).expect("base64 is ASCII"))
+                .collect();
+            pgp_mime_around(&lines.join("\r\n"), "\r\n").replace(
+                "Content-Type: application/octet-stream\r\n",
+                "Content-Type: application/octet-stream\r\nContent-Transfer-Encoding: base64\r\n",
+            )
+        };
+        assert!(carried(Mode::Incoming, "", &in_base64("GnuPG v2")));
+        let long = "meet me at noon ".repeat(6400);
+        assert!(!carried(Mode::Incoming, "", &in_base64(&long)));
+    }
+
+    #[test]
     fn a_securejoin_request_is_carried_and_nothing_more() {
         let request = |kind: &str, text: &str| {
             (
