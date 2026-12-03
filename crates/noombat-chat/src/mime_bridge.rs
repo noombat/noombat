@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // SPDX-FileCopyrightText: 2026 Gabriel Henrique Lopes Gomes Alves Nunes
-//! Autocrypt header extraction and injection for MIME messages.
+//! What the server reads from incoming mail: the sender, the Autocrypt
+//! header outside the encryption, if any, and the ciphertext.
 //!
-//! The `noombat-chat` proxy handles all MIME framing server-side
-//! using `mailparse` (parsing) and `lettre` (construction). The
-//! browser-side crypto module processes only parsed header data
-//! and ciphertext, never raw MIME.
+//! The `noombat-chat` proxy handles the outer MIME framing server-side:
+//! it reads incoming mail with `mailparse`, and assembles outgoing mail
+//! itself (`session.rs`), which `lettre` only sends. The message
+//! inside the encryption, with its protected headers, is built and read
+//! by the browser; the server never sees it.
 
 use noombat_core::error::{NoombatError, Result};
 

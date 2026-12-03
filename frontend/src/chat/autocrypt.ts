@@ -281,7 +281,8 @@ export class PeerStateTable {
    *     identity, so this only excludes strangers, not the operator.
    *  2. The payload must be framed as MIME out of band. Any in-band
    *     test is spoofable by the sender, who is the party being
-   *     constrained, and Noombat sends bare strings rather than MIME.
+   *     constrained, and the page tells MIME from typed text in band,
+   *     by the header block it starts with.
    *  3. The gossiped address must be a confirmed co-recipient of the
    *     message. This is the legitimacy condition for gossip in
    *     Autocrypt Level 1 §4.1, and it is unverifiable here: incoming

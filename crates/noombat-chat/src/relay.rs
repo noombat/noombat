@@ -27,14 +27,7 @@ pub enum ClientMessage {
     },
     /// Send an encrypted message via SMTP.
     #[serde(rename = "send")]
-    Send {
-        /// Recipient Chatmail address.
-        to: String,
-        /// Base64-encoded encrypted message body (PGP/MIME).
-        body_b64: String,
-        /// Base64-encoded Autocrypt header value to inject.
-        autocrypt_header_b64: Option<String>,
-    },
+    Send(Outgoing),
     /// Ask for the messages in the mailbox newer than `since_uid`; from
     /// then on, each new one is sent as it arrives.
     #[serde(rename = "fetch")]
@@ -47,6 +40,23 @@ pub enum ClientMessage {
     Ack { uid: u32 },
 }
 
+/// A message the browser encrypted, for the relay to send.
+#[derive(Debug, Deserialize)]
+pub struct Outgoing {
+    /// Recipient Chatmail address.
+    pub to: String,
+    /// Base64-encoded encrypted message body (PGP/MIME). The sender's
+    /// Autocrypt header travels inside it; a page loaded before that
+    /// change also sends `autocrypt_header_b64`, which is ignored.
+    pub body_b64: String,
+    /// The outer `Date` the client recorded inside the encryption, in
+    /// Unix seconds. Absent from a page that writes no inner headers.
+    pub outer_date: Option<i64>,
+    /// The `Message-ID` the client wrote inside the encryption, without
+    /// its angle brackets. Absent from a page that writes no inner headers.
+    pub message_id: Option<String>,
+}
+
 // Hand-written so the password never reaches a log.
 impl std::fmt::Debug for ClientMessage {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -55,16 +65,7 @@ impl std::fmt::Debug for ClientMessage {
                 .debug_struct("Auth")
                 .field("password", &"[REDACTED]")
                 .finish(),
-            Self::Send {
-                to,
-                body_b64,
-                autocrypt_header_b64,
-            } => f
-                .debug_struct("Send")
-                .field("to", to)
-                .field("body_b64", body_b64)
-                .field("autocrypt_header_b64", autocrypt_header_b64)
-                .finish(),
+            Self::Send(outgoing) => f.debug_tuple("Send").field(outgoing).finish(),
             Self::Fetch { since_uid } => f
                 .debug_struct("Fetch")
                 .field("since_uid", since_uid)

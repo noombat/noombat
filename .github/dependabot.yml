@@ -1,12 +1,13 @@
 # Dependabot configuration: keeps pinned dependencies current.
 #
-# Covers six ecosystems:
+# Covers six ecosystems, pip in two places:
 #   1. github-actions    SHA-pinned action references in workflows.
 #   2. cargo             Rust crate dependencies (Cargo.lock).
 #   3. npm               Frontend assets and Playwright test harness.
 #   4. docker            Base images in Dockerfiles.
 #   5. docker compose    Digest-pinned service images.
 #   6. pip               The reuse CLI the REUSE workflow installs.
+#   7. pip               Delta Chat, for the chat interop round trip.
 #
 # Minor and patch updates within each ecosystem are grouped into a
 # single pull request to reduce review noise. Major updates are
@@ -316,6 +317,33 @@ updates:
       semver-major-days: 7
     groups:
       reuse-minor-patch:
+        patterns:
+          - "*"
+        update-types:
+          - minor
+          - patch
+
+  # 7. pip: Delta Chat's RPC server and Python client, which ci-e2e.yml's
+  #    chat-interop job installs from .github/deltachat/requirements.txt,
+  #    each pinned with its hashes. One group, so a minor or patch release
+  #    moves both together; a major arrives as one pull request each, to
+  #    be landed together.
+  - package-ecosystem: pip
+    directory: /.github/deltachat
+    schedule:
+      interval: weekly
+      day: monday
+    labels:
+      - dependencies
+      - ci
+    commit-message:
+      prefix: "ci"
+      include: scope
+    cooldown:
+      default-days: 3
+      semver-major-days: 7
+    groups:
+      deltachat-minor-patch:
         patterns:
           - "*"
         update-types:

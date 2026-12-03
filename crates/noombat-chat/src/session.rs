@@ -24,7 +24,7 @@ use tokio_rustls::TlsConnector;
 use tracing::{debug, error, warn};
 
 use crate::mime_bridge;
-use crate::relay::{RelayConfig, ServerMessage};
+use crate::relay::{Outgoing, RelayConfig, ServerMessage};
 
 /// Type alias for the IMAP session over TLS.
 pub type ImapSession = async_imap::Session<tokio_rustls::client::TlsStream<tokio::net::TcpStream>>;
@@ -450,27 +450,70 @@ fn pgp_mime_body(boundary: &str, packets: &[u8]) -> String {
 /// Why [`send_message`] refuses a body before sending it.
 pub const NOT_ENCRYPTED: &str = "the message is not OpenPGP-encrypted";
 
-/// Send an encrypted message via SMTP.
-///
-/// Refuses a body that is not an encrypted OpenPGP message and nothing
-/// else, which the relay would refuse too. Otherwise armours it and
-/// constructs a valid PGP/MIME message (RFC 3156: `multipart/encrypted`
-/// with a `Version: 1` control part and the ciphertext payload) and
-/// delivers it via SMTPS.
-pub async fn send_message(
-    config: &RelayConfig,
-    from_addr: &str,
-    password: &str,
-    to_addr: &str,
-    body_b64: &str,
-    autocrypt_header_b64: Option<&str>,
-) -> Result<(), String> {
-    use lettre::transport::smtp::authentication::Credentials;
-    use lettre::transport::smtp::client::{Certificate, Tls, TlsParameters};
-    use lettre::{AsyncSmtpTransport, AsyncTransport, Tokio1Executor};
+/// How far back the outer `Date` of an encrypted message may be set:
+/// six days, as Delta Chat sets it, since some mail gateways refuse a
+/// `Date` more than seven days old.
+pub const OUTER_DATE_SPREAD_SECS: i64 = 6 * 24 * 3600;
 
+/// How far behind the server's a client's clock may run when it chose
+/// the outer `Date` itself.
+const OUTER_DATE_SLACK_SECS: i64 = 3600;
+
+/// The outer `Date` of a message sent at `now` (Unix seconds), given
+/// `asked`, the one the client chose and recorded inside the encryption.
+/// `asked` is kept when it lies within [`OUTER_DATE_SPREAD_SECS`] before
+/// `now`, or [`OUTER_DATE_SLACK_SECS`] earlier still, and is replaced by
+/// a time drawn at random from that spread when it does not: Delta Chat
+/// never writes a later one. With none asked, the page wrote no inner
+/// headers, so the real time goes outside, the only `Date` there is.
+fn outer_date(now: i64, asked: Option<i64>) -> i64 {
+    let earliest = now - OUTER_DATE_SPREAD_SECS - OUTER_DATE_SLACK_SECS;
+    match asked {
+        None => now,
+        Some(date) if (earliest..=now).contains(&date) => date,
+        Some(_) => now - rand::random_range(0..OUTER_DATE_SPREAD_SECS),
+    }
+}
+
+/// Why [`send_message`] refuses a message id the client sent.
+pub const BAD_MESSAGE_ID: &str = "the message id is not a random UUID at localhost";
+
+/// The `Message-ID` of a message, without its angle brackets, given
+/// `asked`, the one the client wrote inside the encryption: kept when it
+/// is a lowercase UUID at `localhost`, the form Delta Chat writes and the
+/// page makes, which can stand in a header; refused otherwise. With none
+/// asked, the page wrote no inner headers, so a new one of that form.
+fn message_id(asked: Option<&str>) -> Result<String, String> {
+    let Some(id) = asked else {
+        return Ok(format!("{}@localhost", uuid::Uuid::new_v4()));
+    };
+    let canonical = id
+        .strip_suffix("@localhost")
+        .and_then(|text| uuid::Uuid::try_parse(text).ok().map(|uuid| (text, uuid)))
+        .is_some_and(|(text, uuid)| uuid.hyphenated().to_string() == text);
+    if canonical {
+        Ok(id.to_owned())
+    } else {
+        Err(BAD_MESSAGE_ID.to_owned())
+    }
+}
+
+/// The message [`send_message`] sends from `from_addr` at `now` (Unix
+/// seconds), or why it is refused: a body that is not an encrypted
+/// OpenPGP message and nothing else, which the relay would refuse too, or
+/// a message id [`message_id`] refuses.
+///
+/// PGP/MIME (RFC 3156: `multipart/encrypted` with a `Version: 1` control
+/// part, then the ciphertext in armour) under the outer headers Delta
+/// Chat writes for encrypted mail, in its order: the bare sender address,
+/// the date [`outer_date`] gives, the message id the client wrote inside,
+/// the recipients hidden and `[...]` for the subject. The real values
+/// travel inside the encryption, where the client wrote them, the
+/// sender's Autocrypt header among them: as with Delta Chat, none is
+/// written outside.
+fn outgoing_message(from_addr: &str, now: i64, outgoing: &Outgoing) -> Result<String, String> {
     let ciphertext = B64
-        .decode(body_b64)
+        .decode(&outgoing.body_b64)
         .map_err(|e| format!("invalid base64 body: {e}"))?;
     if !noombat_openpgp::is_encrypted_packets(&ciphertext) {
         return Err(NOT_ENCRYPTED.to_owned());
@@ -479,39 +522,38 @@ pub async fn send_message(
     // lettre's Message builder does not support constructing RFC 3156's
     // two-part structure directly, so the raw MIME is assembled here.
     let boundary = format!("noombat-pgp-{:016x}", rand::random::<u64>());
-    let date = chrono::Utc::now().to_rfc2822();
+    let date = chrono::DateTime::from_timestamp(outer_date(now, outgoing.outer_date), 0)
+        .ok_or("the outer date is out of range")?
+        .to_rfc2822();
+    let message_id = message_id(outgoing.message_id.as_deref())?;
 
-    let mut headers = format!(
+    Ok(format!(
         "From: <{from_addr}>\r\n\
-         To: <{to_addr}>\r\n\
          Date: {date}\r\n\
+         Message-ID: <{message_id}>\r\n\
          MIME-Version: 1.0\r\n\
+         To: \"hidden-recipients\": ;\r\n\
+         Subject: [...]\r\n\
          Content-Type: multipart/encrypted; protocol=\"application/pgp-encrypted\"; \
-         boundary=\"{boundary}\"\r\n"
-    );
+         boundary=\"{boundary}\"\r\n\
+         \r\n{}",
+        pgp_mime_body(&boundary, &ciphertext)
+    ))
+}
 
-    // Inject the Autocrypt header if provided, after validation.
-    //
-    // The header is validated to prevent:
-    // 1. An `addr` attribute that does not match the authenticated
-    //    sender (spoofed key exchange).
-    // 2. An excessively large header that could abuse the SMTP
-    //    envelope (e.g. a multi-megabyte keydata payload).
-    if let Some(ac_b64) = autocrypt_header_b64
-        && let Ok(ac_bytes) = B64.decode(ac_b64)
-        && let Ok(ac_str) = String::from_utf8(ac_bytes)
-    {
-        if let Some(validated) = validate_autocrypt_header(&ac_str, from_addr) {
-            headers.push_str(&fold_header_value("Autocrypt", validated));
-        } else {
-            warn!(
-                from = %from_addr,
-                "Autocrypt header rejected: addr mismatch, oversized, or malformed"
-            );
-        }
-    }
+/// Send `outgoing` from `from_addr` via SMTPS, as [`outgoing_message`]
+/// writes it.
+pub async fn send_message(
+    config: &RelayConfig,
+    from_addr: &str,
+    password: &str,
+    outgoing: &Outgoing,
+) -> Result<(), String> {
+    use lettre::transport::smtp::authentication::Credentials;
+    use lettre::transport::smtp::client::{Certificate, Tls, TlsParameters};
+    use lettre::{AsyncSmtpTransport, AsyncTransport, Tokio1Executor};
 
-    let raw_message = format!("{headers}\r\n{}", pgp_mime_body(&boundary, &ciphertext));
+    let raw_message = outgoing_message(from_addr, chrono::Utc::now().timestamp(), outgoing)?;
 
     let creds = Credentials::new(from_addr.to_owned(), password.to_owned());
 
@@ -536,7 +578,7 @@ pub async fn send_message(
         .build();
 
     let from: lettre::Address = from_addr.parse().map_err(|e| format!("bad From: {e}"))?;
-    let to: lettre::Address = to_addr.parse().map_err(|e| format!("bad To: {e}"))?;
+    let to: lettre::Address = outgoing.to.parse().map_err(|e| format!("bad To: {e}"))?;
 
     let envelope = lettre::address::Envelope::new(Some(from), vec![to])
         .map_err(|e| format!("envelope construction failed: {e}"))?;
@@ -547,94 +589,6 @@ pub async fn send_message(
         .map_err(|e| format!("SMTP send failed: {e}"))?;
 
     Ok(())
-}
-
-/// Maximum total byte length of an Autocrypt header value that the
-/// relay will inject into an outgoing SMTP message. A typical
-/// Ed25519/Curve25519 Autocrypt header is approximately 200 bytes;
-/// an RSA-4096 header is approximately 6 KiB. The 16 384-byte
-/// ceiling accommodates any realistic key size with margin.
-const MAX_AUTOCRYPT_HEADER_BYTES: usize = 16_384;
-
-/// Validate an Autocrypt header value before injection into an
-/// SMTP message.
-///
-/// `Some` only when the `addr=` attribute matches `expected_sender`
-/// case-insensitively and the value fits [`MAX_AUTOCRYPT_HEADER_BYTES`].
-/// Deliberately lightweight: it checks the `addr` binding and the size,
-/// not the full Autocrypt grammar, because `autocrypt.ts` has already
-/// parsed and validated the header client-side.
-fn validate_autocrypt_header<'a>(header: &'a str, expected_sender: &str) -> Option<&'a str> {
-    if header.len() > MAX_AUTOCRYPT_HEADER_BYTES {
-        return None;
-    }
-
-    // Extract the `addr` attribute value from the semicolon-delimited header.
-    //
-    // `split_once('=')` splits at the *first* `=`, which is correct:
-    // attribute names never contain `=`, so everything after the first `=` is the value.
-    // For `keydata=AAAA==` this yields `("keydata", "AAAA==")` with the base64 padding intact.
-    // This function only inspects the `addr` attribute (whose value is an email address that
-    // never contains `=`), but the semantics are safe for all Autocrypt attributes.
-    let addr_value = header.split(';').map(str::trim).find_map(|part| {
-        let (key, value) = part.split_once('=')?;
-        if key.trim().eq_ignore_ascii_case("addr") {
-            Some(value.trim())
-        } else {
-            None
-        }
-    });
-
-    match addr_value {
-        Some(addr) if addr.eq_ignore_ascii_case(expected_sender) => Some(header),
-        _ => None,
-    }
-}
-
-/// Format a header field name and value as a folded RFC 5322 header line.
-///
-/// RFC 5322 §2.1.1 caps a line at 998 characters, which an Autocrypt
-/// header carrying a base64 OpenPGP key in `keydata` passes easily, so
-/// this inserts folding white space (CRLF and one space) at 76-character
-/// widths, matching RFC 2045's base64 convention and the ciphertext
-/// wrapping elsewhere in this module. The result ends with `\r\n`, ready
-/// to concatenate into the header block.
-fn fold_header_value(name: &str, value: &str) -> String {
-    // Maximum number of value characters per line. The first line
-    // carries the field name, colon, and space (`Name: `), so its
-    // available width is shorter.
-    const LINE_WIDTH: usize = 76;
-
-    let prefix = format!("{name}: ");
-    let first_line_budget = LINE_WIDTH.saturating_sub(prefix.len());
-
-    let mut out = String::with_capacity(prefix.len() + value.len() + value.len() / LINE_WIDTH * 3);
-    out.push_str(&prefix);
-
-    let bytes = value.as_bytes();
-    if bytes.len() <= first_line_budget {
-        // Short enough to fit on one line.
-        out.push_str(value);
-        out.push_str("\r\n");
-        return out;
-    }
-
-    // First line: fill up to first_line_budget.
-    out.push_str(&value[..first_line_budget]);
-    out.push_str("\r\n");
-
-    // Continuation lines: each prefixed with a single space (FWS).
-    let continuation_budget = LINE_WIDTH - 1; // 1 byte for the leading space
-    let mut pos = first_line_budget;
-    while pos < bytes.len() {
-        let end = (pos + continuation_budget).min(bytes.len());
-        out.push(' ');
-        out.push_str(&value[pos..end]);
-        out.push_str("\r\n");
-        pos = end;
-    }
-
-    out
 }
 
 #[cfg(test)]
@@ -739,7 +693,7 @@ OiIwENmeuWDbN7XsIs/6lqOs7RM0nFKjmA==
         }
     }
 
-    // ..... validate_autocrypt_header .....
+    // ..... send_message .....
 
     // A real OpenPGP message, made with GnuPG 2.4.8 for a throwaway key.
     const CIPHERTEXT_B64: &str = concat!(
@@ -749,19 +703,191 @@ OiIwENmeuWDbN7XsIs/6lqOs7RM0nFKjmA==
         "ulEjt8D59g1HCA8z0I+5L2WsvuRHPa1RLKTxdw1YeLs="
     );
 
+    /// The message id the pages in these tests wrote inside.
+    const ID: &str = "0b6f2c3e-8d41-4a5f-9e27-3c1d5a7b9f02@localhost";
+
+    /// A send of `body_b64` to b@chat.example.
+    fn to_b(body_b64: &str, outer_date: Option<i64>) -> Outgoing {
+        Outgoing {
+            to: "b@chat.example".to_owned(),
+            body_b64: body_b64.to_owned(),
+            outer_date,
+            message_id: Some(ID.to_owned()),
+        }
+    }
+
     /// Sends to a relay whose name never resolves, so anything past the
     /// encryption check ends as a connection error, not as its refusal.
     async fn send(body_b64: &str) -> Result<(), String> {
         let config = crate::relay::RelayConfig::from_domain("relay.invalid");
-        send_message(
-            &config,
-            "a@chat.example",
-            "pw",
-            "b@chat.example",
-            body_b64,
-            None,
-        )
-        .await
+        send_message(&config, "a@chat.example", "pw", &to_b(body_b64, None)).await
+    }
+
+    // ..... outgoing_message and outer_date .....
+
+    use mailparse::MailHeaderMap as _;
+
+    const NOW: i64 = 1_800_000_000;
+
+    fn outgoing(date: Option<i64>) -> String {
+        outgoing_message("a@chat.example", NOW, &to_b(CIPHERTEXT_B64, date)).expect("a message")
+    }
+
+    fn date_of(raw: &str) -> i64 {
+        let parsed = mailparse::parse_mail(raw.as_bytes()).expect("a parse");
+        let date = parsed.headers.get_first_value("Date").expect("a Date");
+        mailparse::dateparse(&date).expect("a date")
+    }
+
+    #[test]
+    fn the_outer_headers_hide_what_delta_chat_hides() {
+        let raw = outgoing(Some(NOW - 4321));
+        let parsed = mailparse::parse_mail(raw.as_bytes()).expect("a parse");
+        let header = |name: &str| parsed.headers.get_all_values(name);
+        assert_eq!(header("From"), ["<a@chat.example>"]);
+        assert_eq!(
+            mime_bridge::extract_from(raw.as_bytes()).expect("a parse"),
+            Some("a@chat.example".to_owned()),
+            "the relay reads the sender from this From"
+        );
+        assert_eq!(header("To"), ["\"hidden-recipients\": ;"]);
+        let to = parsed.headers.get_first_header("To").expect("a To");
+        match &mailparse::addrparse_header(to).expect("an address list")[..] {
+            [mailparse::MailAddr::Group(group)] => {
+                assert_eq!(group.group_name, "hidden-recipients");
+                assert!(group.addrs.is_empty(), "{:?}", group.addrs);
+            }
+            other => panic!("not one empty group: {other:?}"),
+        }
+        assert_eq!(header("Subject"), ["[...]"]);
+        assert_eq!(header("Message-ID"), [format!("<{ID}>")]);
+        assert_eq!(date_of(&raw), NOW - 4321);
+        assert!(header("Autocrypt").is_empty());
+        let names: Vec<String> = parsed.headers.iter().map(|h| h.get_key()).collect();
+        assert_eq!(
+            names,
+            [
+                "From",
+                "Date",
+                "Message-ID",
+                "MIME-Version",
+                "To",
+                "Subject",
+                "Content-Type"
+            ],
+            "Delta Chat's order"
+        );
+        assert_eq!(parsed.ctype.mimetype, "multipart/encrypted");
+        let payload = parsed.subparts[1].get_body_raw().expect("a payload");
+        let packets = B64.decode(CIPHERTEXT_B64).expect("a fixture");
+        assert_eq!(noombat_openpgp::dearmour(&payload, false), Some(packets));
+    }
+
+    #[test]
+    fn a_page_that_sends_no_message_id_gets_a_new_one_of_the_form_pages_send() {
+        let id = || {
+            let old = Outgoing {
+                message_id: None,
+                ..to_b(CIPHERTEXT_B64, None)
+            };
+            let raw = outgoing_message("a@chat.example", NOW, &old).expect("a message");
+            let parsed = mailparse::parse_mail(raw.as_bytes()).expect("a parse");
+            let value = parsed.headers.get_first_value("Message-ID").expect("one");
+            value
+                .strip_prefix('<')
+                .and_then(|v| v.strip_suffix('>'))
+                .expect("in angle brackets")
+                .to_owned()
+        };
+        let (first, second) = (id(), id());
+        assert_eq!(message_id(Some(&first)), Ok(first.clone()));
+        assert_ne!(first, second);
+    }
+
+    #[test]
+    fn a_message_id_of_another_form_is_refused() {
+        for bad in [
+            String::new(),
+            ID.to_uppercase().replace("@LOCALHOST", "@localhost"),
+            format!("<{ID}>"),
+            ID.replace("@localhost", "@chat.example"),
+            format!("{ID}\r\nBcc: <x@y.example>"),
+            ID.replace('-', ""),
+            format!("{{{}}}@localhost", &ID[..36]),
+            ID[1..].to_owned(),
+        ] {
+            let asked = Outgoing {
+                message_id: Some(bad.clone()),
+                ..to_b(CIPHERTEXT_B64, None)
+            };
+            assert_eq!(
+                outgoing_message("a@chat.example", NOW, &asked),
+                Err(BAD_MESSAGE_ID.to_owned()),
+                "{bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_outer_date_reads_as_the_page_writes_it_with_the_day_unpadded() {
+        // The page names this date in `HP-Outer: Date` with the same text
+        // (`mailDate` in the front end, tested on the same instant).
+        let raw = outgoing(Some(1_799_485_200));
+        assert!(
+            raw.contains("\r\nDate: Sat, 9 Jan 2027 09:00:00 +0000\r\n"),
+            "{raw}"
+        );
+    }
+
+    #[test]
+    fn a_page_that_asks_no_outer_date_has_its_real_date_written() {
+        assert_eq!(date_of(&outgoing(None)), NOW);
+    }
+
+    #[test]
+    fn a_date_the_client_could_not_have_chosen_is_replaced() {
+        for asked in [NOW + 1, NOW + OUTER_DATE_SLACK_SECS, 0] {
+            let date = date_of(&outgoing(Some(asked)));
+            assert!(
+                NOW - OUTER_DATE_SPREAD_SECS < date && date <= NOW,
+                "{asked} gave {}",
+                NOW - date
+            );
+        }
+    }
+
+    #[test]
+    fn the_clients_outer_date_is_kept_within_the_spread() {
+        let now = 1_800_000_000;
+        let earliest = now - OUTER_DATE_SPREAD_SECS - OUTER_DATE_SLACK_SECS;
+        for asked in [now, now - 1, now - OUTER_DATE_SPREAD_SECS, earliest] {
+            assert_eq!(outer_date(now, Some(asked)), asked, "{}", now - asked);
+        }
+        assert_eq!(outer_date(now, None), now);
+        for asked in [
+            earliest - 1,
+            now + 1,
+            now + OUTER_DATE_SLACK_SECS,
+            0,
+            i64::MAX,
+        ] {
+            for _ in 0..64 {
+                let date = outer_date(now, Some(asked));
+                assert!(
+                    (now - OUTER_DATE_SPREAD_SECS < date) && (date <= now),
+                    "{asked} gave {}",
+                    now - date
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_server_spreads_its_own_outer_dates() {
+        let now = 1_800_000_000;
+        let dates: std::collections::HashSet<i64> =
+            (0..64).map(|_| outer_date(now, Some(0))).collect();
+        assert!(dates.len() > 32, "{} distinct dates of 64", dates.len());
     }
 
     #[test]
@@ -1211,110 +1337,5 @@ OiIwENmeuWDbN7XsIs/6lqOs7RM0nFKjmA==
             .await
             .expect("a fetch");
         assert_eq!(last.newest, u32::MAX);
-    }
-
-    #[test]
-    fn valid_header_matching_addr() {
-        let header = "addr=alice@chat.noombat.social; prefer-encrypt=mutual; keydata=AAAA";
-        let result = validate_autocrypt_header(header, "alice@chat.noombat.social");
-        assert_eq!(result, Some(header));
-    }
-
-    #[test]
-    fn valid_header_case_insensitive_addr() {
-        let header = "addr=Alice@Chat.Noombat.Social; keydata=AAAA";
-        let result = validate_autocrypt_header(header, "alice@chat.noombat.social");
-        assert_eq!(result, Some(header));
-    }
-
-    #[test]
-    fn addr_mismatch_returns_none() {
-        let header = "addr=mallory@evil.example; keydata=AAAA";
-        let result = validate_autocrypt_header(header, "alice@chat.noombat.social");
-        assert!(result.is_none());
-    }
-
-    #[test]
-    fn missing_addr_returns_none() {
-        let header = "prefer-encrypt=mutual; keydata=AAAA";
-        let result = validate_autocrypt_header(header, "alice@chat.noombat.social");
-        assert!(result.is_none());
-    }
-
-    #[test]
-    fn oversized_header_returns_none() {
-        // Build a header that exceeds MAX_AUTOCRYPT_HEADER_BYTES.
-        let large_keydata = "A".repeat(MAX_AUTOCRYPT_HEADER_BYTES + 1);
-        let header = format!("addr=alice@example.com; keydata={large_keydata}");
-        let result = validate_autocrypt_header(&header, "alice@example.com");
-        assert!(result.is_none());
-    }
-
-    #[test]
-    fn keydata_with_base64_padding_does_not_break_split() {
-        // The `keydata` value contains `=` characters (base64 padding).
-        // `split_once('=')` must split at the first `=` (between the
-        // attribute name and value), not at the padding.
-        let header = "addr=alice@example.com; keydata=AAAA==";
-        let result = validate_autocrypt_header(header, "alice@example.com");
-        assert_eq!(result, Some(header));
-    }
-
-    #[test]
-    fn empty_header_returns_none() {
-        assert!(validate_autocrypt_header("", "alice@example.com").is_none());
-    }
-
-    // ..... fold_header_value .....
-
-    #[test]
-    fn short_value_not_folded() {
-        let result = fold_header_value("Autocrypt", "addr=a@b.c; keydata=AA");
-        assert_eq!(result, "Autocrypt: addr=a@b.c; keydata=AA\r\n");
-        // No continuation lines.
-        assert_eq!(result.matches("\r\n").count(), 1);
-    }
-
-    #[test]
-    fn long_value_folded_within_limit() {
-        // Generate a value longer than 76 characters.
-        let value = "addr=alice@chat.noombat.social; prefer-encrypt=mutual; keydata=".to_owned()
-            + &"A".repeat(200);
-        let result = fold_header_value("Autocrypt", &value);
-
-        // Every line (excluding the final empty split) must be at most 76
-        // characters (not counting the CRLF itself).
-        for line in result.trim_end_matches("\r\n").split("\r\n") {
-            assert!(
-                line.len() <= 76,
-                "line exceeds 76 characters ({} chars): {:?}",
-                line.len(),
-                line,
-            );
-        }
-
-        // The unfolded value (strip FWS) must reconstruct the original.
-        let unfolded = result
-            .strip_prefix("Autocrypt: ")
-            .unwrap()
-            .replace("\r\n ", "")
-            .replace("\r\n", "");
-        assert_eq!(unfolded, value);
-    }
-
-    #[test]
-    fn folded_continuation_lines_start_with_space() {
-        let value = "A".repeat(200);
-        let result = fold_header_value("X-Test", &value);
-        let lines: Vec<&str> = result.trim_end_matches("\r\n").split("\r\n").collect();
-        // First line starts with field name; continuation lines with a space.
-        assert!(lines[0].starts_with("X-Test: "));
-        for continuation in &lines[1..] {
-            assert!(
-                continuation.starts_with(' '),
-                "continuation line must start with a space: {:?}",
-                continuation,
-            );
-        }
     }
 }

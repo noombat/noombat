@@ -1,0 +1,23 @@
+# Delta Chat's RPC server and Python client for check 20 of
+# tests/chat-interop/run.sh, which ci-e2e.yml's chat-interop job installs,
+# each at an exact version and with the SHA-256 of every file PyPI
+# publishes for it: pip refuses a file whose hash is not listed, and
+# installs no package that is not. Neither depends on another package.
+# Dependabot's pip entry moves each pin with its hashes; keep the two at
+# the same release, as they speak one protocol.
+
+deltachat-rpc-client==2.69.0 \
+    --hash=sha256:5f8194a9f4fadb69b4613ccc46383cdabcdde840c03fea559222dc9a89156793 \
+    --hash=sha256:c9fe9d66822660b70251aa93f0f35acfe4c2000b83b6e150c2b0d66ce5e46dbd
+deltachat-rpc-server==2.69.0 \
+    --hash=sha256:262d107d4108d1847fe3a73eb59bb0b8ca84d501e40bcb7c1363ef649a89ba11 \
+    --hash=sha256:5deb54da18c452c0627eb95d1903671c10e1ed50e443bd83ff16c410a6716535 \
+    --hash=sha256:65c3445c566dfb14b2111e4a0205bc04427d1fcd8516991a4ab9bcf3dde0dc69 \
+    --hash=sha256:682c275e34ce3def2a17069225d667d2fde368d4c774eb3d51c8c2d952fef6ac \
+    --hash=sha256:6a8edc99ca575a1da6b3db1a37c8713724dacd4170c6b8a3473f4584124054a3 \
+    --hash=sha256:7fa04951bf72c6f7d56a555371a7236868f1005508b46a8ed285eded03be2546 \
+    --hash=sha256:8951349d8805e276ac574f7588a9a23759c33bc208443eafc48ab03361bf0c54 \
+    --hash=sha256:b8104b638aab6bfd10595fc2606b6955bbdea8433b7606cb8fd1e36b11c1b359 \
+    --hash=sha256:b9500ffd872feefd9e3dd46ea3d235a3a58a96cf9815a35af93dc7300ecee6e0 \
+    --hash=sha256:c84bda99d1c54e886ee9b498533ac98d2695a0164ef9ecce23b2c2eab9b41692 \
+    --hash=sha256:d01191e0dc9ac249d8a0f1b3f744ef59226c48ea3a98112a7d51312e47f23a94

@@ -303,12 +303,8 @@ async fn handle_ws(
                 .await;
             }
 
-            ClientMessage::Send {
-                to,
-                body_b64,
-                autocrypt_header_b64,
-            } => {
-                if noombat_chat::relay::is_sender_blocked(&pool, actor_id, &to).await {
+            ClientMessage::Send(outgoing) => {
+                if noombat_chat::relay::is_sender_blocked(&pool, actor_id, &outgoing.to).await {
                     let _ = send_json(
                         &mut socket,
                         &ServerMessage::Error {
@@ -320,20 +316,15 @@ async fn handle_ws(
                     continue;
                 }
 
-                match session::send_message(
-                    &relay_config,
-                    &chatmail_addr,
-                    &password,
-                    &to,
-                    &body_b64,
-                    autocrypt_header_b64.as_deref(),
-                )
-                .await
+                match session::send_message(&relay_config, &chatmail_addr, &password, &outgoing)
+                    .await
                 {
                     Ok(()) => {
-                        let _ = send_json(&mut socket, &ServerMessage::Sent { to }).await;
+                        let sent = ServerMessage::Sent { to: outgoing.to };
+                        let _ = send_json(&mut socket, &sent).await;
                     }
                     Err(e) => {
+                        let to = &outgoing.to;
                         warn!(from = %chatmail_addr, to = %to, error = %e, "SMTP send failed");
                         let _ = send_json(
                             &mut socket,
@@ -572,11 +563,51 @@ mod tests {
     fn an_acknowledgement_is_not_the_members_doing() {
         assert!(!is_members_doing(&ClientMessage::Ack { uid: 3 }));
         assert!(is_members_doing(&ClientMessage::Fetch { since_uid: 0 }));
-        assert!(is_members_doing(&ClientMessage::Send {
-            to: "b@chat.example".into(),
-            body_b64: String::new(),
-            autocrypt_header_b64: None,
-        }));
+        assert!(is_members_doing(&ClientMessage::Send(
+            noombat_chat::relay::Outgoing {
+                to: "b@chat.example".into(),
+                body_b64: String::new(),
+                outer_date: None,
+                message_id: None,
+            }
+        )));
+    }
+
+    #[test]
+    fn a_send_reads_with_or_without_its_newer_fields() {
+        let read = |json: &str| match serde_json::from_str::<ClientMessage>(json) {
+            Ok(ClientMessage::Send(outgoing)) => outgoing.outer_date,
+            other => panic!("not a send: {other:?}"),
+        };
+        // As pages loaded before the field existed send it.
+        assert_eq!(
+            read(r#"{"type":"send","to":"b@c.example","body_b64":""}"#),
+            None
+        );
+        assert_eq!(
+            read(r#"{"type":"send","to":"b@c.example","body_b64":"","outer_date":1800000000}"#),
+            Some(1_800_000_000)
+        );
+        let id = |json: &str| match serde_json::from_str::<ClientMessage>(json) {
+            Ok(ClientMessage::Send(outgoing)) => outgoing.message_id,
+            other => panic!("not a send: {other:?}"),
+        };
+        assert_eq!(
+            id(r#"{"type":"send","to":"b@c.example","body_b64":""}"#),
+            None
+        );
+        assert_eq!(
+            id(r#"{"type":"send","to":"b@c.example","body_b64":"","message_id":"m@localhost"}"#),
+            Some("m@localhost".to_owned())
+        );
+        // As pages loaded before the outer Autocrypt header was dropped
+        // send it: still a send, the field ignored.
+        assert_eq!(
+            read(
+                r#"{"type":"send","to":"b@c.example","body_b64":"","autocrypt_header_b64":"YQ==","outer_date":1800000000}"#
+            ),
+            Some(1_800_000_000)
+        );
     }
 
     #[test]

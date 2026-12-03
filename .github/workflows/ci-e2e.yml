@@ -734,6 +734,18 @@ jobs:
           pnpm install --frozen-lockfile
           pnpm exec playwright install --with-deps firefox
 
+      # Check 20 runs Delta Chat: its RPC server and Python client, each at
+      # an exact version and hash (.github/deltachat/requirements.txt),
+      # installed as wheels into a venv of their own, whose python3 and
+      # deltachat-rpc-server run.sh then finds first on PATH. The suite's
+      # other probes use the standard library only.
+      - name: Install Delta Chat for the round-trip check
+        run: |
+          python3 -m venv "$RUNNER_TEMP/deltachat"
+          "$RUNNER_TEMP/deltachat/bin/pip" install --require-hashes --only-binary=:all: \
+            -r .github/deltachat/requirements.txt
+          echo "$RUNNER_TEMP/deltachat/bin" >> "$GITHUB_PATH"
+
       # GitHub sets CI, and run.sh treats a skip as a failure when it is
       # set. Its skips are assertions that never ran, for want of a token,
       # a tool, or the packages installed above.

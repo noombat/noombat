@@ -4,8 +4,12 @@
 
 """Send one chat message over the relay WebSocket and report the outcome.
 
-Usage: send-probe.py BASE_URL SESSION_TOKEN CHATMAIL_PASSWORD RECIPIENT [BODY_FILE]
+Usage: send-probe.py BASE_URL SESSION_TOKEN CHATMAIL_PASSWORD RECIPIENT [BODY_FILE [OUTER_DATE MESSAGE_ID]]
 Exit 0 when the server confirms the send, 1 otherwise.
+
+With OUTER_DATE (Unix seconds) and MESSAGE_ID (without angle brackets),
+the frame carries them as the chat page's does, which records both
+inside the encryption and asks the server to write them outside.
 
 Sending is the only part of the Chatmail integration that leaves over
 SMTP, and SMTP resolves its TLS roots through lettre rather than through
@@ -129,11 +133,14 @@ def await_type(frames, wanted):
 
 
 def main():
-    if len(sys.argv) not in (5, 6):
+    if len(sys.argv) not in (5, 6, 8):
         print(__doc__.splitlines()[2], file=sys.stderr)
         return 2
     base, token, password, recipient = sys.argv[1:5]
-    if len(sys.argv) == 6:
+    asked = {}
+    if len(sys.argv) == 8:
+        asked = {"outer_date": int(sys.argv[6]), "message_id": sys.argv[7]}
+    if len(sys.argv) >= 6:
         with open(sys.argv[5], "rb") as body_file:
             body_bytes = body_file.read()
     else:
@@ -156,7 +163,8 @@ def main():
         # The server refuses a body that is not OpenPGP, and otherwise
         # armours it and wraps it as PGP/MIME.
         body = base64.b64encode(body_bytes).decode()
-        send_text(sock, json.dumps({"type": "send", "to": recipient, "body_b64": body}))
+        frame = {"type": "send", "to": recipient, "body_b64": body, **asked}
+        send_text(sock, json.dumps(frame))
         confirmed = await_type(frames, "sent")
 
         print(f"sent to {confirmed.get('to')}")

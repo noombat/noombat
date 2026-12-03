@@ -15,37 +15,20 @@
  */
 
 import { createSignal, onCleanup, onMount, For, Show, type JSX } from "solid-js";
-import {
-  encryptMessage,
-  decryptMessage,
-  decryptAndVerify,
-  keyFingerprint,
-  formatFingerprint,
-} from "./crypto";
-import { PeerStateTable, parseAutocryptHeader } from "./autocrypt";
+import { keyFingerprint, formatFingerprint } from "./crypto";
+import { PeerStateTable } from "./autocrypt";
 import { decryptBlob, encryptBlob, fetchBlob, storeBlob, type CredentialBlob } from "./blob";
 import { repairOwnKey, type PublishedKeyResult } from "./directory";
 import { KeyLookups, keyShown, resolveRecipient, type FoundKey } from "./recipient";
 import { deriveBlobKey, deriveBothKeys } from "../auth";
 import { provisionChat, type ProvisionResult } from "./provision";
 import { Received } from "./received";
+import { inOrder, openMessage } from "./incoming";
+import { composeSend, type SendFrame } from "./outgoing";
 import { reportMessage } from "./report";
 import { describeServerError, reconnectsAfter } from "./server-error";
 
 // ..... Base64 helpers .....
-
-/** Encode a Uint8Array to a base64 string without stack overflow.
- *  The spread operator in `String.fromCharCode(...arr)` exceeds the
- *  maximum call-stack argument count for arrays larger than ~100 KiB.
- *  This chunked approach avoids that limit. */
-function uint8ToBase64(bytes: Uint8Array): string {
-  const CHUNK = 0x8000; // 32 KiB per chunk
-  const parts: string[] = [];
-  for (let i = 0; i < bytes.length; i += CHUNK) {
-    parts.push(String.fromCharCode(...bytes.subarray(i, i + CHUNK)));
-  }
-  return btoa(parts.join(""));
-}
 
 /** Decode a base64 string to a Uint8Array. */
 function base64ToUint8(b64: string): Uint8Array {
@@ -613,8 +596,7 @@ export default function Chat(props: ChatProps): JSX.Element {
       }
 
       if (msg.type === "message" && msg.from && msg.body_b64 && received.take(msg.uid ?? 0)) {
-        // Decrypt asynchronously via OpenPGP.js.
-        void handleIncomingMessage(msg);
+        void inArrivalOrder(() => handleIncomingMessage(msg));
       }
 
       if (msg.type === "sent" && msg.to) {
@@ -644,71 +626,35 @@ export default function Chat(props: ChatProps): JSX.Element {
 
   // ..... Incoming message handler (async) .....
 
+  const inArrivalOrder = inOrder();
+
   async function handleIncomingMessage(msg: ServerMsg): Promise<void> {
     const sender = msg.from!;
-
-    // Update Autocrypt peer state first (if the message carried a
-    // header) so the sender's key is available for signature
-    // verification during decryption.
-    if (peerState && msg.autocrypt_header_b64) {
-      try {
-        const headerBytes = Uint8Array.from(atob(msg.autocrypt_header_b64), (c) => c.charCodeAt(0));
-        const headerStr = new TextDecoder().decode(headerBytes);
-        const parsed = parseAutocryptHeader(headerStr);
-        if (parsed) {
-          const ts = msg.timestamp ?? Math.floor(Date.now() / 1000);
-          const { mutated, keyChanged } = peerState.update({
-            from: sender,
-            effectiveDate: ts,
-            autocryptHeader: parsed,
-          });
-          if (mutated) {
-            peerStateDirty = true;
-            // The fingerprint shown, or where its key came from, may
-            // now be out of date.
-            if (showVerify()) void refreshPeerFingerprint();
-          }
-          if (keyChanged) {
-            // An already-known key was replaced. This is what an
-            // operator substituting its own key looks like from the
-            // client, so it is surfaced in the conversation rather
-            // than absorbed silently.
-            appendKeyChangeNotice(sender, ts);
-          }
-        }
-      } catch {
-        // Best-effort: peer state update failure is non-fatal.
-      }
+    const ts = msg.timestamp ?? Math.floor(Date.now() / 1000);
+    const key = privateKeyBytes;
+    const opened = await openMessage(key, peerState, {
+      from: sender,
+      ciphertext: base64ToUint8(msg.body_b64!),
+      autocryptB64: msg.autocrypt_header_b64 ?? null,
+      timestamp: ts,
+    });
+    if (opened.update.mutated) {
+      peerStateDirty = true;
+      // The fingerprint shown, or where its key came from, may
+      // now be out of date.
+      if (showVerify()) void refreshPeerFingerprint();
     }
-
-    // Decrypt the message body via OpenPGP.js. When the sender's
-    // public key is known, use decryptAndVerify to check the
-    // embedded signature.
-    const ciphertext = base64ToUint8(msg.body_b64!);
-    let body: string;
-    let signatureVerified: boolean | null = null;
-
-    try {
-      if (privateKeyBytes) {
-        // Look up the sender's public key for signature verification.
-        const senderKey = peerState?.getPublicKey(sender.trim().toLowerCase()) ?? null;
-
-        if (senderKey && senderKey.length > 0) {
-          // Decrypt and verify signature against known sender key.
-          const result = await decryptAndVerify(privateKeyBytes, senderKey, ciphertext);
-          body = result.plaintext;
-          signatureVerified = result.signatureVerified;
-        } else {
-          // No sender key available; decrypt without verification.
-          const plainBytes = await decryptMessage(privateKeyBytes, ciphertext);
-          body = new TextDecoder().decode(plainBytes);
-        }
-      } else {
-        body = strings().encryptionUnavailable;
-      }
-    } catch {
-      body = strings().decryptionFailed;
+    if (opened.update.keyChanged) {
+      // An already-known key was replaced. This is what an
+      // operator substituting its own key looks like from the
+      // client, so it is surfaced in the conversation rather
+      // than absorbed silently.
+      appendKeyChangeNotice(sender, ts);
     }
+    const body = key
+      ? (opened.text ?? strings().decryptionFailed)
+      : strings().encryptionUnavailable;
+    const signatureVerified = opened.signatureVerified;
 
     const chatMsg: ChatMessage = {
       id: `msg-${++msgCounter}`,
@@ -942,26 +888,24 @@ export default function Chat(props: ChatProps): JSX.Element {
     if ((resolved.adopted || to !== typed) && showVerify()) void refreshPeerFingerprint();
     const recipientKey = resolved.key;
 
-    // Encrypt the message body via OpenPGP.js.
-    const plainBytes = new TextEncoder().encode(body);
-    let cipherBytes: Uint8Array;
-
+    // The message under its real headers, our key among them, encrypted
+    // to the recipient; the frame says the outer date those headers name.
+    if (!privateKeyBytes) return;
+    let frame: SendFrame;
     try {
-      if (!privateKeyBytes) return;
-      cipherBytes = await encryptMessage(recipientKey, privateKeyBytes, plainBytes);
+      frame = await composeSend({
+        from: address(),
+        to,
+        text: body,
+        recipientKey,
+        privateKey: privateKeyBytes,
+        publicKey: publicKeyBytes,
+        now: Math.floor(Date.now() / 1000),
+      });
     } catch (err) {
       const detail = err instanceof Error ? err.message : String(err);
       setStatus(strings().encryptionFailed(detail));
       return;
-    }
-
-    const body_b64 = uint8ToBase64(cipherBytes);
-
-    // Build the Autocrypt header with our public key for key exchange.
-    let autocrypt_header_b64: string | null = null;
-    if (publicKeyBytes && publicKeyBytes.length > 0) {
-      const headerValue = `addr=${address()}; prefer-encrypt=mutual; keydata=${uint8ToBase64(publicKeyBytes)}`;
-      autocrypt_header_b64 = btoa(headerValue);
     }
 
     // The socket may have closed during a lookup.
@@ -969,14 +913,7 @@ export default function Chat(props: ChatProps): JSX.Element {
       setStatus(strings().disconnected);
       return;
     }
-    ws.send(
-      JSON.stringify({
-        type: "send",
-        to,
-        body_b64,
-        autocrypt_header_b64,
-      }),
-    );
+    ws.send(JSON.stringify(frame));
 
     setMessages((prev) => [
       ...prev,

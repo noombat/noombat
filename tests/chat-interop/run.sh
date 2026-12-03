@@ -19,6 +19,7 @@
 #        17. First contact between two web-client members, under Node; the push.
 #        18. Setting chat up again, with a new Chatmail password.
 #        19. First contact between two members in two browser contexts.
+#        20. A round trip with Delta Chat on the relay (deltachat-probe.py).
 #
 # Usage:
 #   tests/chat-interop/seed.sh tests/chat-interop/compose.yml
@@ -479,9 +480,13 @@ if [ -n "$ALICE_TOKEN" ] && [ -n "$BOB_TOKEN" ] && [ -n "${ALICE_CHATMAIL_PASSWO
     elif [ -z "$WORK" ] || [ ! -s "$WORK/cipher" ]; then
         skip "Chat send: gpg is needed to read the fixture message"
     else
+        # As the chat page sends: an outer Date it chose, two days back
+        # here, and a Message-ID of the form it makes, which 13 reads back.
+        ASKED_DATE=$(( $(date +%s) - 172800 ))
+        ASKED_ID="$(cat /proc/sys/kernel/random/uuid)@localhost"
         SEND_OUT=$("$(dirname "$0")/send-probe.py" \
           "$NOOMBAT" "$ALICE_TOKEN" "$ALICE_CHATMAIL_PASSWORD" \
-          "bob@${CHATMAIL_DOMAIN}" "$WORK/cipher" 2>&1)
+          "bob@${CHATMAIL_DOMAIN}" "$WORK/cipher" "$ASKED_DATE" "$ASKED_ID" 2>&1)
         SEND_CODE=$?
         if [ "$SEND_CODE" = "0" ]; then
             pass "Message sent to bob@${CHATMAIL_DOMAIN} over SMTP"
@@ -506,7 +511,7 @@ elif [ -z "${BOB_CHATMAIL_PASSWORD:-}" ]; then
     skip "Delivery: bob has no provisioned credential"
 else
     "$(dirname "$0")/fetch-probe.py" localhost 993 "bob@${CHATMAIL_DOMAIN}" \
-      "$BOB_CHATMAIL_PASSWORD" "alice@${CHATMAIL_DOMAIN}" 1 \
+      "$BOB_CHATMAIL_PASSWORD" "alice@${CHATMAIL_DOMAIN}" 1 "$WORK/headers.json" \
       > "$WORK/payloads" 2>"$WORK/fetch-errors"
     FETCH_CODE=$?
     if [ "$FETCH_CODE" = "2" ]; then
@@ -518,6 +523,24 @@ else
             pass "The message bob received is OpenPGP that his key opens"
         else
             fail "bob's key does not open the message he received"
+        fi
+        # The outer headers as the relay delivered them: what the server
+        # wrote, with nothing the relay added or changed.
+        if OUTER=$(ASKED_DATE="$ASKED_DATE" ASKED_ID="$ASKED_ID" python3 -c '
+import json, os, sys
+h = json.load(open(sys.argv[1]))
+wrong = [what for what, holds in (
+    ("Message-ID", h["Message-ID"] == ["<%s>" % os.environ["ASKED_ID"]]),
+    ("Date", len(h["Date"]) == 1 and h["date_unix"] == int(os.environ["ASKED_DATE"])),
+    ("To", h["To"] == ["\x22hidden-recipients\x22: ;"]),
+    ("Subject", h["Subject"] == ["[...]"]),
+    ("Autocrypt", h["Autocrypt"] == []),
+) if not holds]
+print(" ".join(wrong) if wrong else "ok", json.dumps(h))
+' "$WORK/headers.json" 2>&1) && [ "${OUTER%% *}" = ok ]; then
+            pass "bob's copy shows outside only the asked Date and Message-ID, hidden recipients and [...]"
+        else
+            fail "bob's copy has other outer headers than the server wrote: $OUTER"
         fi
     else
         fail "alice's message never reached bob's mailbox"
@@ -777,6 +800,50 @@ elif TWO_BROWSERS=$(cd "$HERE/../e2e" && NOOMBAT_DOMAIN="$NOOMBAT_DOMAIN" \
 and reads her reply"
 else
     fail "Two browsers failed: $(printf '%s' "$TWO_BROWSERS" | tail -n 40)"
+fi
+
+# 20. A round trip with Delta Chat on this relay. deltachat-probe.py makes
+# Delta Chat a mailbox and leaves its vCard, with its key; carol, set up
+# again for this (marked as needing it, and her hold after check 17
+# released), writes to it with the web client's modules under Node;
+# the probe checks what Delta Chat shows (sender, the whole text, no
+# subject, encrypted and signed, the real time, her Message-ID, one
+# message in a one-to-one chat) and replies; carol opens the reply and
+# verifies it against the key it brings.
+if ! command -v python3 >/dev/null 2>&1 || ! command -v deltachat-rpc-server >/dev/null 2>&1 \
+    || ! python3 -c 'import deltachat_rpc_client' 2>/dev/null; then
+    skip "Delta Chat round trip: deltachat-rpc-client and deltachat-rpc-server are not installed"
+elif [ ! -x "$VITEST" ]; then
+    skip "Delta Chat round trip: the frontend's packages are not installed"
+elif ! db_sql "UPDATE actors SET chat_set_up_at = NULL, \
+chat_requires_reprovisioning = TRUE WHERE username = 'carol'" > /dev/null; then
+    fail "Delta Chat round trip: carol's setup could not be released through the stack's database"
+else
+    DC_DIR=$(mktemp -d)
+    "$HERE/deltachat-probe.py" "$DC_DIR" "$CHATMAIL_ADMIN" "$CHATMAIL_ADMIN_SECRET" \
+        "$CHATMAIL_DOMAIN" > "$DC_DIR/probe.log" 2>&1 &
+    DC_PID=$!
+    CAROL_TOKEN=$(token_for carol "$CHAT_CAROL_AUTH_KEY")
+    if DC_NODE=$(cd "$HERE/../../frontend" && NOOMBAT_URL="$NOOMBAT" \
+          NOOMBAT_DOMAIN="$NOOMBAT_DOMAIN" CHAT_DOMAIN="$CHATMAIL_DOMAIN" \
+          CAROL_TOKEN="$CAROL_TOKEN" CAROL_AUTH_KEY="$CHAT_CAROL_AUTH_KEY" \
+          DELTACHAT_DIR="$DC_DIR" \
+          "$VITEST" run --config vitest.interop.config.ts interop/deltachat 2>&1); then
+        DC_NODE_OK=yes
+    else
+        DC_NODE_OK=""
+    fi
+    wait "$DC_PID"
+    DC_CODE=$?
+    DC_VERSION=$(sed -n 's/^ok: Delta Chat \([^ ]*\) signed in .*/\1/p' "$DC_DIR/probe.log")
+    if [ -n "$DC_NODE_OK" ] && [ "$DC_CODE" -eq 0 ]; then
+        pass "Delta Chat round trip (${DC_VERSION}): it shows carol's message whole, encrypted, \
+at its time and once, and she reads its reply"
+    else
+        fail "Delta Chat round trip failed (probe exit $DC_CODE): \
+$(grep -v '^ok:' "$DC_DIR/probe.log" | tail -n 20) $(printf '%s' "$DC_NODE" | tail -n 30)"
+    fi
+    rm -rf "$DC_DIR"
 fi
 
 # ..... Summary .....
