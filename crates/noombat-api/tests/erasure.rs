@@ -233,6 +233,37 @@ async fn erasure_removes_the_published_chat_key(pool: PgPool) {
     );
 }
 
+/// The credentials, the peer state and the history key, as stored.
+type SealedColumns = (Option<Vec<u8>>, Option<Vec<u8>>, Option<Vec<u8>>);
+
+/// Every sealed chat column goes: the credentials, the peer state and the
+/// history key, which nothing else ever clears.
+#[ignore = "requires a database; run with --include-ignored"]
+#[sqlx::test(migrations = "../../migrations")]
+async fn erasure_clears_every_sealed_chat_column(pool: PgPool) {
+    let actor_id = insert_actor(&pool, "leaver", Some(GRACE_DAYS + 1)).await;
+    sqlx::query(
+        "UPDATE actors SET chatmail_addr = 'leaver@chat.noombat.example', \
+             chatmail_cred = '\\x01', chat_peer_state = '\\x02', chat_history_key = '\\x03' \
+         WHERE id = $1",
+    )
+    .bind(actor_id)
+    .execute(&pool)
+    .await
+    .expect("sealed columns");
+
+    noombat_api::erasure::sweep(&pool, &no_search(), &test_media().store(), GRACE_DAYS).await;
+
+    let left: SealedColumns = sqlx::query_as(
+        "SELECT chatmail_cred, chat_peer_state, chat_history_key FROM actors WHERE id = $1",
+    )
+    .bind(actor_id)
+    .fetch_one(&pool)
+    .await
+    .expect("the row is kept");
+    assert_eq!(left, (None, None, None));
+}
+
 /// A second sweep is a no-op.
 ///
 /// `tombstone_actor` does not clear `deletion_requested_at`, so without

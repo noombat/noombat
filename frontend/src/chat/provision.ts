@@ -88,11 +88,13 @@ async function setUp(blobKey: CryptoKey, authKey: string): Promise<ProvisionResu
   if (provResp.status === 429) return { status: "too_soon" };
   if (!provResp.ok) return { status: "failed" };
 
-  const { chatmail_addr, chatmail_password, chat_setup } = (await provResp.json()) as {
-    chatmail_addr: string;
-    chatmail_password: string;
-    chat_setup: number;
-  };
+  const { chatmail_addr, chatmail_password, chat_setup, chatmail_cred_revision } =
+    (await provResp.json()) as {
+      chatmail_addr: string;
+      chatmail_password: string;
+      chat_setup: number;
+      chatmail_cred_revision: number;
+    };
 
   // 2. Generate an OpenPGP key pair for the Chatmail address.
   const { generateKeyPair } = await import("./crypto");
@@ -105,13 +107,13 @@ async function setUp(blobKey: CryptoKey, authKey: string): Promise<ProvisionResu
     chatmailPassword: chatmail_password,
     publicKeyB64: uint8ToBase64(keyPair.publicKey),
     privateKeyB64: uint8ToBase64(keyPair.privateKey),
-    peerStateJson: null,
   };
 
   const encrypted = await encryptBlob(blobKey, blob, chatmail_addr);
 
-  // 4. Store the encrypted blob on the server, for this setup.
-  const stored = await storeBlob(encrypted, chat_setup);
+  // 4. Store the encrypted blob on the server, for this setup, over the
+  //    revision the setup left.
+  const stored = await storeBlob(encrypted, chat_setup, chatmail_cred_revision);
   if (stored !== "stored") return { status: stored === "superseded" ? "superseded" : "failed" };
 
   // 5. Publish the public key. Never before step 4: a key whose private

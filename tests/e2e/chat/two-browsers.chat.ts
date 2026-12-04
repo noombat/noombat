@@ -14,9 +14,24 @@
 // reply reaches him. Connected again, her page asks only for messages
 // newer than it holds; told the mailbox's UIDs were assigned again, it
 // asks for all of them; either way it shows each message once. Signed out
-// in another tab, frank's open chat stops at his next message.
+// in another tab, frank's open chat stops at his next message. grace's page
+// makes her history key, reads her peer state at unlock, and stores it,
+// sealed, once his message has changed it; frank's stores his once it holds
+// her published key, before her reply reaches it. Each of these is awaited
+// as the page's own request, since the stack answers 429 past 120 requests
+// a minute. Last, grace's page meets a setup number moved on, as after chat
+// was set up again or her password changed elsewhere: at unlock it says so
+// in the unlock form, which her next attempt clears; once unlocked, in a
+// lasting alert. An attempt to unlock that gets no answer says so too.
 
-import { expect, test, type Browser, type Page, type WebSocketRoute } from "@playwright/test";
+import {
+  expect,
+  test,
+  type Browser,
+  type Page,
+  type Route,
+  type WebSocketRoute,
+} from "@playwright/test";
 import { signOut } from "../session";
 
 const DOMAIN = process.env.NOOMBAT_DOMAIN ?? "test.local";
@@ -26,6 +41,9 @@ const FRANK = `frank@${CHAT_DOMAIN}`;
 
 /** Deriving keys from a password and a relay round trip take a while. */
 const SLOW = { timeout: 60_000 };
+
+const SET_UP_ELSEWHERE = "Chat was set up in another tab or on another device.";
+const UNLOCK_FAILED = "Chat could not be unlocked just now. Try again.";
 
 function password(name: string): string {
   const value = process.env[name];
@@ -97,6 +115,27 @@ async function routeChatSocket(page: Page) {
   };
 }
 
+/** The page's next answer to a `method` request for the sealed column at
+ *  `path`. */
+function sealedAnswer(page: Page, method: string, path: string) {
+  return page.waitForResponse(
+    (resp) => resp.request().method() === method && new URL(resp.url()).pathname === path,
+    { timeout: 90_000 },
+  );
+}
+
+/** Answers a read of a sealed column as the server does once the setup
+ *  number has moved past `setup`, by a newer setup or a password change. */
+function movedOn(setup: number) {
+  return (route: Route) =>
+    route.request().method() === "GET"
+      ? route.fulfill({
+          status: 404,
+          headers: { "Noombat-Chat-Revision": "0", "Noombat-Chat-Setup": String(setup + 1) },
+        })
+      : route.fallback();
+}
+
 /** Waits for the chat page's own view, which shows once chat is unlocked. */
 async function chatOpen(page: Page): Promise<void> {
   await expect(page.getByPlaceholder("Write a message…")).toBeVisible(SLOW);
@@ -149,6 +188,9 @@ function shown(page: Page, body: string) {
 }
 
 test("first contact on a published key, with its fingerprint, and a reply", async ({ browser }) => {
+  // Two pages' syncs, every 30 seconds, a minute's pause, and seven attempts
+  // to unlock.
+  test.setTimeout(300_000);
   const gracePassword = password("CHAT_GRACE_PASSWORD");
   const frankPassword = password("CHAT_FRANK_PASSWORD");
 
@@ -156,17 +198,28 @@ test("first contact on a published key, with its fingerprint, and a reply", asyn
   const grace = await signIn(browser, "grace", gracePassword);
   const graceSocket = await routeChatSocket(grace);
   await grace.route("**/api/v1/me/chat_key", (route) => route.abort());
+  // Unlocking after setup makes the key her browsers will seal history under.
+  const historyKeyMade = sealedAnswer(grace, "PUT", "/api/v1/me/chat_history_key");
   await setUpChat(grace, gracePassword);
+  expect((await historyKeyMade).status()).toBe(204);
   expect(await keyLookup(grace, GRACE)).toBe(404);
   // A new page load first, so nothing the setup's page still had to send
   // gets through: only the unlock below can publish.
   await grace.goto("/chat");
   await grace.unroute("**/api/v1/me/chat_key");
+  // Unlocking reads her peer state, none yet; the first sync after a
+  // change stores it.
+  const peersRead = sealedAnswer(grace, "GET", "/api/v1/me/chat_peer_state");
   await unlock(grace, gracePassword);
+  expect((await peersRead).status()).toBe(404);
+  const setup = Number(await (await peersRead).headerValue("noombat-chat-setup"));
+  expect(setup, "the read names the setup").toBeGreaterThan(0);
+  const peersStored = sealedAnswer(grace, "PUT", "/api/v1/me/chat_peer_state");
   await expect.poll(() => keyLookup(grace, GRACE), SLOW).toBe(200);
 
   const frank = await signIn(browser, "frank", frankPassword);
   await setUpChat(frank, frankPassword);
+  const frankPeersStored = sealedAnswer(frank, "PUT", "/api/v1/me/chat_peer_state");
 
   // frank names grace by handle; the page finds her address and the key
   // her instance publishes, and says so with its fingerprint.
@@ -188,8 +241,11 @@ test("first contact on a published key, with its fingerprint, and a reply", asyn
   await grace.getByRole("button", { name: "Verify keys" }).click();
   await expect(fingerprintIn(grace, "Your fingerprint")).toHaveText(announced ?? "", SLOW);
 
-  // grace reads it, signed by frank, and answers from her contacts.
+  // grace reads it, signed by frank, and answers from her contacts. Before
+  // she does, his page has stored the key it adopted, the only change it
+  // has made.
   await expect(received(grace, "Hello grace, from frank.")).toBeVisible(SLOW);
+  expect((await frankPeersStored).status()).toBe(204);
   await grace.getByRole("button", { name: FRANK }).click();
   await grace.getByPlaceholder("Write a message…").fill("Hello frank, from grace.");
   await grace.getByRole("button", { name: "Send", exact: true }).click();
@@ -236,4 +292,35 @@ test("first contact on a published key, with its fingerprint, and a reply", asyn
   // Long enough for the first reconnection, a second or so after a close.
   await frank.waitForEvent("websocket", { timeout: 5_000 }).catch(() => undefined);
   expect(reopened, "the page connected again after its session ended").toHaveLength(0);
+
+  // grace's page stored the key frank's messages brought, sealed, at its
+  // next sync, which runs every 30 seconds.
+  expect((await peersStored).status()).toBe(204);
+
+  // The stack answers 429 past 120 requests a minute from one address, and
+  // the steps above come near it: a minute passes before the unlocks below.
+  await new Promise((resolve) => setTimeout(resolve, 61_000));
+  // Unlocking reads the peer state, and stops there.
+  await grace.route("**/api/v1/me/chat_peer_state", movedOn(setup));
+  await grace.goto("/chat");
+  await grace.getByPlaceholder("Password").fill(gracePassword);
+  await grace.getByRole("button", { name: "Unlock" }).click();
+  await expect(grace.getByText(SET_UP_ELSEWHERE)).toBeVisible(SLOW);
+  await expect(grace.getByPlaceholder("Write a message…")).toHaveCount(0);
+  // Her next attempt says only what happened to it.
+  await grace.getByPlaceholder("Password").fill(`${gracePassword}-not`);
+  await grace.getByRole("button", { name: "Unlock" }).click();
+  await expect(grace.getByText("Incorrect password.")).toBeVisible(SLOW);
+  await expect(grace.getByText(SET_UP_ELSEWHERE)).toHaveCount(0);
+  // An attempt that gets no answer, as with no network, says so.
+  await grace.route("**/api/v1/me/chatmail_cred", (route) => route.abort());
+  await grace.getByRole("button", { name: "Unlock" }).click();
+  await expect(grace.getByText(UNLOCK_FAILED)).toBeVisible(SLOW);
+  await expect(grace.getByText("Incorrect password.")).toHaveCount(0);
+  await grace.unroute("**/api/v1/me/chatmail_cred");
+  // Unlocked, the page reads the history key, and stops writing there.
+  await grace.unroute("**/api/v1/me/chat_peer_state");
+  await grace.route("**/api/v1/me/chat_history_key", movedOn(setup));
+  await unlock(grace, gracePassword);
+  await expect(grace.getByRole("alert").filter({ hasText: SET_UP_ELSEWHERE })).toBeVisible(SLOW);
 });

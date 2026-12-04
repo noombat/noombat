@@ -21,8 +21,10 @@ pub struct PublishedKey {
     pub key: Vec<u8>,
 }
 
-/// The detail of a write refused for naming a setup a newer one replaced.
-const SET_UP_AGAIN: &str = "chat was set up again in another tab or on another device";
+/// The detail of a write refused for naming a setup number a newer setup or
+/// a password change has moved past.
+const SET_UP_AGAIN: &str =
+    "chat was set up again, or the password changed, in another tab or on another device";
 
 /// Store `key` as `actor_id`'s chat key, once it has passed the structural
 /// check for `address`, their chat address. Refused when that is no longer
@@ -77,13 +79,15 @@ pub async fn publish(
 }
 
 /// A chat setup just made: the address, the relay password the browser
-/// keeps in the credentials, and the setup's number, which every write of
-/// the credentials or the published key must name.
+/// keeps in the credentials, the setup's number, which every write of the
+/// credentials or the published key must name, and the revision of the
+/// credentials the setup cleared, which storing the new ones must name.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Setup {
     pub address: String,
     pub password: String,
     pub generation: i64,
+    pub revision: i64,
 }
 
 /// How long the relay is given to make or rotate an account: the sidecar
@@ -107,10 +111,12 @@ pub const SET_UP_REST: Duration = Duration::from_secs(60);
 ///
 /// The setup is claimed first, in a statement of its own: a new number,
 /// the old credentials and published key forgotten, and the account held
-/// for twice `relay_timeout`. From then on nothing an older setup sends is
-/// stored, even if this one fails. `relay` then makes the relay account,
-/// outside any transaction and within `relay_timeout`, given the address
-/// the member already has, and returns the address and its new password.
+/// for twice `relay_timeout`. The peer state and the history key are
+/// kept: they are sealed under the password, not the setup. From then on
+/// nothing an older setup sends is stored, even if this one fails.
+/// `relay` then makes the relay account, outside any transaction and
+/// within `relay_timeout`, given the address the member already has, and
+/// returns the address and its new password.
 /// The address is kept only while this is still the newest setup and the
 /// account may still chat. The mailbox is kept.
 pub async fn set_up<F, Fut>(
@@ -124,22 +130,23 @@ where
     Fut: Future<Output = Result<(String, String)>>,
 {
     let mut tx = pool.begin().await?;
-    let claimed: Option<(i64, Option<String>)> = sqlx::query_as(
+    let claimed: Option<(i64, i64, Option<String>)> = sqlx::query_as(
         "UPDATE actors SET chat_setup_generation = chat_setup_generation + 1, \
-             chatmail_cred = NULL, chat_requires_reprovisioning = FALSE, \
+             chatmail_cred = NULL, chatmail_cred_revision = chatmail_cred_revision + 1, \
+             chat_requires_reprovisioning = FALSE, \
              chat_setup_until = now() + make_interval(secs => $2) \
          WHERE id = $1 AND actor_status IN ('active', 'silenced') \
            AND (chatmail_cred IS NULL OR chat_requires_reprovisioning) \
            AND (chat_setup_until IS NULL OR chat_setup_until < now()) \
            AND (chat_set_up_at IS NULL OR chat_set_up_at <= now() - make_interval(secs => $3)) \
-         RETURNING chat_setup_generation, chatmail_addr",
+         RETURNING chat_setup_generation, chatmail_cred_revision, chatmail_addr",
     )
     .bind(actor_id)
     .bind(relay_timeout.as_secs_f64() * 2.0)
     .bind(SET_UP_REST.as_secs_f64())
     .fetch_optional(&mut *tx)
     .await?;
-    let Some((generation, address)) = claimed else {
+    let Some((generation, revision, address)) = claimed else {
         drop(tx);
         let (may_chat, under_way, usable): (bool, bool, bool) = sqlx::query_as(
             "SELECT actor_status IN ('active', 'silenced'), \
@@ -216,6 +223,7 @@ where
         address,
         password,
         generation,
+        revision,
     })
 }
 
@@ -235,42 +243,198 @@ async fn refused(pool: &PgPool, actor_id: Uuid) -> Result<NoombatError> {
     })
 }
 
+/// One of a member's sealed columns as stored: the bytes, if any, and the
+/// revision a write of it must name.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Sealed {
+    pub bytes: Option<Vec<u8>>,
+    pub revision: i64,
+}
+
+/// The detail of a write naming a revision another write has moved on.
+const WRITTEN_MEANWHILE: &str = "written meanwhile in another tab or on another device";
+
 /// The member's encrypted chat credentials, if stored, and the number of
 /// the setup they belong to.
-pub async fn credentials(pool: &PgPool, actor_id: Uuid) -> Result<(Option<Vec<u8>>, i64)> {
-    Ok(
-        sqlx::query_as("SELECT chatmail_cred, chat_setup_generation FROM actors WHERE id = $1")
-            .bind(actor_id)
-            .fetch_one(pool)
-            .await?,
+pub async fn credentials(pool: &PgPool, actor_id: Uuid) -> Result<(Sealed, i64)> {
+    let (bytes, revision, generation) = sqlx::query_as(
+        "SELECT chatmail_cred, chatmail_cred_revision, chat_setup_generation \
+         FROM actors WHERE id = $1",
     )
+    .bind(actor_id)
+    .fetch_one(pool)
+    .await?;
+    Ok((Sealed { bytes, revision }, generation))
 }
 
 /// Store `blob` as the member's encrypted chat credentials, for setup
-/// `generation`. Refused once a newer setup has replaced it, whose relay
-/// password the older credentials no longer hold, and once the account may
-/// no longer chat or has been erased, which a tab still open would
-/// otherwise write the credentials back onto.
+/// `generation`, over `revision`, and return the revision now stored.
+/// Refused once a newer setup has replaced it, whose relay password the
+/// older credentials no longer hold; as stale once another write has moved
+/// the revision on; and once the account may no longer chat or has been
+/// erased, which a tab still open would otherwise write the credentials
+/// back onto.
 pub async fn store_credentials(
     pool: &PgPool,
     actor_id: Uuid,
     generation: i64,
+    revision: i64,
     blob: &[u8],
-) -> Result<()> {
-    let stored = sqlx::query(
-        "UPDATE actors SET chatmail_cred = $3 \
-         WHERE id = $1 AND chat_setup_generation = $2 AND chatmail_addr IS NOT NULL \
-           AND actor_status IN ('active', 'silenced')",
+) -> Result<i64> {
+    let stored: Option<i64> = sqlx::query_scalar(
+        "UPDATE actors SET chatmail_cred = $4, chatmail_cred_revision = chatmail_cred_revision + 1 \
+         WHERE id = $1 AND chat_setup_generation = $2 AND chatmail_cred_revision = $3 \
+           AND chatmail_addr IS NOT NULL AND actor_status IN ('active', 'silenced') \
+         RETURNING chatmail_cred_revision",
     )
     .bind(actor_id)
     .bind(generation)
+    .bind(revision)
     .bind(blob)
-    .execute(pool)
+    .fetch_optional(pool)
     .await?;
-    if stored.rows_affected() == 0 {
-        return Err(refused(pool, actor_id).await?);
+    match stored {
+        Some(revision) => Ok(revision),
+        None => Err(refused_credentials(pool, actor_id, generation).await?),
     }
-    Ok(())
+}
+
+/// Why a write of the credentials was refused: an account that may no
+/// longer chat, a newer setup or none that kept an address, or another
+/// write.
+async fn refused_credentials(
+    pool: &PgPool,
+    actor_id: Uuid,
+    generation: i64,
+) -> Result<NoombatError> {
+    let (may_chat, current): (bool, bool) = sqlx::query_as(
+        "SELECT actor_status IN ('active', 'silenced'), \
+                chat_setup_generation = $2 AND chatmail_addr IS NOT NULL \
+         FROM actors WHERE id = $1",
+    )
+    .bind(actor_id)
+    .bind(generation)
+    .fetch_one(pool)
+    .await?;
+    Ok(match (may_chat, current) {
+        (false, _) => NoombatError::Forbidden,
+        (true, false) => NoombatError::Conflict(SET_UP_AGAIN.into()),
+        (true, true) => NoombatError::Stale(WRITTEN_MEANWHILE.into()),
+    })
+}
+
+/// The member's sealed peer state: what they hold of their correspondents'
+/// keys, with the setup number now current, which a tab that unlocked
+/// under an older one reads as the sign that its writes will be refused.
+pub async fn peer_state(pool: &PgPool, actor_id: Uuid) -> Result<(Sealed, i64)> {
+    let (bytes, revision, generation) = sqlx::query_as(
+        "SELECT chat_peer_state, chat_peer_state_revision, chat_setup_generation \
+         FROM actors WHERE id = $1",
+    )
+    .bind(actor_id)
+    .fetch_one(pool)
+    .await?;
+    Ok((Sealed { bytes, revision }, generation))
+}
+
+/// Store `bytes` as the member's sealed peer state, for setup `generation`,
+/// over `revision`, and return the revision now stored. Refused once a
+/// newer setup or a password change has moved the setup number past
+/// `generation`, since the tab writing holds the old password's key; as
+/// stale once another write has moved the revision on; and while the
+/// account may not chat or has no chat address, as after an erasure.
+pub async fn store_peer_state(
+    pool: &PgPool,
+    actor_id: Uuid,
+    generation: i64,
+    revision: i64,
+    bytes: &[u8],
+) -> Result<i64> {
+    let stored: Option<i64> = sqlx::query_scalar(
+        "UPDATE actors SET chat_peer_state = $4, \
+             chat_peer_state_revision = chat_peer_state_revision + 1 \
+         WHERE id = $1 AND chat_setup_generation = $2 AND chat_peer_state_revision = $3 \
+           AND chatmail_addr IS NOT NULL AND actor_status IN ('active', 'silenced') \
+         RETURNING chat_peer_state_revision",
+    )
+    .bind(actor_id)
+    .bind(generation)
+    .bind(revision)
+    .bind(bytes)
+    .fetch_optional(pool)
+    .await?;
+    match stored {
+        Some(revision) => Ok(revision),
+        None => Err(refused_sealed(pool, actor_id, generation).await?),
+    }
+}
+
+/// The member's sealed history key, with the setup number now current, as
+/// for [`peer_state`].
+pub async fn history_key(pool: &PgPool, actor_id: Uuid) -> Result<(Sealed, i64)> {
+    let (bytes, revision, generation) = sqlx::query_as(
+        "SELECT chat_history_key, chat_history_key_revision, chat_setup_generation \
+         FROM actors WHERE id = $1",
+    )
+    .bind(actor_id)
+    .fetch_one(pool)
+    .await?;
+    Ok((Sealed { bytes, revision }, generation))
+}
+
+/// Store `bytes` as the member's sealed history key, for setup
+/// `generation`, only while none is stored and the revision is still
+/// `revision`, and return the revision now stored. A key once made is never
+/// replaced here, so two browsers making one at once keep the first, and
+/// the second, refused as stale, reads it. Refused, as the peer state is,
+/// once the setup number has moved past `generation`, and while the account
+/// may not chat or has no chat address.
+pub async fn create_history_key(
+    pool: &PgPool,
+    actor_id: Uuid,
+    generation: i64,
+    revision: i64,
+    bytes: &[u8],
+) -> Result<i64> {
+    let stored: Option<i64> = sqlx::query_scalar(
+        "UPDATE actors SET chat_history_key = $4, \
+             chat_history_key_revision = chat_history_key_revision + 1 \
+         WHERE id = $1 AND chat_setup_generation = $2 \
+           AND chat_history_key IS NULL AND chat_history_key_revision = $3 \
+           AND chatmail_addr IS NOT NULL AND actor_status IN ('active', 'silenced') \
+         RETURNING chat_history_key_revision",
+    )
+    .bind(actor_id)
+    .bind(generation)
+    .bind(revision)
+    .bind(bytes)
+    .fetch_optional(pool)
+    .await?;
+    match stored {
+        Some(revision) => Ok(revision),
+        None => Err(refused_sealed(pool, actor_id, generation).await?),
+    }
+}
+
+/// Why a write of the peer state or the history key was refused: an
+/// account that may no longer chat, one with no chat address, a setup
+/// number moved past `generation`, or another write first.
+async fn refused_sealed(pool: &PgPool, actor_id: Uuid, generation: i64) -> Result<NoombatError> {
+    let (may_chat, has_address, current): (bool, bool, bool) = sqlx::query_as(
+        "SELECT actor_status IN ('active', 'silenced'), chatmail_addr IS NOT NULL, \
+                chat_setup_generation = $2 \
+         FROM actors WHERE id = $1",
+    )
+    .bind(actor_id)
+    .bind(generation)
+    .fetch_one(pool)
+    .await?;
+    Ok(match (may_chat, has_address, current) {
+        (false, _, _) => NoombatError::Forbidden,
+        (true, false, _) => NoombatError::BadRequest("chat is not set up for this account".into()),
+        (true, true, false) => NoombatError::Conflict(SET_UP_AGAIN.into()),
+        (true, true, true) => NoombatError::Stale(WRITTEN_MEANWHILE.into()),
+    })
 }
 
 /// The key published by the local member whose chat address is `address`,

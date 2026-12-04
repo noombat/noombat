@@ -16,8 +16,9 @@
 
 import { createSignal, onCleanup, onMount, For, Show, type JSX } from "solid-js";
 import { keyFingerprint, formatFingerprint } from "./crypto";
-import { PeerStateTable } from "./autocrypt";
-import { decryptBlob, encryptBlob, fetchBlob, storeBlob, type CredentialBlob } from "./blob";
+import type { PeerStateTable } from "./autocrypt";
+import { decryptBlob, fetchBlob, type CredentialBlob } from "./blob";
+import { SealedStore, SealedSync } from "./sealed";
 import { repairOwnKey, type PublishedKeyResult } from "./directory";
 import { KeyLookups, keyShown, resolveRecipient, type FoundKey } from "./recipient";
 import { deriveBlobKey, deriveBothKeys } from "../auth";
@@ -59,6 +60,8 @@ interface ChatStrings {
   setupTooSoon: string;
   setupError: string;
   setUpElsewhere: string;
+  savingFailed: string;
+  unlockFailed: string;
   enterPassword: string;
   unlock: string;
   keyChanged: (address: string, date: string) => string;
@@ -119,6 +122,9 @@ const TRANSLATIONS: Record<string, ChatStrings> = {
     setupError: "Chat could not be set up just now. Try again later.",
     setUpElsewhere:
       "Chat was set up in another tab or on another device. Reload this page to unlock it.",
+    savingFailed:
+      "Your contacts' keys could not be saved. Messages still work, but keys learned on this page may be lost when you close it.",
+    unlockFailed: "Chat could not be unlocked just now. Try again.",
     enterPassword: "Enter your Noombat password to unlock encrypted chat.",
     unlock: "Unlock",
     keyChanged: (address, date) =>
@@ -183,6 +189,9 @@ const TRANSLATIONS: Record<string, ChatStrings> = {
     setupError: "Chat could not be set up just now. Try again later.",
     setUpElsewhere:
       "Chat was set up in another tab or on another device. Reload this page to unlock it.",
+    savingFailed:
+      "Your contacts' keys could not be saved. Messages still work, but keys learnt on this page may be lost when you close it.",
+    unlockFailed: "Chat could not be unlocked just now. Try again.",
     enterPassword: "Enter your Noombat password to unlock encrypted chat.",
     unlock: "Unlock",
     keyChanged: (address, date) =>
@@ -249,6 +258,9 @@ const TRANSLATIONS: Record<string, ChatStrings> = {
     setupError: "Não foi possível configurar o chat agora. Tente novamente mais tarde.",
     setUpElsewhere:
       "O chat foi configurado em outra aba ou em outro dispositivo. Recarregue esta página para desbloqueá-lo.",
+    savingFailed:
+      "Não foi possível salvar as chaves dos seus contatos. As mensagens continuam funcionando, mas as chaves obtidas nesta página podem se perder quando você fechá-la.",
+    unlockFailed: "Não foi possível desbloquear o chat agora. Tente novamente.",
     enterPassword: "Digite sua senha Noombat para desbloquear o chat criptografado.",
     unlock: "Desbloquear",
     keyChanged: (address, date) =>
@@ -409,20 +421,20 @@ export default function Chat(props: ChatProps): JSX.Element {
   let privateKeyBytes: Uint8Array | null = null;
   let publicKeyBytes: Uint8Array | null = null;
   let peerState: PeerStateTable | null = null;
-  let blobKey: CryptoKey | null = null;
-  /** The chat setup the credentials belong to, which every write of them
-   *  or of the published key names. */
+  /** Stores the peer state's changes, and the history key, in their
+   *  sealed columns. */
+  let peerSync: SealedSync | null = null;
+  /** The chat setup the credentials belong to, which every write of them,
+   *  of the published key or of a sealed column names. */
   let setupNumber = 0;
-  /** Set once a newer setup elsewhere has replaced this one: these
-   *  credentials hold a password the relay no longer takes. */
-  let superseded = false;
-
-  // ..... Dirty flag for peer state synchronisation .....
-
-  /** Set to `true` whenever the PeerStateTable is mutated; cleared
-   *  after a successful sync. Prevents unnecessary re-encryption
-   *  and PUT requests when peer state has not changed. */
-  let peerStateDirty = false;
+  /** Whether saving the peer state keeps failing, which stays shown
+   *  until a save succeeds; or the stored peer state does not open under
+   *  this page's key, so this page stores none. */
+  const [savingFails, setSavingFails] = createSignal(false);
+  const [peersStopped, setPeersStopped] = createSignal(false);
+  /** Set once a newer setup or a password change elsewhere has moved the
+   *  setup number past this page's, after which it writes nothing. */
+  const [superseded, setSuperseded] = createSignal(false);
 
   /** Whether a send is under way, a key lookup inside it included. */
   let sending = false;
@@ -435,8 +447,13 @@ export default function Chat(props: ChatProps): JSX.Element {
   /** Attempt to decrypt the credential blob. Returns `true` on
    *  success; sets `status()` on distinguishable failure modes. */
   async function unlockBlob(password: string): Promise<boolean> {
-    const result = await fetchBlob();
+    const result = await fetchBlob().catch(() => null);
 
+    if (result === null) {
+      // No answer came, or not all of one, as when the network is down.
+      setStatus(strings().unlockFailed);
+      return false;
+    }
     if (result.status === "not_provisioned") {
       setStatus(strings().chatNotSetUp);
       return false;
@@ -457,17 +474,28 @@ export default function Chat(props: ChatProps): JSX.Element {
     try {
       const key = await deriveBlobKey(password, props.username, domain);
       const blob = await decryptBlob(key, encryptedBlob, address());
+
+      const sealed = new SealedStore(
+        key,
+        { address: address(), account: `${props.username}@${domain}` },
+        setupNumber,
+        {
+          failing: (failing) => setSavingFails(failing),
+          superseded: () => setSuperseded(true),
+        },
+      );
+      const opened = await SealedSync.open(sealed, () => setPeersStopped(true));
+      if (opened === "failed" || opened === "superseded") {
+        setStatus(opened === "failed" ? strings().unlockFailed : strings().setUpElsewhere);
+        return false;
+      }
+      peerSync = opened;
+      peerState = opened.table;
       credentials = blob;
-      blobKey = key;
 
       // Decode keys from base64.
       privateKeyBytes = base64ToUint8(blob.privateKeyB64);
       publicKeyBytes = base64ToUint8(blob.publicKeyB64);
-
-      // Restore the Autocrypt peer state.
-      peerState = blob.peerStateJson
-        ? PeerStateTable.fromJson(blob.peerStateJson)
-        : new PeerStateTable();
 
       // Derive the user's own fingerprint once, for out-of-band
       // comparison by a peer.
@@ -521,6 +549,8 @@ export default function Chat(props: ChatProps): JSX.Element {
 
   /** Handle the unlock form submission. */
   async function handleUnlock(): Promise<void> {
+    // What an earlier attempt said does not describe this one.
+    setStatus("");
     const ok = await unlockBlob(unlockPassword());
     if (ok) {
       // Repairs a key that failed to publish at setup: one lookup, and an
@@ -530,14 +560,12 @@ export default function Chat(props: ChatProps): JSX.Element {
       setUnlockPassword("");
       connect();
       syncTimer = setInterval(() => {
-        void syncPeerState();
+        void peerSync?.sync();
       }, SYNC_INTERVAL_MS);
       document.addEventListener("visibilitychange", handleVisibilityChange);
     } else {
-      // unlockBlob sets a specific status message for discriminated
-      // fetch errors (auth_error, not_provisioned, server error).
-      // Only fall back to the generic message if no specific status
-      // was set (i.e. the decryptBlob catch path was taken).
+      // unlockBlob sets a message for every failure it can name. Without
+      // one, the credentials did not open under this password.
       if (!status()) {
         setStatus(strings().incorrectPassword);
       }
@@ -639,7 +667,7 @@ export default function Chat(props: ChatProps): JSX.Element {
       timestamp: ts,
     });
     if (opened.update.mutated) {
-      peerStateDirty = true;
+      peerSync?.changed();
       // The fingerprint shown, or where its key came from, may
       // now be out of date.
       if (showVerify()) void refreshPeerFingerprint();
@@ -720,7 +748,7 @@ export default function Chat(props: ChatProps): JSX.Element {
   /** Say in the conversation that a key the instance published is now
    *  held, with its fingerprint. */
   function noteAdoptedKey(found: FoundKey): void {
-    peerStateDirty = true;
+    peerSync?.changed();
     appendSystemNotice(
       found.address,
       strings().usingInstanceKey(found.address, formatFingerprint(found.fingerprint)),
@@ -787,48 +815,11 @@ export default function Chat(props: ChatProps): JSX.Element {
   let syncTimer: ReturnType<typeof setInterval> | undefined;
   const SYNC_INTERVAL_MS = 30_000;
 
-  /** Guards against concurrent sync invocations from the interval
-   *  timer, the `visibilitychange` handler, and the `onCleanup`
-   *  final flush. */
-  let syncing = false;
-
-  async function syncPeerState(): Promise<void> {
-    if (!peerState || !blobKey || !credentials || superseded) return;
-    // Skip the re-encryption and PUT if nothing changed.
-    if (!peerStateDirty) return;
-    // Prevent overlapping syncs.
-    if (syncing) return;
-    syncing = true;
-
-    try {
-      const peerStateJson = peerState.toJson();
-      const updatedBlob: CredentialBlob = {
-        ...credentials,
-        peerStateJson,
-      };
-      const encrypted = await encryptBlob(blobKey, updatedBlob, address());
-      const stored = await storeBlob(encrypted, setupNumber);
-      if (stored === "superseded") {
-        // Writing on would only be refused again; this page is done.
-        superseded = true;
-        clearInterval(syncTimer);
-        setStatus(strings().setUpElsewhere);
-      } else if (stored === "stored") {
-        peerStateDirty = false;
-      }
-    } catch {
-      // Best-effort: sync failure is non-fatal. The dirty flag
-      // remains set so the next interval retries.
-    } finally {
-      syncing = false;
-    }
-  }
-
   // Sync peer state when the tab becomes hidden (mobile browsers
   // may terminate background tabs without firing beforeunload).
   function handleVisibilityChange(): void {
     if (document.visibilityState === "hidden") {
-      void syncPeerState();
+      void peerSync?.sync();
     }
   }
 
@@ -844,7 +835,7 @@ export default function Chat(props: ChatProps): JSX.Element {
     clearInterval(syncTimer);
     document.removeEventListener("visibilitychange", handleVisibilityChange);
     // Final sync on session close.
-    void syncPeerState();
+    void peerSync?.sync();
     ws?.close();
   });
 
@@ -1046,6 +1037,16 @@ export default function Chat(props: ChatProps): JSX.Element {
         <Show when={status()}>
           <div class="noombat-chat__status" role="status">
             {status()}
+          </div>
+        </Show>
+        <Show when={savingFails() || peersStopped()}>
+          <div class="noombat-chat__status" role="alert">
+            {strings().savingFailed}
+          </div>
+        </Show>
+        <Show when={superseded()}>
+          <div class="noombat-chat__status" role="alert">
+            {strings().setUpElsewhere}
           </div>
         </Show>
 

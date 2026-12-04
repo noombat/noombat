@@ -16,7 +16,7 @@ import {
 } from "./directory";
 import { generateKeyPair, keyFingerprint, type KeyPair } from "./crypto";
 import { provisionChat } from "./provision";
-import { decryptBlob, fetchBlob } from "./blob";
+import { decryptBlob, encryptBlob, fetchBlob } from "./blob";
 import { holdBearer } from "./session";
 
 interface Call {
@@ -26,6 +26,7 @@ interface Call {
   contentType: string | null;
   authorization: string | null;
   setup: string | null;
+  revision: string | null;
 }
 
 let calls: Call[];
@@ -48,6 +49,7 @@ function stubFetch(routes: [string, string, () => Response][]): void {
       contentType: headers["Content-Type"] ?? null,
       authorization: headers.Authorization ?? null,
       setup: headers["Noombat-Chat-Setup"] ?? null,
+      revision: headers["Noombat-Chat-Revision"] ?? null,
     });
     const route = routes.find(([m, prefix]) => m === method && url.startsWith(prefix));
     if (!route) throw new Error(`unexpected ${method} ${url}`);
@@ -96,7 +98,6 @@ describe("repairOwnKey", () => {
     chatmailPassword: "relay-password",
     privateKeyB64: btoa("the private half"),
     publicKeyB64: btoa(String.fromCharCode(...KEY)),
-    peerStateJson: null,
   };
 
   it("publishes the blob's public half as the key for the address", async () => {
@@ -163,7 +164,12 @@ describe("provisionChat", () => {
   const blobKey = (): Promise<CryptoKey> =>
     crypto.subtle.generateKey({ name: "AES-GCM", length: 256 }, false, ["encrypt", "decrypt"]);
   const provisioned = (): Response =>
-    Response.json({ chatmail_addr: "alice@chat.example", chatmail_password: "pw", chat_setup: 7 });
+    Response.json({
+      chatmail_addr: "alice@chat.example",
+      chatmail_password: "pw",
+      chat_setup: 7,
+      chatmail_cred_revision: 9,
+    });
   const setUp = { status: "set_up", address: "alice@chat.example" };
 
   it("publishes the key it made once the blob is stored", async () => {
@@ -182,8 +188,10 @@ describe("provisionChat", () => {
       "/api/v1/me/chatmail_cred",
       "/api/v1/me/chat_key",
     ]);
-    // Both writes name the setup the server just made.
+    // Both writes name the setup the server just made, and the blob the
+    // revision its claim left.
     expect([calls[1].setup, calls[2].setup]).toEqual(["7", "7"]);
+    expect(calls[1].revision).toBe("9");
     // The published key is the one whose private half the stored blob holds.
     const stored = calls[1].body;
     if (!stored) throw new Error("no blob was stored");
@@ -291,6 +299,20 @@ describe("fetchBlob", () => {
   it("refuses credentials served without their setup, which no write could name", async () => {
     stubFetch([["GET", "/api/v1/me/chatmail_cred", () => new Response(new Uint8Array([1]))]]);
     expect(await fetchBlob()).toEqual({ status: "error", httpStatus: 200 });
+  });
+
+  it("leaves out of the credentials any field besides the three they hold", async () => {
+    const key = await crypto.subtle.generateKey({ name: "AES-GCM", length: 256 }, false, [
+      "encrypt",
+      "decrypt",
+    ]);
+    const older = { chatmailPassword: "pw", privateKeyB64: "a", publicKeyB64: "b" };
+    const sealed = await encryptBlob(
+      key,
+      { ...older, peerStateJson: "{}" } as typeof older,
+      ADDRESS,
+    );
+    expect(await decryptBlob(key, sealed, ADDRESS)).toEqual(older);
   });
 });
 

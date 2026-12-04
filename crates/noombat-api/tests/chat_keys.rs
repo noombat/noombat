@@ -230,6 +230,7 @@ struct Reply {
     status: StatusCode,
     cache_control: Option<String>,
     setup: Option<String>,
+    revision: Option<String>,
     body: Vec<u8>,
 }
 
@@ -277,6 +278,7 @@ async fn send_to(
     };
     let cache_control = header("cache-control");
     let setup = header("noombat-chat-setup");
+    let revision = header("noombat-chat-revision");
     let body = axum::body::to_bytes(response.into_body(), 64 * 1024)
         .await
         .expect("body within limit")
@@ -285,6 +287,7 @@ async fn send_to(
         status,
         cache_control,
         setup,
+        revision,
         body,
     }
 }
@@ -2108,9 +2111,15 @@ async fn two_setups_at_once_ask_the_relay_once(pool: PgPool) {
         ),
         "{refused:?}"
     );
-    noombat_chat::keys::store_credentials(&pool, bob, made.generation, b"credentials")
-        .await
-        .expect("stored");
+    noombat_chat::keys::store_credentials(
+        &pool,
+        bob,
+        made.generation,
+        made.revision,
+        b"credentials",
+    )
+    .await
+    .expect("stored");
     assert_eq!(
         chat_row(&pool, bob).await,
         (
@@ -2207,7 +2216,14 @@ async fn a_failed_setup_still_replaces_older_ones_and_frees_a_retry(pool: PgPool
     })
     .await;
     assert!(failed.is_err());
-    let stale = noombat_chat::keys::store_credentials(&pool, bob, older.generation, b"older").await;
+    let stale = noombat_chat::keys::store_credentials(
+        &pool,
+        bob,
+        older.generation,
+        older.revision,
+        b"older",
+    )
+    .await;
     assert!(matches!(
         stale,
         Err(noombat_core::error::NoombatError::Conflict(_))
@@ -2341,48 +2357,72 @@ async fn credentials_are_not_written_back_after_an_erasure(pool: PgPool) {
     .execute(&pool)
     .await
     .expect("erased");
-    let refused = noombat_chat::keys::store_credentials(&pool, bob, 0, b"credentials").await;
+    let refused = noombat_chat::keys::store_credentials(&pool, bob, 0, 0, b"credentials").await;
     assert!(refused.is_err());
     assert_eq!(chat_row(&pool, bob).await.1, None);
 }
 
 /// Changing the password re-wraps the credentials, which must name their
-/// setup like any other write of them.
+/// setup and their revision like any other write of them.
 #[ignore = "requires a database; run with --include-ignored"]
 #[sqlx::test(migrations = "../../migrations")]
 async fn a_password_change_writes_only_the_newest_setups_credentials(pool: PgPool) {
     let bob = insert_member(&pool, "bob", true, true).await;
     sqlx::query(
-        "UPDATE actors SET email_verified_at = now(), chat_setup_generation = 1 WHERE id = $1",
+        "UPDATE actors SET email_verified_at = now(), chat_setup_generation = 1, \
+             chatmail_cred_revision = 1 \
+         WHERE id = $1",
     )
     .bind(bob)
     .execute(&pool)
     .await
-    .expect("a proved address, and a second setup");
+    .expect("a proved address, and a second setup, which moved the credentials' revision");
     let token = token_for(&pool, bob, "bob").await;
     let json = [("content-type", "application/json")];
     let auth_key = "00".repeat(32);
-    let body = |setup: Option<i64>| {
-        let mut body = serde_json::json!({ "auth_key": auth_key, "chatmail_cred": "AQ==" });
+    let body = |setup: Option<i64>, revision: i64| {
+        let mut body = serde_json::json!({
+            "auth_key": auth_key, "chatmail_cred": "AQ==", "chatmail_cred_revision": revision,
+        });
         if let Some(setup) = setup {
             body["chat_setup"] = setup.into();
         }
         body.to_string().into_bytes()
     };
     let password = "/api/v1/auth/password";
-    let unnamed = send_with(&pool, "POST", password, Some(&token), &json, &body(None)).await;
+    let unnamed = send_with(&pool, "POST", password, Some(&token), &json, &body(None, 1)).await;
     assert_eq!(unnamed.status, StatusCode::BAD_REQUEST);
-    let stale = send_with(&pool, "POST", password, Some(&token), &json, &body(Some(0))).await;
-    assert_eq!(stale.status, StatusCode::CONFLICT);
-    assert_eq!(chat_row(&pool, bob).await.1, None, "nothing written");
-    let newest = send_with(&pool, "POST", password, Some(&token), &json, &body(Some(1))).await;
+    // The setup before's credentials, at the revision now held, and at
+    // theirs: both refused as replaced, not as stale.
+    for revision in [1, 0] {
+        let stale = send_with(
+            &pool,
+            "POST",
+            password,
+            Some(&token),
+            &json,
+            &body(Some(0), revision),
+        )
+        .await;
+        assert_eq!(stale.status, StatusCode::CONFLICT, "revision {revision}");
+        assert_eq!(chat_row(&pool, bob).await.1, None, "nothing written");
+    }
+    let newest = send_with(
+        &pool,
+        "POST",
+        password,
+        Some(&token),
+        &json,
+        &body(Some(1), 1),
+    )
+    .await;
     assert_eq!(newest.status, StatusCode::NO_CONTENT);
     assert_eq!(chat_row(&pool, bob).await.1, Some(vec![1]));
     // Re-encrypted credentials take a new number, so a tab still holding
     // them under the old password has its writes refused.
     assert_eq!(newest.setup.as_deref(), Some("2"));
     assert_eq!(chat_row(&pool, bob).await.2, 2);
-    let old_tab = noombat_chat::keys::store_credentials(&pool, bob, 1, b"old").await;
+    let old_tab = noombat_chat::keys::store_credentials(&pool, bob, 1, 1, b"old").await;
     assert!(matches!(
         old_tab,
         Err(noombat_core::error::NoombatError::Conflict(_))
@@ -2395,6 +2435,7 @@ async fn a_password_change_writes_only_the_newest_setups_credentials(pool: PgPoo
         if let Some(cred) = cred {
             body["chatmail_cred"] = cred.into();
             body["chat_setup"] = 2.into();
+            body["chatmail_cred_revision"] = 2.into();
         }
         body.to_string().into_bytes()
     };
@@ -2454,7 +2495,7 @@ async fn a_suspended_account_stores_no_credentials_for_its_setup(pool: PgPool) {
         .execute(&pool)
         .await
         .expect("suspended");
-    let credentials = noombat_chat::keys::store_credentials(&pool, bob, 0, b"credentials").await;
+    let credentials = noombat_chat::keys::store_credentials(&pool, bob, 0, 0, b"credentials").await;
     assert!(matches!(
         credentials,
         Err(noombat_core::error::NoombatError::Forbidden)
@@ -2507,25 +2548,47 @@ async fn a_usable_setup_is_not_set_up_again(pool: PgPool) {
     ));
 }
 
-/// The credentials are served with their setup's number, and stored only
-/// by a write naming the newest; a key likewise.
+/// The credentials are served with their setup's number and revision,
+/// and stored only by a write naming the newest setup and the revision
+/// read; a key likewise names the setup.
 #[ignore = "requires a database; run with --include-ignored"]
 #[sqlx::test(migrations = "../../migrations")]
 async fn writes_name_the_newest_setup_or_are_refused(pool: PgPool) {
     let bob = insert_member(&pool, "bob", true, true).await;
     let token = token_for(&pool, bob, "bob").await;
     let cred = "/api/v1/me/chatmail_cred";
-    let named = |setup: &'static str| [("noombat-chat-setup", setup)];
+    let named = |setup: &'static str, revision: &'static str| {
+        [
+            ("noombat-chat-setup", setup),
+            ("noombat-chat-revision", revision),
+        ]
+    };
 
     let unnamed = send(&pool, "PUT", cred, Some(&token), b"blob").await;
-    assert_eq!(unnamed.status, StatusCode::BAD_REQUEST);
-    let stored = send_with(&pool, "PUT", cred, Some(&token), &named("0"), b"blob").await;
+    assert_eq!(unnamed.status, StatusCode::PRECONDITION_REQUIRED);
+    let setup_only = [("noombat-chat-setup", "0")];
+    let no_revision = send_with(&pool, "PUT", cred, Some(&token), &setup_only, b"blob").await;
+    assert_eq!(no_revision.status, StatusCode::PRECONDITION_REQUIRED);
+    let revision_only = [("noombat-chat-revision", "0")];
+    let no_setup = send_with(&pool, "PUT", cred, Some(&token), &revision_only, b"blob").await;
+    assert_eq!(no_setup.status, StatusCode::BAD_REQUEST);
+    assert_eq!(chat_row(&pool, bob).await.1, None, "nothing written");
+    let stored = send_with(&pool, "PUT", cred, Some(&token), &named("0", "0"), b"blob").await;
     assert_eq!(stored.status, StatusCode::NO_CONTENT);
+    assert_eq!(stored.revision.as_deref(), Some("1"));
     let served = send(&pool, "GET", cred, Some(&token), b"").await;
     assert_eq!(
-        (served.body.as_slice(), served.setup.as_deref()),
-        (b"blob".as_slice(), Some("0"))
+        (
+            served.body.as_slice(),
+            served.setup.as_deref(),
+            served.revision.as_deref()
+        ),
+        (b"blob".as_slice(), Some("0"), Some("1"))
     );
+    // Another tab wrote first: this one read revision 0.
+    let behind = send_with(&pool, "PUT", cred, Some(&token), &named("0", "0"), b"old").await;
+    assert_eq!(behind.status, StatusCode::PRECONDITION_FAILED);
+    assert_eq!(chat_row(&pool, bob).await.1, Some(b"blob".to_vec()));
 
     // Another tab sets chat up again.
     sqlx::query("UPDATE actors SET chat_setup_generation = 1 WHERE id = $1")
@@ -2533,7 +2596,7 @@ async fn writes_name_the_newest_setup_or_are_refused(pool: PgPool) {
         .execute(&pool)
         .await
         .expect("a newer setup");
-    let stale = send_with(&pool, "PUT", cred, Some(&token), &named("0"), b"stale").await;
+    let stale = send_with(&pool, "PUT", cred, Some(&token), &named("0", "1"), b"stale").await;
     assert_eq!(stale.status, StatusCode::CONFLICT);
     let stale_key = publish(&pool, &token, &key(BOB_KEY)).await;
     assert_eq!(stale_key.status, StatusCode::CONFLICT);
@@ -2542,16 +2605,25 @@ async fn writes_name_the_newest_setup_or_are_refused(pool: PgPool) {
         .await
         .expect("count");
     assert_eq!(keys, 0);
-    let newest = send_with(&pool, "PUT", cred, Some(&token), &named("1"), b"newest").await;
+    let newest = send_with(
+        &pool,
+        "PUT",
+        cred,
+        Some(&token),
+        &named("1", "1"),
+        b"newest",
+    )
+    .await;
     assert_eq!(newest.status, StatusCode::NO_CONTENT);
     let served = send(&pool, "GET", cred, Some(&token), b"").await;
     assert_eq!(served.setup.as_deref(), Some("1"));
+    assert_eq!(served.revision.as_deref(), Some("2"));
     let key_reply = send_with(
         &pool,
         "PUT",
         "/api/v1/me/chat_key",
         Some(&token),
-        &named("1"),
+        &[("noombat-chat-setup", "1")],
         &key(BOB_KEY),
     )
     .await;
@@ -2594,4 +2666,497 @@ async fn resetting_a_setup_keeps_the_address_and_forgets_the_rest(pool: PgPool) 
         .await
         .expect("count");
     assert_eq!(keys, 0);
+}
+
+// ..... The sealed peer state and history key .....
+
+/// A write of the sealed column at `path` for setup 0, naming `revision`
+/// if given.
+async fn put_sealed(
+    pool: &PgPool,
+    token: &str,
+    path: &str,
+    revision: Option<&str>,
+    body: &[u8],
+) -> Reply {
+    put_for_setup(pool, token, path, Some("0"), revision, body).await
+}
+
+/// A write of the sealed column at `path`, naming `setup` and `revision`,
+/// each if given.
+async fn put_for_setup(
+    pool: &PgPool,
+    token: &str,
+    path: &str,
+    setup: Option<&str>,
+    revision: Option<&str>,
+    body: &[u8],
+) -> Reply {
+    let named: Vec<(&str, &str)> = [
+        setup.map(|setup| ("noombat-chat-setup", setup)),
+        revision.map(|revision| ("noombat-chat-revision", revision)),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    send_with(pool, "PUT", path, Some(token), &named, body).await
+}
+
+/// The peer state is served with its revision, 404 before there is any,
+/// and stored only by a write naming the revision now stored.
+#[ignore = "requires a database; run with --include-ignored"]
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_peer_state_is_written_over_the_revision_read_or_refused(pool: PgPool) {
+    let bob = insert_member(&pool, "bob", true, true).await;
+    let token = token_for(&pool, bob, "bob").await;
+    let path = "/api/v1/me/chat_peer_state";
+
+    let none = send(&pool, "GET", path, Some(&token), b"").await;
+    assert_eq!(
+        (none.status, none.setup.as_deref(), none.revision.as_deref()),
+        (StatusCode::NOT_FOUND, Some("0"), Some("0"))
+    );
+    let unnamed = put_sealed(&pool, &token, path, None, b"first").await;
+    assert_eq!(unnamed.status, StatusCode::PRECONDITION_REQUIRED);
+    let signed = put_sealed(&pool, &token, path, Some("+0"), b"first").await;
+    assert_eq!(signed.status, StatusCode::BAD_REQUEST);
+    let no_setup = put_for_setup(&pool, &token, path, None, Some("0"), b"first").await;
+    assert_eq!(no_setup.status, StatusCode::BAD_REQUEST);
+    let first = put_sealed(&pool, &token, path, Some("0"), b"first").await;
+    assert_eq!(
+        (first.status, first.revision.as_deref()),
+        (StatusCode::NO_CONTENT, Some("1"))
+    );
+    // A second tab that also read revision 0 is refused, not let through.
+    let behind = put_sealed(&pool, &token, path, Some("0"), b"second").await;
+    assert_eq!(behind.status, StatusCode::PRECONDITION_FAILED);
+    let served = send(&pool, "GET", path, Some(&token), b"").await;
+    assert_eq!(
+        (served.body.as_slice(), served.revision.as_deref()),
+        (b"first".as_slice(), Some("1"))
+    );
+    let merged = put_sealed(&pool, &token, path, Some("1"), b"merged").await;
+    assert_eq!(merged.revision.as_deref(), Some("2"));
+
+    let at_cap = vec![7u8; 1_048_576];
+    let over = vec![7u8; 1_048_577];
+    let refused = put_sealed(&pool, &token, path, Some("2"), &over).await;
+    assert_eq!(refused.status, StatusCode::BAD_REQUEST);
+    let stored = put_sealed(&pool, &token, path, Some("2"), &at_cap).await;
+    assert_eq!(stored.status, StatusCode::NO_CONTENT);
+
+    // Nobody without a chat address stores any.
+    let alice = insert_member(&pool, "alice", false, true).await;
+    let alice_token = token_for(&pool, alice, "alice").await;
+    let unset = put_sealed(&pool, &alice_token, path, Some("0"), b"x").await;
+    assert_eq!(unset.status, StatusCode::BAD_REQUEST);
+}
+
+/// The history key is made once: the browser that loses a race to make it
+/// is refused and reads the winner's, and nothing replaces it later.
+#[ignore = "requires a database; run with --include-ignored"]
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_history_key_is_made_once_and_never_replaced(pool: PgPool) {
+    let bob = insert_member(&pool, "bob", true, true).await;
+    let token = token_for(&pool, bob, "bob").await;
+    let path = "/api/v1/me/chat_history_key";
+
+    let none = send(&pool, "GET", path, Some(&token), b"").await;
+    assert_eq!(
+        (none.status, none.setup.as_deref(), none.revision.as_deref()),
+        (StatusCode::NOT_FOUND, Some("0"), Some("0"))
+    );
+    let unnamed = put_sealed(&pool, &token, path, None, b"first").await;
+    assert_eq!(unnamed.status, StatusCode::PRECONDITION_REQUIRED);
+    let over = put_sealed(&pool, &token, path, Some("0"), &[1u8; 4_097]).await;
+    assert_eq!(over.status, StatusCode::BAD_REQUEST);
+    let at_cap = vec![1u8; 4_096];
+    let first = put_sealed(&pool, &token, path, Some("0"), &at_cap).await;
+    assert_eq!(
+        (first.status, first.revision.as_deref()),
+        (StatusCode::NO_CONTENT, Some("1"))
+    );
+    let loser = put_sealed(&pool, &token, path, Some("0"), b"second").await;
+    assert_eq!(loser.status, StatusCode::PRECONDITION_FAILED);
+    let current = put_sealed(&pool, &token, path, Some("1"), b"second").await;
+    assert_eq!(
+        current.status,
+        StatusCode::PRECONDITION_FAILED,
+        "a key once made is never replaced"
+    );
+    let served = send(&pool, "GET", path, Some(&token), b"").await;
+    assert_eq!(
+        (served.body, served.revision.as_deref()),
+        (at_cap, Some("1"))
+    );
+
+    // Nobody without a chat address makes one.
+    let alice = insert_member(&pool, "alice", false, true).await;
+    let alice_token = token_for(&pool, alice, "alice").await;
+    let unset = put_sealed(&pool, &alice_token, path, Some("0"), b"x").await;
+    assert_eq!(unset.status, StatusCode::BAD_REQUEST);
+}
+
+/// An account that may no longer chat stores neither a peer state nor a
+/// history key, as a tab still open would otherwise write them back.
+#[ignore = "requires a database; run with --include-ignored"]
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_suspended_account_stores_no_peer_state_or_history_key(pool: PgPool) {
+    let bob = insert_member(&pool, "bob", true, true).await;
+    sqlx::query("UPDATE actors SET actor_status = 'suspended' WHERE id = $1")
+        .bind(bob)
+        .execute(&pool)
+        .await
+        .expect("suspended");
+    let peers = noombat_chat::keys::store_peer_state(&pool, bob, 0, 0, b"peers").await;
+    assert!(
+        matches!(peers, Err(noombat_core::error::NoombatError::Forbidden)),
+        "{peers:?}"
+    );
+    let key = noombat_chat::keys::create_history_key(&pool, bob, 0, 0, b"key").await;
+    assert!(
+        matches!(key, Err(noombat_core::error::NoombatError::Forbidden)),
+        "{key:?}"
+    );
+    let stored: (Option<Vec<u8>>, Option<Vec<u8>>) =
+        sqlx::query_as("SELECT chat_peer_state, chat_history_key FROM actors WHERE id = $1")
+            .bind(bob)
+            .fetch_one(&pool)
+            .await
+            .expect("row");
+    assert_eq!(stored, (None, None));
+}
+
+/// The credentials, the peer state and the history key, as stored.
+type SealedColumns = (Option<Vec<u8>>, Option<Vec<u8>>, Option<Vec<u8>>);
+
+/// Setting chat up again forgets the credentials and keeps the peer state
+/// and the history key, which are sealed under the password, not the setup.
+#[ignore = "requires a database; run with --include-ignored"]
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_new_setup_keeps_the_history_key_and_the_peer_state(pool: PgPool) {
+    let bob = insert_member(&pool, "bob", true, true).await;
+    sqlx::query(
+        "UPDATE actors SET chatmail_cred = '\\x01', chat_requires_reprovisioning = TRUE, \
+             chat_peer_state = '\\x02', chat_history_key = '\\x03' \
+         WHERE id = $1",
+    )
+    .bind(bob)
+    .execute(&pool)
+    .await
+    .expect("a setup to redo");
+    let setup = noombat_chat::keys::set_up(&pool, bob, RELAY, |address| async move {
+        Ok((address.expect("the address kept"), "rotated".to_owned()))
+    })
+    .await
+    .expect("set up again");
+    assert_eq!(setup.revision, 1, "clearing the credentials moved them on");
+    let kept: SealedColumns = sqlx::query_as(
+        "SELECT chatmail_cred, chat_peer_state, chat_history_key FROM actors WHERE id = $1",
+    )
+    .bind(bob)
+    .fetch_one(&pool)
+    .await
+    .expect("row");
+    assert_eq!(kept, (None, Some(vec![2]), Some(vec![3])));
+}
+
+/// A password change re-seals every sealed column held, in one statement,
+/// or writes nothing: a column held and not sent would stay under the old
+/// password, and one read before another tab's write would undo it.
+#[ignore = "requires a database; run with --include-ignored"]
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_password_change_reseals_every_held_column_or_nothing(pool: PgPool) {
+    let bob = insert_member(&pool, "bob", true, true).await;
+    sqlx::query(
+        "UPDATE actors SET email_verified_at = now(), chatmail_cred = '\\x01', \
+             chatmail_cred_revision = 2, \
+             chat_peer_state = '\\x02', chat_peer_state_revision = 4, \
+             chat_history_key = '\\x03', chat_history_key_revision = 1 \
+         WHERE id = $1",
+    )
+    .bind(bob)
+    .execute(&pool)
+    .await
+    .expect("three sealed columns");
+    let token = token_for(&pool, bob, "bob").await;
+    let json = [("content-type", "application/json")];
+    let password = "/api/v1/auth/password";
+    let change = |peers: Option<(&str, Option<i64>)>, history_key: Option<(&str, i64)>| {
+        let mut body = serde_json::json!({
+            "auth_key": "00".repeat(32), "chatmail_cred": "BA==", "chat_setup": 0,
+            "chatmail_cred_revision": 2,
+        });
+        if let Some((peers, revision)) = peers {
+            body["chat_peer_state"] = peers.into();
+            if let Some(revision) = revision {
+                body["chat_peer_state_revision"] = revision.into();
+            }
+        }
+        if let Some((history_key, revision)) = history_key {
+            body["chat_history_key"] = history_key.into();
+            body["chat_history_key_revision"] = revision.into();
+        }
+        body.to_string().into_bytes()
+    };
+    let sealed = || async {
+        sqlx::query_as::<_, (Vec<u8>, Vec<u8>, Vec<u8>, i64, i64, i64)>(
+            "SELECT chatmail_cred, chat_peer_state, chat_history_key, chatmail_cred_revision, \
+                    chat_peer_state_revision, chat_history_key_revision \
+             FROM actors WHERE id = $1",
+        )
+        .bind(bob)
+        .fetch_one(&pool)
+        .await
+        .expect("row")
+    };
+    let before = (vec![1], vec![2], vec![3], 2, 4, 1);
+    let edit = |field: &str, value: Option<serde_json::Value>| {
+        let mut body: serde_json::Value =
+            serde_json::from_slice(&change(Some(("BQ==", Some(4))), Some(("Bg==", 1))))
+                .expect("json");
+        match value {
+            Some(value) => body[field] = value,
+            None => {
+                body.as_object_mut().expect("an object").remove(field);
+            }
+        }
+        body.to_string().into_bytes()
+    };
+    // A column over what it may hold is refused as its own write would be.
+    let over =
+        |field: &str, bytes: usize| edit(field, Some(STANDARD.encode(vec![9u8; bytes]).into()));
+
+    for (body, refused, why) in [
+        (
+            over("chatmail_cred", 65_537),
+            StatusCode::BAD_REQUEST,
+            "credentials over 64 KiB",
+        ),
+        (
+            over("chat_peer_state", 1_048_577),
+            StatusCode::BAD_REQUEST,
+            "a peer state over 1 MiB",
+        ),
+        (
+            over("chat_history_key", 4_097),
+            StatusCode::BAD_REQUEST,
+            "a history key over 4 KiB",
+        ),
+        (change(None, None), StatusCode::BAD_REQUEST, "neither"),
+        (
+            change(None, Some(("Bg==", 1))),
+            StatusCode::BAD_REQUEST,
+            "no peer state",
+        ),
+        (
+            change(Some(("BQ==", Some(4))), None),
+            StatusCode::BAD_REQUEST,
+            "no history key",
+        ),
+        (
+            change(Some(("BQ==", None)), Some(("Bg==", 1))),
+            StatusCode::PRECONDITION_REQUIRED,
+            "a peer state without its revision",
+        ),
+        (
+            change(Some(("BQ==", Some(3))), Some(("Bg==", 1))),
+            StatusCode::PRECONDITION_FAILED,
+            "a stale peer state",
+        ),
+        (
+            change(Some(("BQ==", Some(4))), Some(("Bg==", 0))),
+            StatusCode::PRECONDITION_FAILED,
+            "a stale history key",
+        ),
+        (
+            edit("chatmail_cred_revision", None),
+            StatusCode::PRECONDITION_REQUIRED,
+            "credentials without their revision",
+        ),
+        (
+            edit("chatmail_cred_revision", Some(1.into())),
+            StatusCode::PRECONDITION_FAILED,
+            "stale credentials",
+        ),
+    ] {
+        let reply = send_with(&pool, "POST", password, Some(&token), &json, &body).await;
+        assert_eq!(reply.status, refused, "{why}");
+        assert_eq!(sealed().await, before, "nothing written for {why}");
+    }
+
+    let body = change(Some(("BQ==", Some(4))), Some(("Bg==", 1)));
+    let changed = send_with(&pool, "POST", password, Some(&token), &json, &body).await;
+    assert_eq!(changed.status, StatusCode::NO_CONTENT);
+    assert_eq!(changed.setup.as_deref(), Some("1"));
+    assert_eq!(sealed().await, (vec![4], vec![5], vec![6], 3, 5, 2));
+}
+
+/// The peer state and the history key, as stored.
+async fn peers_and_history_key(pool: &PgPool, id: Uuid) -> (Option<Vec<u8>>, Option<Vec<u8>>) {
+    sqlx::query_as("SELECT chat_peer_state, chat_history_key FROM actors WHERE id = $1")
+        .bind(id)
+        .fetch_one(pool)
+        .await
+        .expect("row")
+}
+
+const PEER_STATE: &str = "/api/v1/me/chat_peer_state";
+const HISTORY_KEY: &str = "/api/v1/me/chat_history_key";
+
+/// A tab unlocked under the old password names the setup number it read,
+/// which a password change moves on while any column is held: its writes
+/// are refused, an empty peer state's and history key's included, so
+/// nothing is sealed under the old key.
+#[ignore = "requires a database; run with --include-ignored"]
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_password_change_refuses_writes_named_for_the_setup_before_it(pool: PgPool) {
+    let bob = insert_member(&pool, "bob", true, true).await;
+    give_password(&pool, bob).await;
+    sqlx::query("UPDATE actors SET chatmail_cred = '\\x01' WHERE id = $1")
+        .bind(bob)
+        .execute(&pool)
+        .await
+        .expect("credentials, and neither a peer state nor a history key");
+    let token = token_for(&pool, bob, "bob").await;
+    let body = serde_json::json!({
+        "auth_key": "11".repeat(32), "old_auth_key": AUTH_KEY,
+        "chatmail_cred": "BA==", "chat_setup": 0, "chatmail_cred_revision": 0,
+    });
+    let json = [("content-type", "application/json")];
+    let password = "/api/v1/auth/password";
+    let body = body.to_string().into_bytes();
+    let changed = send_with(&pool, "POST", password, Some(&token), &json, &body).await;
+    assert_eq!(
+        (changed.status, changed.setup.as_deref()),
+        (StatusCode::NO_CONTENT, Some("1"))
+    );
+
+    // A read names the new number, so a tab still open under the old
+    // password learns it before it writes.
+    for path in [PEER_STATE, HISTORY_KEY] {
+        let read = send(&pool, "GET", path, Some(&token), b"").await;
+        assert_eq!(
+            (read.status, read.setup.as_deref()),
+            (StatusCode::NOT_FOUND, Some("1")),
+            "{path}"
+        );
+    }
+    for path in [PEER_STATE, HISTORY_KEY] {
+        let old_tab = put_for_setup(&pool, &token, path, Some("0"), Some("0"), b"old").await;
+        assert_eq!(old_tab.status, StatusCode::CONFLICT, "{path}");
+    }
+    assert_eq!(
+        peers_and_history_key(&pool, bob).await,
+        (None, None),
+        "nothing stored"
+    );
+    for path in [PEER_STATE, HISTORY_KEY] {
+        let new_tab = put_for_setup(&pool, &token, path, Some("1"), Some("0"), b"new").await;
+        assert_eq!(new_tab.status, StatusCode::NO_CONTENT, "{path}");
+    }
+}
+
+/// A password change moves the setup number on while chat is set up or any
+/// sealed column is held, and leaves it while neither is. Chat set up with
+/// nothing held is the moment after a first setup, before the tab setting
+/// it up stores the credentials, sealed under the old password.
+#[ignore = "requires a database; run with --include-ignored"]
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_password_change_moves_the_setup_number_while_chat_is_set_up_or_a_column_held(
+    pool: PgPool,
+) {
+    let json = [("content-type", "application/json")];
+    let password = "/api/v1/auth/password";
+    let first = serde_json::json!({ "auth_key": "11".repeat(32), "old_auth_key": AUTH_KEY });
+    let first = first.to_string().into_bytes();
+
+    let alice = insert_member(&pool, "alice", false, true).await;
+    give_password(&pool, alice).await;
+    let alice_token = token_for(&pool, alice, "alice").await;
+    let neither = send_with(&pool, "POST", password, Some(&alice_token), &json, &first).await;
+    assert_eq!(
+        (neither.status, neither.setup.as_deref()),
+        (StatusCode::NO_CONTENT, Some("0"))
+    );
+    // A column held after the change is enough, with no chat address.
+    let second = serde_json::json!({
+        "auth_key": "22".repeat(32), "old_auth_key": "11".repeat(32),
+        "chat_peer_state": "BQ==", "chat_peer_state_revision": 0,
+    });
+    let second = second.to_string().into_bytes();
+    let peers_held = send_with(&pool, "POST", password, Some(&alice_token), &json, &second).await;
+    assert_eq!(
+        (peers_held.status, peers_held.setup.as_deref()),
+        (StatusCode::NO_CONTENT, Some("1"))
+    );
+
+    let bob = insert_member(&pool, "bob", false, true).await;
+    give_password(&pool, bob).await;
+    let token = token_for(&pool, bob, "bob").await;
+    let setup = noombat_chat::keys::set_up(&pool, bob, RELAY, |_| async {
+        Ok((
+            "bob@chat.noombat.example".to_owned(),
+            "relay password".to_owned(),
+        ))
+    })
+    .await
+    .expect("set up");
+    assert_eq!((setup.generation, setup.revision), (1, 1));
+    let set_up = send_with(&pool, "POST", password, Some(&token), &json, &first).await;
+    assert_eq!(
+        (set_up.status, set_up.setup.as_deref()),
+        (StatusCode::NO_CONTENT, Some("2"))
+    );
+    let credentials = put_for_setup(
+        &pool,
+        &token,
+        "/api/v1/me/chatmail_cred",
+        Some("1"),
+        Some("1"),
+        b"old",
+    )
+    .await;
+    assert_eq!(credentials.status, StatusCode::CONFLICT);
+    let peers = put_for_setup(&pool, &token, PEER_STATE, Some("1"), Some("0"), b"old").await;
+    assert_eq!(peers.status, StatusCode::CONFLICT);
+    assert_eq!(chat_row(&pool, bob).await.1, None, "no credentials stored");
+    assert_eq!(peers_and_history_key(&pool, bob).await, (None, None));
+}
+
+/// Setting chat up again moves the setup number on: a tab still open on
+/// the setup before writes neither the peer state nor the history key.
+#[ignore = "requires a database; run with --include-ignored"]
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_new_setup_refuses_sealed_writes_named_for_the_setup_before_it(pool: PgPool) {
+    let bob = insert_member(&pool, "bob", true, true).await;
+    sqlx::query(
+        "UPDATE actors SET chatmail_cred = '\\x01', chat_requires_reprovisioning = TRUE \
+         WHERE id = $1",
+    )
+    .bind(bob)
+    .execute(&pool)
+    .await
+    .expect("a setup to redo");
+    let token = token_for(&pool, bob, "bob").await;
+    let setup = noombat_chat::keys::set_up(&pool, bob, RELAY, |address| async move {
+        Ok((address.expect("the address kept"), "rotated".to_owned()))
+    })
+    .await
+    .expect("set up again");
+    assert_eq!(setup.generation, 1);
+
+    for path in [PEER_STATE, HISTORY_KEY] {
+        let old_tab = put_for_setup(&pool, &token, path, Some("0"), Some("0"), b"old").await;
+        assert_eq!(old_tab.status, StatusCode::CONFLICT, "{path}");
+    }
+    assert_eq!(
+        peers_and_history_key(&pool, bob).await,
+        (None, None),
+        "nothing stored"
+    );
+    for path in [PEER_STATE, HISTORY_KEY] {
+        let new_tab = put_for_setup(&pool, &token, path, Some("1"), Some("0"), b"new").await;
+        assert_eq!(new_tab.status, StatusCode::NO_CONTENT, "{path}");
+    }
 }

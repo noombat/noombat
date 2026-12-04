@@ -69,6 +69,21 @@ async function fromAlice(
 }
 
 describe("openMessage", () => {
+  it("applies no header whose key names another address, inside or outside", async () => {
+    const forged = `addr=${ALICE}; prefer-encrypt=mutual; keydata=${base64(mallory.publicKey)}`;
+    for (const where of [{ inner: forged }, { outer: forged }]) {
+      const peers = new PeerStateTable();
+      const opened = await openMessage(
+        bob.privateKey,
+        peers,
+        await fromAlice("Hello Bob.", alice, where),
+      );
+      expect(opened.text).toBe("Hello Bob.");
+      expect(opened.update).toEqual({ mutated: false, keyChanged: false });
+      expect(peers.getPublicKey(ALICE)).toBeNull();
+    }
+  });
+
   it("learns a key carried only inside the encryption, and verifies against it", async () => {
     const peers = new PeerStateTable();
     const message = await fromAlice("Hello Bob.", alice, { inner: autocryptFor(alice.publicKey) });
@@ -147,8 +162,7 @@ describe("openMessage", () => {
 
   it("opens, unverified, a message checked against a held key that does not read", async () => {
     const peers = new PeerStateTable();
-    const broken = await fromAlice("first", alice, { inner: autocryptFor(Uint8Array.of(1, 2, 3)) });
-    await openMessage(bob.privateKey, peers, broken);
+    peers.adoptPublishedKey(ALICE, Uint8Array.of(1, 2, 3));
     const opened = await openMessage(
       bob.privateKey,
       peers,
@@ -158,18 +172,18 @@ describe("openMessage", () => {
     expect(opened.signatureVerified).toBe(false);
   });
 
-  it("fails a signature checked against a key that does not read", async () => {
+  it("applies no header whose key does not read, and checks nothing against it", async () => {
     const message = await fromAlice("x", alice, { inner: autocryptFor(Uint8Array.of(1, 2, 3)) });
-    const opened = await openMessage(bob.privateKey, new PeerStateTable(), message);
+    const peers = new PeerStateTable();
+    const opened = await openMessage(bob.privateKey, peers, message);
     expect(opened.text).toBe("x");
-    expect(opened.signatureVerified).toBe(false);
+    expect(opened.signatureVerified).toBeNull();
+    expect(peers.getPublicKey(ALICE)).toBeNull();
   });
 
   it("replaces a held key that does not read with one a later message brings", async () => {
     const peers = new PeerStateTable();
-    const broken = await fromAlice("first", alice, { inner: autocryptFor(Uint8Array.of(1, 2, 3)) });
-    await openMessage(bob.privateKey, peers, broken);
-    expect(peers.getPublicKey(ALICE)).toEqual(Uint8Array.of(1, 2, 3));
+    peers.adoptPublishedKey(ALICE, Uint8Array.of(1, 2, 3));
     const repaired = await fromAlice(
       "second",
       alice,

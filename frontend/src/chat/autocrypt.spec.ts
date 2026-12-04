@@ -13,7 +13,13 @@
  */
 
 import { describe, it, expect } from "vitest";
-import { PeerStateTable, parseAutocryptHeader, type AutocryptHeader } from "./autocrypt";
+import {
+  MAX_KEYDATA_BYTES,
+  PeerStateTable,
+  parseAutocryptHeader,
+  type AutocryptHeader,
+} from "./autocrypt";
+import { uint8ToBase64 as toBase64 } from "./provision";
 
 // ..... Fixtures .....
 
@@ -57,6 +63,13 @@ describe("parseAutocryptHeader", () => {
 
   it("rejects a header with no keydata", () => {
     expect(parseAutocryptHeader(`addr=${ALICE}; prefer-encrypt=mutual`)).toBeNull();
+  });
+
+  it("rejects keydata over 8 KiB, as a published key would be", () => {
+    const keydata = (bytes: number): string => toBase64(new Uint8Array(bytes).fill(0x99));
+    const at = parseAutocryptHeader(`addr=${ALICE}; keydata=${keydata(MAX_KEYDATA_BYTES)}`);
+    expect(at?.publicKey.length).toBe(8192);
+    expect(parseAutocryptHeader(`addr=${ALICE}; keydata=${keydata(8193)}`)).toBeNull();
   });
 });
 
@@ -180,7 +193,7 @@ describe("PeerStateTable.updateGossip", () => {
 
     expect(result.mutated).toBe(false);
     expect(result.keyChanged).toBe(false);
-    expect(table.get(ALICE)!.gossipKey).toEqual(Array.from(KEY_A));
+    expect(table.get(ALICE)!.gossipKey).toEqual(toBase64(KEY_A));
   });
 
   it("keeps gossip key material separate from the direct key", () => {
@@ -191,43 +204,149 @@ describe("PeerStateTable.updateGossip", () => {
     // getPublicKey returns the directly advertised key; a gossiped
     // key is weaker evidence and must not displace it.
     expect(Array.from(table.getPublicKey(ALICE)!)).toEqual(Array.from(KEY_A));
-    expect(table.get(ALICE)!.gossipKey).toEqual(Array.from(KEY_B));
+    expect(table.get(ALICE)!.gossipKey).toEqual(toBase64(KEY_B));
   });
 });
 
 // ..... Serialisation .....
 
 describe("PeerStateTable serialisation", () => {
-  it("round-trips lastKeyChangeAt through the credential blob", () => {
+  it("round-trips lastKeyChangeAt through what is stored", () => {
     const table = new PeerStateTable();
     table.update(message(KEY_A, 1000));
     table.update(message(KEY_B, 2000));
 
-    const restored = PeerStateTable.fromJson(table.toJson());
+    const restored = PeerStateTable.fromObject(JSON.parse(table.toJson()));
 
     expect(restored.get(ALICE)!.lastKeyChangeAt).toBe(2000);
     expect(Array.from(restored.getPublicKey(ALICE)!)).toEqual(Array.from(KEY_B));
   });
 
-  it("normalises state written before lastKeyChangeAt existed", () => {
-    // A blob stored by an earlier release lacks the field entirely.
-    const legacy = JSON.stringify({
-      [ALICE]: {
-        lastSeen: 1000,
-        lastSeenAutocrypt: 1000,
-        publicKey: Array.from(KEY_A),
-        preferEncrypt: "mutual",
-        gossipKey: null,
-        gossipTimestamp: null,
-      },
-    });
+  it("stores keys as base64 text", () => {
+    const table = new PeerStateTable();
+    table.update(message(KEY_A, 1000));
+    expect(table.toObject()[ALICE].publicKey).toBe("AQIDBA==");
+  });
 
-    const restored = PeerStateTable.fromJson(legacy);
+  it("leaves out an entry whose key is not base64 text", () => {
+    const bob = "bob@chat.example.com";
+    const stored = {
+      [ALICE]: { lastSeen: 1000, lastSeenAutocrypt: 1000, publicKey: Array.from(KEY_A) },
+      [bob]: { lastSeen: 1000, lastSeenAutocrypt: 1000, publicKey: toBase64(KEY_A) },
+    };
+    const table = PeerStateTable.fromObject(stored);
+    expect(table.get(ALICE)).toBeUndefined();
+    expect(table.getPublicKey(bob)).toEqual(KEY_A);
+  });
+});
 
-    expect(restored.get(ALICE)!.lastKeyChangeAt).toBeNull();
-    // A subsequent replacement is still detected against the
-    // restored key.
-    expect(restored.update(message(KEY_B, 2000)).keyChanged).toBe(true);
+// ..... Merging what another tab stored .....
+
+describe("PeerStateTable.absorb", () => {
+  it("keeps the key from the newer header, and the latest of each time", () => {
+    const mine = new PeerStateTable();
+    mine.update(message(KEY_A, 1000));
+    mine.update({ from: ALICE, effectiveDate: 3000, autocryptHeader: null });
+    const theirs = new PeerStateTable();
+    theirs.update(message(KEY_A, 500));
+    theirs.update(message(KEY_B, 2000));
+
+    mine.absorb(theirs);
+
+    const merged = mine.get(ALICE)!;
+    expect(merged.publicKey).toBe(toBase64(KEY_B));
+    expect(merged.lastSeenAutocrypt).toBe(2000);
+    expect(merged.lastSeen).toBe(3000);
+    expect(merged.lastKeyChangeAt).toBe(2000);
+  });
+
+  it("keeps this tab's key when its header is the newer", () => {
+    const mine = new PeerStateTable();
+    mine.update(message(KEY_B, 2000));
+    const theirs = new PeerStateTable();
+    theirs.update(message(KEY_A, 1000));
+    mine.absorb(theirs);
+    expect(mine.get(ALICE)!.publicKey).toBe(toBase64(KEY_B));
+  });
+
+  it("keeps whichever holds the later of each time, and the newer gossip", () => {
+    // One table is later in what it last saw, the other in its key change
+    // and its gossip; merged either way, each later value is kept.
+    const early = (): PeerStateTable => {
+      const table = new PeerStateTable();
+      table.update(message(KEY_A, 1000));
+      table.update(message(KEY_B, 1200));
+      table.update({ from: ALICE, effectiveDate: 4000, autocryptHeader: null });
+      table.updateGossip(ALICE, KEY_A, 10);
+      return table;
+    };
+    const late = (): PeerStateTable => {
+      const table = new PeerStateTable();
+      table.update(message(KEY_A, 1000));
+      table.update(message(KEY_B, 1500));
+      table.updateGossip(ALICE, KEY_B, 20);
+      return table;
+    };
+    for (const [mine, theirs] of [
+      [early(), late()],
+      [late(), early()],
+    ]) {
+      mine.absorb(theirs);
+      const merged = mine.get(ALICE)!;
+      expect(merged.lastSeen).toBe(4000);
+      expect(merged.lastKeyChangeAt).toBe(1500);
+      expect([merged.gossipKey, merged.gossipTimestamp]).toEqual([toBase64(KEY_B), 20]);
+    }
+  });
+
+  it("takes in peers only the other holds, and a key where this tab holds none", () => {
+    const mine = new PeerStateTable();
+    mine.updateGossip(ALICE, KEY_A, 1);
+    const theirs = new PeerStateTable();
+    theirs.adoptPublishedKey(ALICE, KEY_B);
+    theirs.update(message(KEY_A, 1000, "bob@chat.example.com"));
+    // Neither saw a header from Alice; only the other holds a key for her.
+    mine.absorb(theirs);
+    expect(mine.get(ALICE)!.publicKey).toBe(toBase64(KEY_B));
+    expect(mine.get(ALICE)!.keyOrigin).toBe("instance");
+    expect(mine.get(ALICE)!.gossipKey).toBe(toBase64(KEY_A));
+    expect(mine.getPublicKey("bob@chat.example.com")).toEqual(KEY_A);
+  });
+});
+
+// ..... The cap on what is stored .....
+
+describe("PeerStateTable.prune", () => {
+  const peer = (n: number): string => `peer${n}@chat.example.com`;
+
+  it("drops the least recently seen beyond the most peers held", () => {
+    const table = new PeerStateTable();
+    for (let n = 1; n <= 5; n++) table.update(message(KEY_A, 1000 + n, peer(n)));
+    // The first peer wrote again, without a header, most recently of all.
+    table.update({ from: peer(1), effectiveDate: 9000, autocryptHeader: null });
+
+    table.prune(3, Infinity);
+
+    expect(Object.keys(table.toObject()).sort()).toEqual([peer(1), peer(4), peer(5)]);
+  });
+
+  it("keeps every peer at the cap", () => {
+    const table = new PeerStateTable();
+    for (let n = 1; n <= 3; n++) table.update(message(KEY_A, n, peer(n)));
+    table.prune(3, Infinity);
+    expect(Object.keys(table.toObject())).toHaveLength(3);
+  });
+
+  it("drops the least recently seen until the table fits its bytes", () => {
+    const table = new PeerStateTable();
+    const big = new Uint8Array(3000).fill(7);
+    for (let n = 1; n <= 4; n++) table.update(message(big, n, peer(n)));
+    const entry = new TextEncoder().encode(JSON.stringify(table.toObject()[peer(1)])).length;
+
+    table.prune(1000, 2 * (entry + 40));
+
+    expect(Object.keys(table.toObject()).sort()).toEqual([peer(3), peer(4)]);
+    expect(new TextEncoder().encode(table.toJson()).length).toBeLessThanOrEqual(2 * (entry + 40));
   });
 });
 
@@ -276,16 +395,10 @@ describe("adoptPublishedKey", () => {
     expect(Array.from(table.getPublicKey(ALICE)!)).toEqual(Array.from(KEY_B));
   });
 
-  it("keeps the origin across serialisation, and reads older entries as Autocrypt's", () => {
+  it("keeps the origin across serialisation", () => {
     const table = new PeerStateTable();
     table.adoptPublishedKey(ALICE, KEY_A);
-    expect(PeerStateTable.fromJson(table.toJson()).get(ALICE)!.keyOrigin).toBe("instance");
-    const older = JSON.stringify({
-      [ALICE]: { lastSeen: 5, lastSeenAutocrypt: 5, publicKey: [1, 2], preferEncrypt: "mutual" },
-      "bob@chat.example.com": { lastSeen: 5, lastSeenAutocrypt: 0, publicKey: [] },
-    });
-    const read = PeerStateTable.fromJson(older);
-    expect(read.get(ALICE)!.keyOrigin).toBe("autocrypt");
-    expect(read.get("bob@chat.example.com")!.keyOrigin).toBeNull();
+    const restored = PeerStateTable.fromObject(JSON.parse(table.toJson()));
+    expect(restored.get(ALICE)!.keyOrigin).toBe("instance");
   });
 });

@@ -57,6 +57,16 @@ pub enum NoombatError {
     #[error("conflict: {0}")]
     Conflict(String),
 
+    /// A write naming a revision of what it replaces that another write
+    /// has since moved on. Answered as 412, so the caller reads the newer
+    /// value, merges and tries again.
+    #[error("stale: {0}")]
+    Stale(String),
+
+    /// A write that names no revision of what it replaces. Answered as 428.
+    #[error("precondition required: {0}")]
+    PreconditionRequired(String),
+
     /// A per-account ceiling was reached: a quota rather than a refusal.
     ///
     /// Distinct from `Forbidden`, which says the caller may not do this at

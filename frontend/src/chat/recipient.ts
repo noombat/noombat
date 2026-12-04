@@ -126,7 +126,7 @@ export async function keyShown(
 }
 
 function heldKey(held: HeldKeys, address: string): ShownKey | null {
-  const entry = held.get(address);
-  if (!entry || entry.publicKey.length === 0) return null;
-  return { key: new Uint8Array(entry.publicKey), fromInstance: entry.keyOrigin === "instance" };
+  const key = held.getPublicKey(address);
+  if (!key) return null;
+  return { key, fromInstance: held.get(address)?.keyOrigin === "instance" };
 }

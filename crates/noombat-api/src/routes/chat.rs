@@ -121,6 +121,31 @@ pub(crate) fn chat_setup(headers: &axum::http::HeaderMap) -> Result<i64, ApiErro
         })
 }
 
+/// The header carrying the revision of a sealed column: served with it,
+/// named by every write of it, and answered with the revision written.
+pub(crate) const CHAT_REVISION: &str = "noombat-chat-revision";
+
+/// The revision a write of a sealed column names, from the
+/// [`CHAT_REVISION`] header: 428 when there is none, so no write replaces
+/// what another wrote unseen.
+pub(crate) fn chat_revision(headers: &axum::http::HeaderMap) -> Result<i64, ApiError> {
+    let Some(value) = headers.get(CHAT_REVISION) else {
+        return Err(ApiError(NoombatError::PreconditionRequired(format!(
+            "the {CHAT_REVISION} header must name the revision read"
+        ))));
+    };
+    value
+        .to_str()
+        .ok()
+        .filter(|value| !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit()))
+        .and_then(|value| value.parse().ok())
+        .ok_or_else(|| {
+            ApiError(NoombatError::BadRequest(format!(
+                "the {CHAT_REVISION} header must be a revision"
+            )))
+        })
+}
+
 /// `PUT /api/v1/me/chat_key`
 ///
 /// The member's OpenPGP public key for chat, binary, as their client made

@@ -7,7 +7,8 @@
  * the key of someone who has not written yet.
  */
 
-import { CHAT_SETUP_HEADER, type CredentialBlob } from "./blob";
+import type { CredentialBlob } from "./blob";
+import { CHAT_SETUP_HEADER } from "./sealed";
 import { authHeaders } from "./session";
 
 /**

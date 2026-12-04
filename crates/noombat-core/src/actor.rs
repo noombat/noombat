@@ -177,8 +177,8 @@ impl ActorStatus {
 /// - **`auth_key_hash`**: the Argon2id hash of the authentication key
 ///   (split key derivation). Must never cross the authentication
 ///   boundary into the general domain model.
-/// - **`chatmail_cred`**: the encrypted credential blob (Chatmail
-///   password + OpenPGP private key + Autocrypt peer state). Handled
+/// - **`chatmail_cred`**, **`chat_peer_state`**, **`chat_history_key`**:
+///   sealed by the member's browser under their password. Handled
 ///   exclusively by the chat subsystem.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Actor {

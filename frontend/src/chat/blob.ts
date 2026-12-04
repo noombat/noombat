@@ -4,11 +4,12 @@
 /**
  * Credential blob encryption and decryption.
  *
- * The blob contains the Chatmail password, the OpenPGP private key,
- * and the serialised Autocrypt peer state. It is encrypted with an
- * AES-256-GCM key derived from the user's Noombat password via the
- * split key derivation chain:
- * PBKDF2 to HKDF-Expand("noombat-chat-crypto").
+ * The blob contains the Chatmail password and the OpenPGP key pair. It is
+ * encrypted with an AES-256-GCM key derived from the user's Noombat
+ * password via the split key derivation chain:
+ * PBKDF2 to HKDF-Expand("noombat-chat-crypto"). The peer state and the
+ * history key are sealed under the same key in columns of their own
+ * (`sealed.ts`).
  *
  * The encrypted blob is stored server-side in `actors.chatmail_cred`
  * (BYTEA). The server cannot decrypt it.
@@ -17,6 +18,7 @@
  * (AES-GCM output from Web Crypto; the tag is appended automatically).
  */
 
+import { CHAT_REVISION_HEADER, CHAT_SETUP_HEADER, openBytes, sealBytes } from "./sealed";
 import { authHeaders } from "./session";
 
 /** The plaintext contents of the credential blob. */
@@ -27,21 +29,15 @@ export interface CredentialBlob {
   privateKeyB64: string;
   /** The OpenPGP public key bytes (base64-encoded). */
   publicKeyB64: string;
-  /** The serialised Autocrypt peer state table (JSON string, or
-   *  `null` for a freshly provisioned account with no peer state). */
-  peerStateJson: string | null;
 }
 
 /**
- * Encode the AAD (Additional Authenticated Data) string as a
- * Uint8Array.
- *
- * The AAD binds the ciphertext to the owner's Chatmail address,
- * preventing a blob-swapping attack in which a compromised server
- * substitutes one user's encrypted blob for another's.
+ * The AAD (Additional Authenticated Data) binds the ciphertext to the
+ * owner's Chatmail address, preventing a blob-swapping attack in which a
+ * compromised server substitutes one user's encrypted blob for another's.
  */
-function encodeAad(chatmailAddr: string): Uint8Array {
-  return new TextEncoder().encode(`noombat-chatmail-cred:${chatmailAddr}`);
+function aad(chatmailAddr: string): string {
+  return `noombat-chatmail-cred:${chatmailAddr}`;
 }
 
 /**
@@ -55,26 +51,7 @@ export async function encryptBlob(
   blob: CredentialBlob,
   chatmailAddr: string,
 ): Promise<Uint8Array> {
-  const plaintext = new TextEncoder().encode(JSON.stringify(blob));
-  const iv = crypto.getRandomValues(new Uint8Array(12));
-  const additionalData = encodeAad(chatmailAddr);
-
-  // The `as Uint8Array<ArrayBuffer>` assertion is safe: the
-  // Uint8Array produced by `TextEncoder.encode()` is always backed
-  // by an ArrayBuffer, not a SharedArrayBuffer. TypeScript 5.7+
-  // widens Uint8Array to Uint8Array<ArrayBufferLike>, which is not
-  // assignable to the BufferSource union's ArrayBufferView<ArrayBuffer>.
-  const ciphertext = await crypto.subtle.encrypt(
-    { name: "AES-GCM", iv, additionalData: additionalData as Uint8Array<ArrayBuffer> },
-    blobKey,
-    plaintext,
-  );
-
-  // Prepend the IV to the ciphertext.
-  const result = new Uint8Array(iv.byteLength + ciphertext.byteLength);
-  result.set(iv, 0);
-  result.set(new Uint8Array(ciphertext), iv.byteLength);
-  return result;
+  return sealBytes(blobKey, new TextEncoder().encode(JSON.stringify(blob)), aad(chatmailAddr));
 }
 
 /**
@@ -82,32 +59,22 @@ export async function encryptBlob(
  *
  * `encrypted` is the raw bytes from the `chatmail_cred` column
  * (`iv || ciphertext || tag`). `chatmailAddr` is the AAD and must match
- * the value used to encrypt.
+ * the value used to encrypt. Any field besides the three a blob holds is
+ * left out.
  */
 export async function decryptBlob(
   blobKey: CryptoKey,
   encrypted: Uint8Array,
   chatmailAddr: string,
 ): Promise<CredentialBlob> {
-  const iv = encrypted.slice(0, 12);
-  const ciphertext = encrypted.slice(12);
-  const additionalData = encodeAad(chatmailAddr);
-
-  const plaintext = await crypto.subtle.decrypt(
-    { name: "AES-GCM", iv, additionalData: additionalData as Uint8Array<ArrayBuffer> },
-    blobKey,
-    ciphertext,
-  );
-
-  const json = new TextDecoder().decode(plaintext);
-  return JSON.parse(json) as CredentialBlob;
+  const plaintext = await openBytes(blobKey, encrypted, aad(chatmailAddr));
+  const { chatmailPassword, privateKeyB64, publicKeyB64 } = JSON.parse(
+    new TextDecoder().decode(plaintext),
+  ) as CredentialBlob;
+  return { chatmailPassword, privateKeyB64, publicKeyB64 };
 }
 
 // ..... Server round-trips .....
-
-/** The header naming the chat setup a write belongs to: the number the
- *  server gave the setup, and serves the credentials with. */
-export const CHAT_SETUP_HEADER = "Noombat-Chat-Setup";
 
 /**
  * How storing the blob ended. `"superseded"`: a newer setup, in another
@@ -117,11 +84,16 @@ export const CHAT_SETUP_HEADER = "Noombat-Chat-Setup";
 export type StoreBlobResult = "stored" | "superseded" | "failed";
 
 /**
- * Store the encrypted blob on the server, for chat setup `setup`.
+ * Store the encrypted blob on the server, for chat setup `setup`, over
+ * `revision`, the revision read or the one setting up answered.
  *
  * `PUT /api/v1/me/chatmail_cred` with the raw bytes as the body.
  */
-export async function storeBlob(encrypted: Uint8Array, setup: number): Promise<StoreBlobResult> {
+export async function storeBlob(
+  encrypted: Uint8Array,
+  setup: number,
+  revision: number,
+): Promise<StoreBlobResult> {
   // The `as ArrayBuffer` assertion is safe: the Uint8Array produced
   // by Web Crypto (AES-GCM) is always backed by an ArrayBuffer, not
   // a SharedArrayBuffer. TypeScript 5.7+ models Uint8Array as
@@ -132,6 +104,7 @@ export async function storeBlob(encrypted: Uint8Array, setup: number): Promise<S
     headers: authHeaders({
       "Content-Type": "application/octet-stream",
       [CHAT_SETUP_HEADER]: String(setup),
+      [CHAT_REVISION_HEADER]: String(revision),
     }),
     body: new Blob([encrypted.buffer as ArrayBuffer]),
   });

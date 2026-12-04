@@ -9,6 +9,8 @@
  * in https://autocrypt.org/level1.html.
  */
 
+import { uint8ToBase64 } from "./provision";
+
 // ..... Types .....
 
 export type PreferEncrypt = "mutual" | "nopreference";
@@ -20,20 +22,21 @@ export interface PeerState {
   /** Timestamp of the most recent message that carried a valid
    *  Autocrypt header. */
   lastSeenAutocrypt: number;
-  /** The peer's public key (binary OpenPGP Transferable Public Key). */
-  publicKey: number[];
+  /** The peer's public key (binary OpenPGP Transferable Public Key), in
+   *  base64; empty while none is held. */
+  publicKey: string;
   /** The peer's stated encryption preference. */
   preferEncrypt: PreferEncrypt;
-  /** Gossip key (from Autocrypt-Gossip headers in group messages). */
-  gossipKey: number[] | null;
+  /** Gossip key (from Autocrypt-Gossip headers in group messages), in
+   *  base64. */
+  gossipKey: string | null;
   /** Timestamp of the most recent gossip header. */
   gossipTimestamp: number | null;
   /** Effective date (Unix seconds) of the message that most recently
    *  *replaced* an already-known key for this peer, or `null` if no
    *  replacement has been observed.
    *
-   *  Held inside the encrypted credential blob, so the event
-   *  survives a session and synchronises across the user's devices.
+   *  Held in the sealed peer state, so the event survives a session.
    *  First acquisition of a key is not a replacement and does not
    *  set this field. */
   lastKeyChangeAt: number | null;
@@ -76,13 +79,17 @@ function canonicalise(addr: string): string {
 /** The set of attribute names defined by Autocrypt Level 1. */
 const KNOWN_ATTRIBUTES = new Set(["addr", "prefer-encrypt", "keydata"]);
 
+/** The most bytes a key in a header may take, as a published key may. */
+export const MAX_KEYDATA_BYTES = 8192;
+
 /**
  * Parse a raw Autocrypt header value string (e.g. `addr=alice@example.com;
  * prefer-encrypt=mutual; keydata=<base64>`) and return the parsed components.
  *
  * Returns `null` if:
  * - the header is missing the `keydata` attribute,
- * - the base64 decoding fails, or
+ * - the base64 decoding fails,
+ * - the key is over {@link MAX_KEYDATA_BYTES}, or
  * - the header contains a **critical** unknown attribute (an
  *   attribute whose name does not begin with an underscore),
  *   per Autocrypt Level 1 §2.1: "If an attribute name does not
@@ -147,7 +154,7 @@ export function parseAutocryptHeader(headerValue: string): AutocryptHeader | nul
     return null;
   }
 
-  if (publicKey.length === 0) return null;
+  if (publicKey.length === 0 || publicKey.length > MAX_KEYDATA_BYTES) return null;
 
   return {
     addr: addr ?? "",
@@ -178,13 +185,23 @@ export interface UpdateResult {
   keyChanged: boolean;
 }
 
-/** Byte-wise equality of two key encodings. */
-function keyBytesEqual(a: readonly number[], b: Uint8Array): boolean {
-  if (a.length !== b.length) return false;
-  for (let i = 0; i < a.length; i++) {
-    if (a[i] !== b[i]) return false;
-  }
-  return true;
+function fromBase64(b64: string): Uint8Array {
+  return Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
+}
+
+/** The most peers the stored state holds. */
+export const MAX_PEERS = 1000;
+
+/** When a peer was last seen, by any message or header. */
+function seenAt(entry: PeerState): number {
+  return Math.max(entry.lastSeen, entry.lastSeenAutocrypt);
+}
+
+/** The later of two times either of which may be missing. */
+function later(a: number | null, b: number | null): number | null {
+  if (a === null) return b;
+  if (b === null) return a;
+  return Math.max(a, b);
 }
 
 /** Construct a peer entry with no key material. */
@@ -192,7 +209,7 @@ function emptyPeerState(): PeerState {
   return {
     lastSeen: 0,
     lastSeenAutocrypt: 0,
-    publicKey: [],
+    publicKey: "",
     preferEncrypt: "nopreference",
     gossipKey: null,
     gossipTimestamp: null,
@@ -250,10 +267,11 @@ export class PeerStateTable {
       // An empty publicKey means this is first acquisition, which is
       // not a change to report.
       const hadKey = entry.publicKey.length > 0;
-      keyChanged = hadKey && !keyBytesEqual(entry.publicKey, header.publicKey);
+      const publicKey = uint8ToBase64(header.publicKey);
+      keyChanged = hadKey && entry.publicKey !== publicKey;
 
       entry.lastSeenAutocrypt = msg.effectiveDate;
-      entry.publicKey = Array.from(header.publicKey);
+      entry.publicKey = publicKey;
       entry.preferEncrypt = header.preferEncrypt;
       entry.keyOrigin = "autocrypt";
       keyMutated = true;
@@ -292,9 +310,9 @@ export class PeerStateTable {
    *     party.
    *  5. A gossiped key must never raise the encryption recommendation
    *     to `encrypt`.
-   *  6. Peer entries must be capped. Peer state lives inside the
-   *     encrypted blob, so unbounded growth is a denial of service
-   *     against the user's own credentials.
+   *  6. Gossip must not let a sender fill the stored peer state, which
+   *     is capped at {@link MAX_PEERS} entries: the least recently seen
+   *     are dropped, and gossip could otherwise push real peers out.
    *
    *  Note also that `getPublicKey` returns the direct key only, so a
    *  stored gossip key is never used for encryption. Adding a fallback
@@ -315,9 +333,10 @@ export class PeerStateTable {
     }
 
     const hadKey = entry.gossipKey !== null && entry.gossipKey.length > 0;
-    const keyChanged = hadKey && !keyBytesEqual(entry.gossipKey!, key);
+    const gossipKey = uint8ToBase64(key);
+    const keyChanged = hadKey && entry.gossipKey !== gossipKey;
 
-    entry.gossipKey = Array.from(key);
+    entry.gossipKey = gossipKey;
     entry.gossipTimestamp = timestamp;
     if (keyChanged) {
       entry.lastKeyChangeAt = timestamp;
@@ -335,7 +354,7 @@ export class PeerStateTable {
     const canonical = canonicalise(addr);
     const entry = this.peers.get(canonical) ?? emptyPeerState();
     if (entry.publicKey.length > 0) return false;
-    entry.publicKey = Array.from(key);
+    entry.publicKey = uint8ToBase64(key);
     entry.keyOrigin = "instance";
     this.peers.set(canonical, entry);
     return true;
@@ -350,34 +369,82 @@ export class PeerStateTable {
   getPublicKey(addr: string): Uint8Array | null {
     const peer = this.get(addr);
     if (!peer || peer.publicKey.length === 0) return null;
-    return new Uint8Array(peer.publicKey);
+    return fromBase64(peer.publicKey);
   }
 
-  /** Serialise the table to a JSON string for blob inclusion. */
-  toJson(): string {
-    const obj: Record<string, PeerState> = {};
-    for (const [k, v] of this.peers) {
-      obj[k] = v;
-    }
-    return JSON.stringify(obj);
-  }
-
-  /** Deserialise a table from a JSON string.
-   *
-   *  Entries written before `lastKeyChangeAt` existed lack the field;
-   *  it is normalised to `null` so that later reads do not observe
-   *  `undefined`. Entries written before `keyOrigin` existed held only
-   *  keys from Autocrypt. */
-  static fromJson(json: string): PeerStateTable {
-    const table = new PeerStateTable();
-    const obj = JSON.parse(json) as Record<string, Partial<PeerState>>;
-    for (const [k, v] of Object.entries(obj)) {
-      table.peers.set(k, {
-        ...emptyPeerState(),
-        ...v,
-        lastKeyChangeAt: v.lastKeyChangeAt ?? null,
-        keyOrigin: v.keyOrigin ?? (v.publicKey && v.publicKey.length > 0 ? "autocrypt" : null),
+  /**
+   * Take in `other`, the state another tab or device stored. For a peer
+   * both hold, the key from the newer header wins, with the preference
+   * and origin it came with (a key where the other holds none, when
+   * neither had a header); the latest of each time is kept, and the newer
+   * gossip.
+   */
+  absorb(other: PeerStateTable): void {
+    for (const [addr, theirs] of other.peers) {
+      const mine = this.peers.get(addr);
+      if (!mine) {
+        this.peers.set(addr, { ...theirs });
+        continue;
+      }
+      const theirsWins =
+        theirs.lastSeenAutocrypt > mine.lastSeenAutocrypt ||
+        (theirs.lastSeenAutocrypt === mine.lastSeenAutocrypt &&
+          mine.publicKey.length === 0 &&
+          theirs.publicKey.length > 0);
+      const keyFrom = theirsWins ? theirs : mine;
+      const gossipFrom =
+        (theirs.gossipTimestamp ?? -1) > (mine.gossipTimestamp ?? -1) ? theirs : mine;
+      this.peers.set(addr, {
+        lastSeen: Math.max(mine.lastSeen, theirs.lastSeen),
+        lastSeenAutocrypt: keyFrom.lastSeenAutocrypt,
+        publicKey: keyFrom.publicKey,
+        preferEncrypt: keyFrom.preferEncrypt,
+        keyOrigin: keyFrom.keyOrigin,
+        gossipKey: gossipFrom.gossipKey,
+        gossipTimestamp: gossipFrom.gossipTimestamp,
+        lastKeyChangeAt: later(mine.lastKeyChangeAt, theirs.lastKeyChangeAt),
       });
+    }
+  }
+
+  /**
+   * Drop the least recently seen peers until at most `maxPeers` are held
+   * and the table takes at most `maxBytes` as JSON. A peer dropped is
+   * looked up in the directory again before the next message to them.
+   */
+  prune(maxPeers: number, maxBytes: number): void {
+    const oldestFirst = [...this.peers.entries()].sort(
+      ([a, x], [b, y]) => seenAt(x) - seenAt(y) || (a < b ? -1 : a > b ? 1 : 0),
+    );
+    let excess = this.peers.size - maxPeers;
+    let bytes = new TextEncoder().encode(this.toJson()).length;
+    for (const [addr, entry] of oldestFirst) {
+      if (excess <= 0 && bytes <= maxBytes) break;
+      this.peers.delete(addr);
+      excess -= 1;
+      // The entry, its key in quotes and the comma or brace beside it.
+      bytes -= new TextEncoder().encode(JSON.stringify({ [addr]: entry })).length - 1;
+    }
+  }
+
+  /** The table as a plain object, for storing. */
+  toObject(): Record<string, PeerState> {
+    return Object.fromEntries(this.peers);
+  }
+
+  /** Serialise the table to a JSON string. */
+  toJson(): string {
+    return JSON.stringify(this.toObject());
+  }
+
+  /** The table `stored` holds, as {@link toObject} wrote it. An entry
+   *  whose key is not text is left out. */
+  static fromObject(stored: unknown): PeerStateTable {
+    const table = new PeerStateTable();
+    if (typeof stored !== "object" || stored === null) return table;
+    for (const [k, v] of Object.entries(stored as Record<string, Partial<PeerState>>)) {
+      if (typeof v !== "object" || v === null || typeof v.publicKey !== "string") continue;
+      table.peers.set(k, { ...emptyPeerState(), ...v });
     }
     return table;
   }

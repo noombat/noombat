@@ -83,7 +83,8 @@ Autocrypt learns a peer's key from headers on incoming messages.
 A server that rewrites those headers can substitute its own key, and the client cannot distinguish that from a legitimate key rotation.
 
 The client reports what it can observe:
-when a key already held for a peer is replaced by different key material, a notice appears in that conversation and the event is recorded in the encrypted blob, so it survives the session and synchronises across devices.
+when a key already held for a peer is replaced by different key material, a notice appears in that conversation, on the page that received the message.
+The time of the change is also kept in the encrypted peer state, but a later session or another device does not show the notice again.
 The chat interface also shows the user's own fingerprint alongside the selected peer's, for comparison over a channel the server does not control.
 
 Before a peer has written, the web client can write to them with the key published for them: each member's client publishes its public key to their instance, which serves it to members allowed to see their chat address and, beside the address, in the actor document other noombat instances read.

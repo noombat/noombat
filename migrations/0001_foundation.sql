@@ -77,7 +77,20 @@ CREATE TABLE actors (
     -- would hold every federated actor for approval.
     actor_status                 TEXT NOT NULL DEFAULT 'active' CHECK (actor_status IN ('pending', 'active', 'silenced', 'suspended')),
     chatmail_addr                TEXT,
-    chatmail_cred                BYTEA,
+    -- Three columns the member's browser seals under the key it derives from
+    -- their password, which the server cannot read: the chat credentials (at
+    -- most 64 KiB), the state of their correspondents' keys (at most 1 MiB),
+    -- and the key that will seal the history their browsers keep (at most
+    -- 4 KiB). Each has a revision a write must name and moves on, so a tab
+    -- writing over what another wrote meanwhile is refused. A new chat setup
+    -- clears the credentials and never the history key, which only erasure
+    -- clears, with the other two.
+    chatmail_cred                BYTEA CHECK (octet_length(chatmail_cred) <= 65536),
+    chatmail_cred_revision       BIGINT NOT NULL DEFAULT 0,
+    chat_peer_state              BYTEA CHECK (octet_length(chat_peer_state) <= 1048576),
+    chat_peer_state_revision     BIGINT NOT NULL DEFAULT 0,
+    chat_history_key             BYTEA CHECK (octet_length(chat_history_key) <= 4096),
+    chat_history_key_revision    BIGINT NOT NULL DEFAULT 0,
     -- The user's own address, requested at registration for verification and
     -- account recovery. Never federated: build_federated_actor names its fields
     -- one at a time, so a column cannot reach a peer by being added here, and

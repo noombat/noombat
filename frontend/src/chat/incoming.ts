@@ -13,7 +13,7 @@ import {
   type AutocryptHeader,
   type UpdateResult,
 } from "./autocrypt";
-import { decryptAndVerify, decryptMessage } from "./crypto";
+import { checkPublishedKey, decryptAndVerify, decryptMessage } from "./crypto";
 import { applicableAutocrypt, readMessage } from "./mime";
 
 export interface Arrived {
@@ -53,9 +53,10 @@ function outerHeader(b64: string | null): AutocryptHeader | null {
 /**
  * Open `message` with `privateKey`, if there is one, and apply the
  * Autocrypt header it brings to `peers`: one among its protected headers,
- * else the one outside. Its signature is checked against the key held
- * for the sender before, and again against a key the message itself
- * brought, first or in place of another.
+ * else the one outside, and only when its key passes the check a published
+ * key does, for the sender's address. Its signature is checked against the
+ * key held for the sender before, and again against a key the message
+ * itself brought, first or in place of another.
  */
 export async function openMessage(
   privateKey: Uint8Array | null,
@@ -96,6 +97,9 @@ export async function openMessage(
     }
   }
 
+  if (autocrypt && !(await checkPublishedKey(autocrypt.publicKey, message.from))) {
+    autocrypt = null;
+  }
   let update: UpdateResult = { mutated: false, keyChanged: false };
   if (peers && autocrypt) {
     try {

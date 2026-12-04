@@ -19,22 +19,34 @@ pub struct ExtractedAutocryptHeader {
     pub header_value: String,
 }
 
-/// Extract the `Autocrypt` header from a raw MIME message.
+/// The most bytes an incoming `Autocrypt` header's value may take as sent,
+/// folding included. A key the browser accepts is at most 8 KiB, which
+/// base64 and folding bring to under 12 KiB; anything longer is dropped
+/// rather than passed to the page, so a sender cannot fill the member's
+/// stored peer state with it.
+pub const MAX_AUTOCRYPT_HEADER_BYTES: usize = 16 * 1024;
+
+/// Extract the first `Autocrypt` header from a raw MIME message.
 ///
-/// Returns `None` if no `Autocrypt` header is present.
+/// Returns `None` if no `Autocrypt` header is present, or if the first
+/// is longer than [`MAX_AUTOCRYPT_HEADER_BYTES`].
 pub fn extract_autocrypt_header(raw_message: &[u8]) -> Result<Option<ExtractedAutocryptHeader>> {
     let parsed = mailparse::parse_mail(raw_message)
         .map_err(|e| NoombatError::Internal(format!("MIME parse error: {e}")))?;
 
-    for header in &parsed.headers {
-        if header.get_key().eq_ignore_ascii_case("autocrypt") {
-            return Ok(Some(ExtractedAutocryptHeader {
-                header_value: header.get_value(),
-            }));
-        }
+    let Some(header) = parsed
+        .headers
+        .iter()
+        .find(|header| header.get_key().eq_ignore_ascii_case("autocrypt"))
+    else {
+        return Ok(None);
+    };
+    if header.get_value_raw().len() > MAX_AUTOCRYPT_HEADER_BYTES {
+        return Ok(None);
     }
-
-    Ok(None)
+    Ok(Some(ExtractedAutocryptHeader {
+        header_value: header.get_value(),
+    }))
 }
 
 /// Extract the encrypted body from a raw MIME message, as OpenPGP packets.
@@ -229,6 +241,33 @@ mod tests {
                     Autocrypt: addr=alice@example.com; keydata=AAAA\r\n\r\nBody";
         let header = extract_autocrypt_header(msg).unwrap().unwrap();
         assert!(header.header_value.contains("alice@example.com"));
+    }
+
+    /// A header of `len` bytes as sent, folded every 76 as mail is.
+    fn with_autocrypt_of(len: usize) -> Vec<u8> {
+        let prefix = "addr=a@example.com; keydata=";
+        let mut value = prefix.to_owned();
+        let mut line = value.len();
+        while value.len() < len {
+            if line == 76 && value.len() + 3 <= len {
+                value.push_str("\r\n ");
+                line = 1;
+            } else {
+                value.push('A');
+                line += 1;
+            }
+        }
+        assert_eq!(value.len(), len, "the fixture is the length asked");
+        format!("From: a@example.com\r\nAutocrypt: {value}\r\n\r\nBody").into_bytes()
+    }
+
+    #[test]
+    fn an_incoming_header_over_16_kib_is_dropped() {
+        let at_cap = with_autocrypt_of(MAX_AUTOCRYPT_HEADER_BYTES);
+        let header = extract_autocrypt_header(&at_cap).unwrap();
+        assert!(header.is_some(), "a header at the cap is kept");
+        let over = with_autocrypt_of(MAX_AUTOCRYPT_HEADER_BYTES + 1);
+        assert!(extract_autocrypt_header(&over).unwrap().is_none());
     }
 
     #[test]

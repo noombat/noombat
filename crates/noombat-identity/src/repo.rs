@@ -1089,6 +1089,8 @@ pub async fn tombstone_actor(pool: &PgPool, actor_id: Uuid) -> Result<Actor> {
                summary_html = NULL,
                chatmail_addr = NULL,
                chatmail_cred = NULL,
+               chat_peer_state = NULL,
+               chat_history_key = NULL,
                auth_key_hash = NULL,
                ed25519_private_key = NULL,
                orcid = NULL,

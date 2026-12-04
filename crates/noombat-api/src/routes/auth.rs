@@ -65,6 +65,14 @@ pub fn router() -> Router<AppState> {
         .route("/auth/verify-email", get(verify_email))
         .route("/api/v1/me/provision_chat", post(provision_chat))
         .route(
+            "/api/v1/me/chat_peer_state",
+            get(get_chat_peer_state).put(put_chat_peer_state),
+        )
+        .route(
+            "/api/v1/me/chat_history_key",
+            get(get_chat_history_key).put(put_chat_history_key),
+        )
+        .route(
             "/api/v1/me/chatmail_cred",
             get(get_chatmail_cred).put(put_chatmail_cred),
         )
@@ -1450,6 +1458,44 @@ struct SetPasswordRequest {
     /// The chat setup those credentials belong to, required with them: a
     /// newer setup's would otherwise be replaced by an older one's.
     chat_setup: Option<i64>,
+    /// The revision the credentials were read at, required with them.
+    chatmail_cred_revision: Option<i64>,
+    /// The peer state, re-encrypted likewise, required when one is held,
+    /// with the revision it was read at.
+    chat_peer_state: Option<String>,
+    chat_peer_state_revision: Option<i64>,
+    /// The history key, re-encrypted likewise, required when one is held,
+    /// with the revision it was read at.
+    chat_history_key: Option<String>,
+    chat_history_key_revision: Option<i64>,
+}
+
+/// A re-encrypted sealed column a password change carries: its bytes, if
+/// sent, at most `max`, and the revision it was read at, required with them.
+fn resealed(
+    name: &str,
+    b64: Option<&str>,
+    revision: Option<i64>,
+    max: usize,
+) -> Result<(Option<Vec<u8>>, Option<i64>), ApiError> {
+    use base64::Engine as _;
+    let Some(b64) = b64 else {
+        return Ok((None, None));
+    };
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(b64)
+        .map_err(|e| {
+            ApiError(NoombatError::BadRequest(format!(
+                "invalid {name} base64: {e}"
+            )))
+        })?;
+    within(&bytes, max)?;
+    let revision = revision.ok_or_else(|| {
+        ApiError(NoombatError::PreconditionRequired(format!(
+            "{name}_revision must name the revision read"
+        )))
+    })?;
+    Ok((Some(bytes), Some(revision)))
 }
 
 async fn set_password(
@@ -1505,21 +1551,12 @@ async fn set_password(
     .map_err(|e| ApiError(NoombatError::Internal(format!("hash task failed: {e}"))))?
     .map_err(ApiError)?;
 
-    // Decode the re-encrypted blob if provided.
-    let blob_bytes: Option<Vec<u8>> = req
-        .chatmail_cred
-        .as_deref()
-        .map(|b64| {
-            use base64::Engine as _;
-            base64::engine::general_purpose::STANDARD.decode(b64)
-        })
-        .transpose()
-        .map_err(|e| {
-            ApiError(NoombatError::BadRequest(format!(
-                "invalid chatmail_cred base64: {e}"
-            )))
-        })?;
-
+    let (blob_bytes, cred_revision) = resealed(
+        "chatmail_cred",
+        req.chatmail_cred.as_deref(),
+        req.chatmail_cred_revision,
+        MAX_CREDENTIALS_BYTES,
+    )?;
     let chat_setup = match (&blob_bytes, req.chat_setup) {
         (Some(_), None) => {
             return Err(ApiError(NoombatError::BadRequest(
@@ -1528,23 +1565,55 @@ async fn set_password(
         }
         (_, setup) => setup,
     };
+    let (peers, peers_revision) = resealed(
+        "chat_peer_state",
+        req.chat_peer_state.as_deref(),
+        req.chat_peer_state_revision,
+        MAX_PEER_STATE_BYTES,
+    )?;
+    let (history_key, history_key_revision) = resealed(
+        "chat_history_key",
+        req.chat_history_key.as_deref(),
+        req.chat_history_key_revision,
+        MAX_HISTORY_KEY_BYTES,
+    )?;
 
-    // One statement, the key and the re-encrypted credentials together,
-    // and neither when the credentials belong to a setup a newer one
+    // One statement, the key and every re-encrypted sealed column together,
+    // and nothing when the credentials belong to a setup a newer one
     // replaced, while a setup is under way (it would store credentials
-    // under the old password), or when credentials are held and none are
-    // sent (they would stay under it). Credentials re-encrypted take a new
-    // setup number, returned in the header, so a tab still holding them
-    // under the old password has its writes refused rather than undoing
-    // this.
+    // under the old password), when a column is held and none is sent (it
+    // would stay under the old password), or when another write has moved
+    // a column sent past the revision it was read at. Every column written
+    // moves its revision on. While chat is set up (the account has a chat
+    // address) or any column is held, sent now or kept, the setup number
+    // moves on too, returned in the header: every write of a sealed column
+    // names it, so a tab unlocked under the old password has its writes
+    // refused, an empty peer state's or history key's included, and so has
+    // a tab that set chat up and has not yet stored the credentials.
     let written: Option<i64> = sqlx::query_scalar(
         "UPDATE actors SET auth_key_hash = $1, \
              chatmail_cred = COALESCE($2, chatmail_cred), \
              chat_setup_generation = chat_setup_generation \
-                 + CASE WHEN $2::bytea IS NULL THEN 0 ELSE 1 END \
+                 + CASE WHEN chatmail_addr IS NULL \
+                             AND COALESCE($2, chatmail_cred, $5, chat_peer_state, \
+                                          $7, chat_history_key) IS NULL \
+                   THEN 0 ELSE 1 END, \
+             chatmail_cred_revision = chatmail_cred_revision \
+                 + CASE WHEN $2::bytea IS NULL THEN 0 ELSE 1 END, \
+             chat_peer_state = COALESCE($5, chat_peer_state), \
+             chat_peer_state_revision = chat_peer_state_revision \
+                 + CASE WHEN $5::bytea IS NULL THEN 0 ELSE 1 END, \
+             chat_history_key = COALESCE($7, chat_history_key), \
+             chat_history_key_revision = chat_history_key_revision \
+                 + CASE WHEN $7::bytea IS NULL THEN 0 ELSE 1 END \
          WHERE id = $3 \
            AND ($2::bytea IS NULL OR chat_setup_generation = $4) \
+           AND ($2::bytea IS NULL OR chatmail_cred_revision = $9) \
            AND ($2::bytea IS NOT NULL OR chatmail_cred IS NULL) \
+           AND ($5::bytea IS NULL OR chat_peer_state_revision = $6) \
+           AND ($5::bytea IS NOT NULL OR chat_peer_state IS NULL) \
+           AND ($7::bytea IS NULL OR chat_history_key_revision = $8) \
+           AND ($7::bytea IS NOT NULL OR chat_history_key IS NULL) \
            AND (chat_setup_until IS NULL OR chat_setup_until < now()) \
          RETURNING chat_setup_generation",
     )
@@ -1552,18 +1621,43 @@ async fn set_password(
     .bind(&blob_bytes)
     .bind(actor_id)
     .bind(chat_setup)
+    .bind(&peers)
+    .bind(peers_revision)
+    .bind(&history_key)
+    .bind(history_key_revision)
+    .bind(cred_revision)
     .fetch_optional(&state.pool)
     .await?;
     let Some(generation) = written else {
-        let held: bool =
-            sqlx::query_scalar("SELECT chatmail_cred IS NOT NULL FROM actors WHERE id = $1")
-                .bind(actor_id)
-                .fetch_one(&state.pool)
-                .await?;
-        return Err(ApiError(if blob_bytes.is_none() && held {
-            NoombatError::BadRequest(
-                "chatmail_cred required: the chat credentials must be re-encrypted".into(),
-            )
+        let held: (bool, i64, i64, bool, i64, bool, i64) = sqlx::query_as(
+            "SELECT chatmail_cred IS NOT NULL, chatmail_cred_revision, chat_setup_generation, \
+                    chat_peer_state IS NOT NULL, chat_peer_state_revision, \
+                    chat_history_key IS NOT NULL, chat_history_key_revision \
+             FROM actors WHERE id = $1",
+        )
+        .bind(actor_id)
+        .fetch_one(&state.pool)
+        .await?;
+        let (cred_held, cred_now, setup_now, peers_held, peers_now, key_held, key_now) = held;
+        let missing = [
+            (blob_bytes.is_none() && cred_held, "chatmail_cred"),
+            (peers.is_none() && peers_held, "chat_peer_state"),
+            (history_key.is_none() && key_held, "chat_history_key"),
+        ]
+        .into_iter()
+        .find_map(|(missing, name)| missing.then_some(name));
+        // A newer setup moves the credentials' revision too, so it is named
+        // as what refused them rather than the revision.
+        let replaced = blob_bytes.is_some() && chat_setup != Some(setup_now);
+        let stale = cred_revision.is_some_and(|read| read != cred_now)
+            || peers_revision.is_some_and(|read| read != peers_now)
+            || history_key_revision.is_some_and(|read| read != key_now);
+        return Err(ApiError(if let Some(name) = missing {
+            NoombatError::BadRequest(format!(
+                "{name} required: it must be re-encrypted under the new password"
+            ))
+        } else if stale && !replaced {
+            NoombatError::Stale("written meanwhile in another tab or on another device".into())
         } else {
             NoombatError::Conflict(
                 "chat is being set up, or was set up again, in another tab or on another device"
@@ -1594,6 +1688,9 @@ struct ProvisionChatResponse {
     /// The setup's number, which storing the credentials and publishing
     /// the key must name.
     chat_setup: i64,
+    /// The revision of the credentials the setup cleared, which storing
+    /// the new ones must name.
+    chatmail_cred_revision: i64,
 }
 
 /// `POST /api/v1/me/provision_chat`: create the member's Chatmail account and
@@ -1603,7 +1700,8 @@ struct ProvisionChatResponse {
 /// password sets one first, since chat's credentials are kept under it. The
 /// browser makes the key pair, encrypts the credentials under a key derived
 /// from the password and stores them at `PUT /api/v1/me/chatmail_cred`, naming
-/// the setup; only the newest setup's credentials and key are accepted.
+/// the setup and `chatmail_cred_revision`; only the newest setup's credentials
+/// and key are accepted.
 ///
 /// 409 if chat is set up and usable or a setup is under way; 429 within a
 /// minute of a setup that reached the relay; 403 if the password does not
@@ -1678,6 +1776,7 @@ async fn provision_chat(
         chatmail_addr: setup.address,
         chatmail_password: setup.password,
         chat_setup: setup.generation,
+        chatmail_cred_revision: setup.revision,
     }))
 }
 
@@ -1707,7 +1806,8 @@ where
 ///
 /// Returns the encrypted credential blob as raw bytes
 /// (`application/octet-stream`), with the number of the setup it belongs
-/// to in the `Noombat-Chat-Setup` header. Returns 404 if no blob exists.
+/// to in the `Noombat-Chat-Setup` header and its revision in
+/// `Noombat-Chat-Revision`. Returns 404 if no blob exists.
 async fn get_chatmail_cred(
     State(state): State<AppState>,
     viewer: Option<axum::Extension<Viewer>>,
@@ -1715,33 +1815,74 @@ async fn get_chatmail_cred(
     let viewer = viewer.ok_or(ApiError(NoombatError::Forbidden))?;
     let actor_id = viewer.actor_id;
 
-    let (blob, generation) = noombat_chat::keys::credentials(&state.pool, actor_id).await?;
+    let (sealed, generation) = noombat_chat::keys::credentials(&state.pool, actor_id).await?;
+    if sealed.bytes.is_none() {
+        return Err(ApiError(NoombatError::ActorNotFound(
+            "chatmail_cred not set".into(),
+        )));
+    }
+    Ok(sealed_response(sealed, generation))
+}
 
-    match blob {
+/// A sealed column as served: its bytes, or 404 when there are none, with
+/// its revision and the setup number now current either way, which a write
+/// of it must name.
+fn sealed_response(sealed: noombat_chat::keys::Sealed, generation: i64) -> Response {
+    let mut response = match sealed.bytes {
         Some(bytes) => {
             let mut response = bytes.into_response();
             response.headers_mut().insert(
                 axum::http::header::CONTENT_TYPE,
                 axum::http::HeaderValue::from_static("application/octet-stream"),
             );
-            // Named back by every later write of the credentials or key.
-            response.headers_mut().insert(
-                crate::routes::chat::CHAT_SETUP,
-                axum::http::HeaderValue::from(generation),
-            );
-            Ok(response)
+            response
         }
-        None => Err(ApiError(NoombatError::ActorNotFound(
-            "chatmail_cred not set".into(),
-        ))),
+        None => StatusCode::NOT_FOUND.into_response(),
+    };
+    response.headers_mut().insert(
+        crate::routes::chat::CHAT_REVISION,
+        axum::http::HeaderValue::from(sealed.revision),
+    );
+    response.headers_mut().insert(
+        crate::routes::chat::CHAT_SETUP,
+        axum::http::HeaderValue::from(generation),
+    );
+    response
+}
+
+/// A write of a sealed column answered: 204, with the revision now stored.
+fn revision_written(revision: i64) -> Response {
+    let mut response = StatusCode::NO_CONTENT.into_response();
+    response.headers_mut().insert(
+        crate::routes::chat::CHAT_REVISION,
+        axum::http::HeaderValue::from(revision),
+    );
+    response
+}
+
+/// The most bytes each sealed column holds, as the schema's checks allow.
+const MAX_CREDENTIALS_BYTES: usize = 65_536;
+const MAX_PEER_STATE_BYTES: usize = 1_048_576;
+const MAX_HISTORY_KEY_BYTES: usize = 4_096;
+
+/// Refuses a body over `max` bytes, the most a sealed column may hold.
+fn within(body: &[u8], max: usize) -> Result<(), ApiError> {
+    if body.len() > max {
+        return Err(ApiError(NoombatError::BadRequest(format!(
+            "blob exceeds maximum size of {max} bytes"
+        ))));
     }
+    Ok(())
 }
 
 /// `PUT /api/v1/me/chatmail_cred`
 ///
 /// Stores the encrypted credential blob (raw bytes from the request
 /// body). Maximum size: 64 KiB. The `Noombat-Chat-Setup` header names the
-/// setup it belongs to; 409 once a newer setup has replaced that one.
+/// setup it belongs to, and `Noombat-Chat-Revision` the revision read:
+/// 428 without the revision, 409 once a newer setup has replaced that
+/// setup, 412 once another write has moved the revision on, and 204 with
+/// the new revision.
 ///
 /// **Note on envelope encryption:** This column is *not* envelope-
 /// encrypted at the server layer because the blob is already
@@ -1752,23 +1893,109 @@ async fn put_chatmail_cred(
     viewer: Option<axum::Extension<Viewer>>,
     headers: axum::http::HeaderMap,
     body: axum::body::Bytes,
-) -> Result<StatusCode, ApiError> {
+) -> Result<Response, ApiError> {
     let viewer = viewer.ok_or(ApiError(NoombatError::Forbidden))?;
-    let actor_id = viewer.actor_id;
-
-    const MAX_BLOB_SIZE: usize = 65_536;
-    if body.len() > MAX_BLOB_SIZE {
-        return Err(ApiError(NoombatError::BadRequest(format!(
-            "blob exceeds maximum size of {MAX_BLOB_SIZE} bytes"
-        ))));
-    }
-
+    let revision = crate::routes::chat::chat_revision(&headers)?;
+    within(&body, MAX_CREDENTIALS_BYTES)?;
     // A tab holding an older setup's credentials must not replace the
     // newest's, whose relay password they do not hold.
     let generation = crate::routes::chat::chat_setup(&headers)?;
-    noombat_chat::keys::store_credentials(&state.pool, actor_id, generation, &body).await?;
+    let written = noombat_chat::keys::store_credentials(
+        &state.pool,
+        viewer.actor_id,
+        generation,
+        revision,
+        &body,
+    )
+    .await?;
+    Ok(revision_written(written))
+}
 
-    Ok(StatusCode::NO_CONTENT)
+/// `GET /api/v1/me/chat_peer_state`
+///
+/// The member's sealed peer state, as raw bytes, with its revision in
+/// `Noombat-Chat-Revision` and the setup number now current in
+/// `Noombat-Chat-Setup`; 404, with both, when none is stored.
+async fn get_chat_peer_state(
+    State(state): State<AppState>,
+    viewer: Option<axum::Extension<Viewer>>,
+) -> Result<Response, ApiError> {
+    let viewer = viewer.ok_or(ApiError(NoombatError::Forbidden))?;
+    let (sealed, generation) = noombat_chat::keys::peer_state(&state.pool, viewer.actor_id).await?;
+    Ok(sealed_response(sealed, generation))
+}
+
+/// `PUT /api/v1/me/chat_peer_state`
+///
+/// Stores the sealed peer state, at most 1 MiB, for the setup the
+/// `Noombat-Chat-Setup` header names, over the revision the
+/// `Noombat-Chat-Revision` header names: 428 without the revision, 409 once
+/// a newer setup or a password change has moved the setup number on, 412
+/// once another write has moved the revision on, and 204 with the new
+/// revision.
+async fn put_chat_peer_state(
+    State(state): State<AppState>,
+    viewer: Option<axum::Extension<Viewer>>,
+    headers: axum::http::HeaderMap,
+    body: axum::body::Bytes,
+) -> Result<Response, ApiError> {
+    let viewer = viewer.ok_or(ApiError(NoombatError::Forbidden))?;
+    let revision = crate::routes::chat::chat_revision(&headers)?;
+    within(&body, MAX_PEER_STATE_BYTES)?;
+    let generation = crate::routes::chat::chat_setup(&headers)?;
+    let written = noombat_chat::keys::store_peer_state(
+        &state.pool,
+        viewer.actor_id,
+        generation,
+        revision,
+        &body,
+    )
+    .await?;
+    Ok(revision_written(written))
+}
+
+/// `GET /api/v1/me/chat_history_key`
+///
+/// The member's sealed history key, as raw bytes, with its revision in
+/// `Noombat-Chat-Revision` and the setup number now current in
+/// `Noombat-Chat-Setup`; 404, with both, when none is stored.
+async fn get_chat_history_key(
+    State(state): State<AppState>,
+    viewer: Option<axum::Extension<Viewer>>,
+) -> Result<Response, ApiError> {
+    let viewer = viewer.ok_or(ApiError(NoombatError::Forbidden))?;
+    let (sealed, generation) =
+        noombat_chat::keys::history_key(&state.pool, viewer.actor_id).await?;
+    Ok(sealed_response(sealed, generation))
+}
+
+/// `PUT /api/v1/me/chat_history_key`
+///
+/// Stores the sealed history key, at most 4 KiB, for the setup the
+/// `Noombat-Chat-Setup` header names, only while none is stored and the
+/// revision is the one the `Noombat-Chat-Revision` header names: 428
+/// without the revision, 409 once a newer setup or a password change has
+/// moved the setup number on, 412 when a key is stored or the revision has
+/// moved on, and 204 with the new revision.
+async fn put_chat_history_key(
+    State(state): State<AppState>,
+    viewer: Option<axum::Extension<Viewer>>,
+    headers: axum::http::HeaderMap,
+    body: axum::body::Bytes,
+) -> Result<Response, ApiError> {
+    let viewer = viewer.ok_or(ApiError(NoombatError::Forbidden))?;
+    let revision = crate::routes::chat::chat_revision(&headers)?;
+    within(&body, MAX_HISTORY_KEY_BYTES)?;
+    let generation = crate::routes::chat::chat_setup(&headers)?;
+    let written = noombat_chat::keys::create_history_key(
+        &state.pool,
+        viewer.actor_id,
+        generation,
+        revision,
+        &body,
+    )
+    .await?;
+    Ok(revision_written(written))
 }
 
 #[cfg(test)]
