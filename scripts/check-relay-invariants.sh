@@ -25,6 +25,9 @@
 #   ./scripts/check-relay-invariants.sh          run and tear down
 #   IMAGE=noombat-chatmail:latest ./scripts/check-relay-invariants.sh
 #   KEEP=1 ./scripts/check-relay-invariants.sh   leave the container up
+#
+# IMAGE, noombat-chatmail:verify by default, must already be built here. It
+# is never pulled.
 
 set -uo pipefail
 
@@ -78,7 +81,7 @@ docker rm -f "$CONTAINER" >/dev/null 2>&1
 # for as long as the container lives, which buries the log this gate
 # reads. With no allowlist URL it never writes the sender-domain map;
 # section SEVEN starts one that does.
-if ! docker run -d --name "$CONTAINER" \
+if ! docker run -d --pull=never --name "$CONTAINER" \
     -e MAIL_DOMAIN="$MAIL_DOMAIN" \
     -e CHATMAIL_ADMIN_SECRET="relay-invariants-gate" \
     -e FILTERMAIL_RATE_PER_MINUTE=60 \
@@ -87,7 +90,7 @@ if ! docker run -d --name "$CONTAINER" \
     -v "$WORKDIR/resolver.conf:/etc/opendkim-resolver-test.conf:ro" \
     --add-host "$MAIL_DOMAIN:127.0.0.1" \
     "$IMAGE" >/dev/null; then
-    fail "could not start $IMAGE"
+    fail "could not start $IMAGE; to build it: scripts/build-image.sh Dockerfile.chatmail $IMAGE"
     exit 1
 fi
 
