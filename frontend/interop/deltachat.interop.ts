@@ -84,8 +84,7 @@ it.runIf(DIR)(
       publicKey: bytes(carol.blob.publicKeyB64),
       now,
     });
-    socket.send(frame);
-    await socket.waitFor((m) => m.type === "sent", 30_000);
+    await socket.deliver(frame, 30_000);
     writeWhole(
       join(dir, "sent.json"),
       JSON.stringify({

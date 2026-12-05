@@ -8,6 +8,8 @@ export interface ServerErrorStrings {
   idleTimeout: string;
   blocked: string;
   sendFailed: string;
+  /** What the bubble of a message that may have been sent says too. */
+  sendStates: { unconfirmed: string };
   fetchFailed: string;
   sessionEnded: string;
   serverFault: (detail: string) => string;
@@ -33,6 +35,8 @@ export function describeServerError(
       return strings.blocked;
     case "send_failed":
       return strings.sendFailed;
+    case "send_unconfirmed":
+      return strings.sendStates.unconfirmed;
     case "fetch_failed":
       return strings.fetchFailed;
     case "session_ended":

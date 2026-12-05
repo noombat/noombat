@@ -23,10 +23,19 @@ import { repairOwnKey, type PublishedKeyResult } from "./directory";
 import { KeyLookups, keyShown, resolveRecipient, type FoundKey } from "./recipient";
 import { deriveBlobKey, deriveBothKeys } from "../auth";
 import { provisionChat, type ProvisionResult } from "./provision";
-import { Received } from "./received";
-import { inOrder, openMessage } from "./incoming";
+import { Feed, type FeedFrame } from "./feed";
+import { openMessage } from "./incoming";
 import { composeSend, type SendFrame } from "./outgoing";
 import { reportMessage } from "./report";
+import {
+  canTryAgain,
+  connectionClosed,
+  sendAnswered,
+  sendBegun,
+  stateAfterError,
+  type SendState,
+  type SendStates,
+} from "./sends";
 import { describeServerError, reconnectsAfter } from "./server-error";
 
 // ..... Base64 helpers .....
@@ -95,6 +104,9 @@ interface ChatStrings {
   idleTimeout: string;
   blocked: string;
   sendFailed: string;
+  /** What each bubble the member sent says of itself. */
+  sendStates: Record<SendState, string>;
+  tryAgain: string;
   fetchFailed: string;
   sessionEnded: string;
   serverFault: (detail: string) => string;
@@ -164,6 +176,13 @@ const TRANSLATIONS: Record<string, ChatStrings> = {
     idleTimeout: "Disconnected after a period of inactivity.",
     blocked: "Messages to this address are blocked.",
     sendFailed: "The message could not be sent. Try again.",
+    sendStates: {
+      sending: "Sending\u2026",
+      sent: "Sent",
+      refused: "Not sent",
+      unconfirmed: "May not have been sent: the connection closed before the server answered",
+    },
+    tryAgain: "Try again",
     fetchFailed: "New messages could not be fetched.",
     sessionEnded: "Your session has ended. Sign in again to keep chatting.",
     serverFault: (detail) => `The chat server reported an error: ${detail}`,
@@ -231,6 +250,13 @@ const TRANSLATIONS: Record<string, ChatStrings> = {
     idleTimeout: "Disconnected after a period of inactivity.",
     blocked: "Messages to this address are blocked.",
     sendFailed: "The message could not be sent. Try again.",
+    sendStates: {
+      sending: "Sending\u2026",
+      sent: "Sent",
+      refused: "Not sent",
+      unconfirmed: "May not have been sent: the connection closed before the server answered",
+    },
+    tryAgain: "Try again",
     fetchFailed: "New messages could not be fetched.",
     sessionEnded: "Your session has ended. Sign in again to keep chatting.",
     serverFault: (detail) => `The chat server reported an error: ${detail}`,
@@ -301,6 +327,13 @@ const TRANSLATIONS: Record<string, ChatStrings> = {
     idleTimeout: "Desconectado após um período de inatividade.",
     blocked: "Mensagens para este endereço estão bloqueadas.",
     sendFailed: "Não foi possível enviar a mensagem. Tente novamente.",
+    sendStates: {
+      sending: "Enviando\u2026",
+      sent: "Enviada",
+      refused: "Não enviada",
+      unconfirmed: "Pode não ter sido enviada: a conexão caiu antes da resposta do servidor",
+    },
+    tryAgain: "Tentar novamente",
     fetchFailed: "Não foi possível buscar novas mensagens.",
     sessionEnded: "Sua sessão terminou. Entre novamente para continuar conversando.",
     serverFault: (detail) => `O servidor de chat informou um erro: ${detail}`,
@@ -327,6 +360,8 @@ interface ChatMessage {
   body: string;
   timestamp: number;
   outgoing: boolean;
+  /** For one the member sent, the name the page gave the send. */
+  clientId?: string;
   /** Whether the embedded signature was verified against the
    *  sender's known public key. `null` if no sender key was
    *  available or the message was not signed. */
@@ -337,19 +372,18 @@ interface ChatMessage {
 }
 
 /** A message from the relay server. */
-interface ServerMsg {
-  type: "ready" | "message" | "sent" | "error";
+interface ServerMsg extends FeedFrame {
+  type: "ready" | "message" | "batch_end" | "sent" | "acked" | "error";
   /** For an error, what went wrong; `message` is the detail. */
   code?: string;
-  uid?: number;
-  /** For `ready`, the mailbox's UIDVALIDITY. */
-  uid_validity?: number | null;
+  message?: string;
+  /** For `sent`, and an error that answers a send, the page's name for it. */
+  client_id?: string;
+  /** For `message`, its sender, body and time. */
   from?: string;
   body_b64?: string;
   autocrypt_header_b64?: string;
   timestamp?: number;
-  to?: string;
-  message?: string;
 }
 
 // ..... Component .....
@@ -372,6 +406,7 @@ export default function Chat(props: ChatProps): JSX.Element {
   const strings = () => t(props.locale ?? "en-US");
 
   const [messages, setMessages] = createSignal<ChatMessage[]>([]);
+  const [sends, setSends] = createSignal<SendStates>(new Map());
   const [draft, setDraft] = createSignal("");
   const [recipient, setRecipient] = createSignal("");
   const [contacts, setContacts] = createSignal<string[]>([]);
@@ -395,8 +430,15 @@ export default function Chat(props: ChatProps): JSX.Element {
   let ws: WebSocket | null = null;
   let reconnectTimer: ReturnType<typeof setTimeout> | undefined;
   let msgCounter = 0;
-  /** The messages this page holds, across connections. */
-  const received = new Received();
+  /** The messages this page receives, across connections. */
+  const feed = new Feed<ServerMsg>({
+    write: (frame) => {
+      if (connected() && ws?.readyState === WebSocket.OPEN) ws.send(JSON.stringify(frame));
+    },
+    visible: () => document.visibilityState === "visible",
+    read: readMessage,
+    renumbered: () => setMessages((prev) => prev.filter((m) => m.outgoing || m.system)),
+  });
 
   // ..... Reconnection backoff .....
 
@@ -612,26 +654,13 @@ export default function Chat(props: ChatProps): JSX.Element {
         setStatus("");
         // Reset backoff on successful connection.
         reconnectDelay = 0;
-        // A mailbox whose UIDs were assigned again holds the same messages
-        // under new ones: those shown are dropped, to come back fetched.
-        if (received.inMailbox(msg.uid_validity)) {
-          setMessages((prev) => prev.filter((m) => m.outgoing || m.system));
-        }
-        // Every message newer than those held, all of them the first time;
-        // the server pushes each later one as it arrives.
-        ws?.send(JSON.stringify({ type: "fetch", since_uid: received.newest }));
-        return;
       }
+      feed.heard(msg);
 
-      if (msg.type === "message" && msg.from && msg.body_b64 && received.take(msg.uid ?? 0)) {
-        void inArrivalOrder(() => handleIncomingMessage(msg));
-      }
-
-      if (msg.type === "sent" && msg.to) {
-        // Server confirmed the send.
-      }
+      if (msg.type === "sent") setSends((prev) => sendAnswered(prev, msg.client_id, "sent"));
 
       if (msg.type === "error") {
+        setSends((prev) => sendAnswered(prev, msg.client_id, stateAfterError(msg.code)));
         if (msg.code && CLOSING_CODES.has(msg.code)) closedFor = msg.code;
         setStatus(describeServerError(strings(), msg.code, msg.message));
       }
@@ -639,6 +668,7 @@ export default function Chat(props: ChatProps): JSX.Element {
 
     ws.onclose = () => {
       setConnected(false);
+      setSends(connectionClosed);
       if (!reconnectsAfter(closedFor)) return;
       // The error the server closed on stays shown until the next try.
       if (!closedFor) setStatus(strings().disconnected);
@@ -654,9 +684,8 @@ export default function Chat(props: ChatProps): JSX.Element {
 
   // ..... Incoming message handler (async) .....
 
-  const inArrivalOrder = inOrder();
-
-  async function handleIncomingMessage(msg: ServerMsg): Promise<void> {
+  /** Decrypt the received `msg`, and return what shows it. */
+  async function readMessage(msg: ServerMsg): Promise<() => void> {
     const sender = msg.from!;
     const ts = msg.timestamp ?? Math.floor(Date.now() / 1000);
     const key = privateKeyBytes;
@@ -679,33 +708,28 @@ export default function Chat(props: ChatProps): JSX.Element {
       // than absorbed silently.
       appendKeyChangeNotice(sender, ts);
     }
-    const body = key
-      ? (opened.text ?? strings().decryptionFailed)
-      : strings().encryptionUnavailable;
-    const signatureVerified = opened.signatureVerified;
+    return () => {
+      const body = key
+        ? (opened.text ?? strings().decryptionFailed)
+        : strings().encryptionUnavailable;
+      const chatMsg: ChatMessage = {
+        id: `msg-${++msgCounter}`,
+        uid: msg.uid ?? 0,
+        from: sender,
+        to: address(),
+        body,
+        timestamp: ts,
+        outgoing: false,
+        signatureVerified: opened.signatureVerified,
+      };
 
-    const chatMsg: ChatMessage = {
-      id: `msg-${++msgCounter}`,
-      uid: msg.uid ?? 0,
-      from: sender,
-      to: address(),
-      body,
-      timestamp: msg.timestamp ?? Math.floor(Date.now() / 1000),
-      outgoing: false,
-      signatureVerified,
+      setMessages((prev) => [...prev, chatMsg]);
+
+      // Track contacts.
+      if (!contacts().includes(sender)) {
+        setContacts((prev) => [...prev, sender]);
+      }
     };
-
-    setMessages((prev) => [...prev, chatMsg]);
-
-    // Track contacts.
-    if (!contacts().includes(sender)) {
-      setContacts((prev) => [...prev, sender]);
-    }
-
-    // Acknowledge receipt.
-    if (msg.uid) {
-      ws?.send(JSON.stringify({ type: "ack", uid: msg.uid }));
-    }
   }
 
   // ..... Key verification .....
@@ -816,10 +840,13 @@ export default function Chat(props: ChatProps): JSX.Element {
   const SYNC_INTERVAL_MS = 30_000;
 
   // Sync peer state when the tab becomes hidden (mobile browsers
-  // may terminate background tabs without firing beforeunload).
+  // may terminate background tabs without firing beforeunload), and ask
+  // for the messages left waiting once it is visible again.
   function handleVisibilityChange(): void {
     if (document.visibilityState === "hidden") {
       void peerSync?.sync();
+    } else {
+      feed.pageVisible();
     }
   }
 
@@ -845,43 +872,50 @@ export default function Chat(props: ChatProps): JSX.Element {
     const draftText = draft();
     const body = draftText.trim();
     const typed = recipient().trim();
-    const to = typed;
-    if (sending || !body || !to || !ws || ws.readyState !== WebSocket.OPEN || !privateKeyBytes) {
-      return;
-    }
-    // A lookup is awaited below; a second click meanwhile must not send twice.
+    // Unless more was typed during a lookup.
+    if (body && typed && (await sendOnce(typed, body)) && draft() === draftText) setDraft("");
+  }
+
+  /** Send what the compose box holds, `body` to `who`, or the text of
+   *  `failed` again, unless another send is under way: a lookup is awaited
+   *  inside, and a second click meanwhile must not send twice. Whether it
+   *  went to the server. */
+  async function sendOnce(who: string, body: string, failed?: ChatMessage): Promise<boolean> {
+    if (sending || !ws || ws.readyState !== WebSocket.OPEN || !privateKeyBytes) return false;
     sending = true;
     try {
-      await sendTo(to, typed, draftText, body);
+      return await sendTo(who, body, failed);
     } finally {
       sending = false;
     }
   }
 
-  async function sendTo(to: string, typed: string, draftText: string, body: string): Promise<void> {
+  async function sendTo(who: string, body: string, failed?: ChatMessage): Promise<boolean> {
     // The key held for the recipient, else the one their instance
     // publishes, which first contact trusts; a handle names someone, here
     // or on another instance, whose address the instance looks up too.
     // Without a key nothing is sent: the relay refuses plaintext, and must
     // never see it.
-    if (!peerState) return;
-    const resolved = await resolveRecipient(to, peerState, lookups);
+    if (!peerState) return false;
+    const resolved = await resolveRecipient(who, peerState, lookups);
     if (resolved.status === "failed") {
       setStatus(lookupStatus(resolved.result, resolved.who));
-      return;
+      return false;
     }
     if (resolved.adopted) noteAdoptedKey(resolved.adopted);
-    // A member who moved on to someone else during a lookup did not mean
-    // this one: nothing is sent, and the draft stays.
-    if (recipient().trim() !== typed) return;
-    to = resolved.address;
-    if (to !== typed) setRecipient(to);
-    if ((resolved.adopted || to !== typed) && showVerify()) void refreshPeerFingerprint();
+    const to = resolved.address;
+    if (!failed) {
+      // A member who moved on to someone else during a lookup did not mean
+      // this one: nothing is sent, and the draft stays.
+      if (recipient().trim() !== who) return false;
+      if (to !== who) setRecipient(to);
+    }
+    if ((resolved.adopted || to !== who) && showVerify()) void refreshPeerFingerprint();
     const recipientKey = resolved.key;
 
     // The message under its real headers, our key among them, encrypted
     // to the recipient; the frame says the outer date those headers name.
-    if (!privateKeyBytes) return;
+    if (!privateKeyBytes) return false;
     let frame: SendFrame;
     try {
       frame = await composeSend({
@@ -896,18 +930,20 @@ export default function Chat(props: ChatProps): JSX.Element {
     } catch (err) {
       const detail = err instanceof Error ? err.message : String(err);
       setStatus(strings().encryptionFailed(detail));
-      return;
+      return false;
     }
 
     // The socket may have closed during a lookup.
     if (!ws || ws.readyState !== WebSocket.OPEN || !privateKeyBytes) {
       setStatus(strings().disconnected);
-      return;
+      return false;
     }
     ws.send(JSON.stringify(frame));
 
+    // One tried again is a new message, whose bubble replaces the failed one.
+    setSends((prev) => sendBegun(prev, frame.client_id, failed?.clientId));
     setMessages((prev) => [
-      ...prev,
+      ...prev.filter((m) => m !== failed),
       {
         id: `msg-${++msgCounter}`,
         uid: 0,
@@ -916,17 +952,17 @@ export default function Chat(props: ChatProps): JSX.Element {
         body,
         timestamp: Math.floor(Date.now() / 1000),
         outgoing: true,
+        clientId: frame.client_id,
         signatureVerified: null,
       },
     ]);
 
-    // Unless more was typed during a lookup.
-    if (draft() === draftText) setDraft("");
     // Clear any transient error (e.g. a prior "no key" message)
-    // now that a send has succeeded.
+    // now that a send has begun.
     if (status()) {
       setStatus("");
     }
+    return true;
   }
 
   // ..... Render .....
@@ -945,6 +981,10 @@ export default function Chat(props: ChatProps): JSX.Element {
       minute: "2-digit",
     });
   }
+
+  /** What became of a message the member sent. */
+  const sendState = (msg: ChatMessage): SendState | undefined =>
+    msg.clientId === undefined ? undefined : sends().get(msg.clientId);
 
   const needsProvisioning = () => !address();
 
@@ -1193,7 +1233,7 @@ export default function Chat(props: ChatProps): JSX.Element {
                         class={`noombat-chat__bubble ${msg.outgoing ? "noombat-chat__bubble--outgoing" : ""}`}
                       >
                         <p class="text-sm">{msg.body}</p>
-                        <div class="flex items-center gap-2 mt-1">
+                        <div class="flex flex-wrap items-center gap-2 mt-1">
                           <time class="text-xs noombat-chat__time">
                             {formatTime(msg.timestamp)}
                           </time>
@@ -1223,6 +1263,21 @@ export default function Chat(props: ChatProps): JSX.Element {
                                 &#x1F512;
                               </span>
                             </Show>
+                          </Show>
+                          <Show when={sendState(msg)}>
+                            {(state) => (
+                              <span class="text-xs">{strings().sendStates[state()]}</span>
+                            )}
+                          </Show>
+                          <Show when={canTryAgain(sendState(msg))}>
+                            <button
+                              type="button"
+                              class="noombat-chat__again"
+                              disabled={!connected()}
+                              onClick={() => void sendOnce(msg.to, msg.body, msg)}
+                            >
+                              {strings().tryAgain}
+                            </button>
                           </Show>
                           <Show when={!msg.outgoing}>
                             <button

@@ -11,6 +11,7 @@ const strings: ServerErrorStrings = {
   idleTimeout: "idle",
   blocked: "blocked",
   sendFailed: "not sent",
+  sendStates: { unconfirmed: "perhaps sent" },
   fetchFailed: "not fetched",
   sessionEnded: "signed out",
   serverFault: (detail) => `fault: ${detail}`,
@@ -26,6 +27,9 @@ describe("describeServerError", () => {
     expect(describeServerError(strings, "idle_timeout", "session timed out")).toBe("idle");
     expect(describeServerError(strings, "blocked", "recipient has blocked")).toBe("blocked");
     expect(describeServerError(strings, "send_failed", "send failed: 451")).toBe("not sent");
+    expect(describeServerError(strings, "send_unconfirmed", "send failed: lost")).toBe(
+      "perhaps sent",
+    );
     expect(describeServerError(strings, "fetch_failed", "fetch failed: EOF")).toBe("not fetched");
     expect(describeServerError(strings, "session_ended", "session ended")).toBe("signed out");
   });

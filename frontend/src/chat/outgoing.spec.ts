@@ -50,6 +50,7 @@ describe("composeSend", () => {
     const frame = await compose(alice.publicKey);
     expect(Object.keys(frame).sort()).toEqual([
       "body_b64",
+      "client_id",
       "message_id",
       "outer_date",
       "to",
@@ -98,6 +99,19 @@ describe("composeSend", () => {
       expect(text.split(/\r?\n/)).toContain(`HP-Outer: Message-ID: <${frame.message_id}>`);
     }
     expect(first.message_id).not.toBe(second.message_id);
+  });
+
+  it("names each send with a new UUID, which is in neither message", async () => {
+    const first = await compose(alice.publicKey);
+    const second = await compose(alice.publicKey);
+    for (const frame of [first, second]) {
+      expect(frame.client_id).toMatch(
+        /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/,
+      );
+      expect(frame.message_id).not.toContain(frame.client_id);
+      expect((await opened(frame.body_b64)).text).not.toContain(frame.client_id);
+    }
+    expect(first.client_id).not.toBe(second.client_id);
   });
 
   it("sends no Autocrypt header without a public key", async () => {

@@ -9,12 +9,14 @@
 //! that the API layer delegates to `noombat-chat` rather than
 //! depending on the IMAP/TLS/SMTP crates directly.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
+use std::num::NonZeroU32;
 use std::sync::Arc;
 use std::time::Duration;
 
 use async_imap::extensions::idle::IdleResponse;
-use async_imap::imap_proto::{MailboxDatum, Response};
+use async_imap::imap_proto::{AttributeValue, MailboxDatum, Response, Status};
 use async_imap::types::UnsolicitedResponse;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as B64;
@@ -26,8 +28,20 @@ use tracing::{debug, error, warn};
 use crate::mime_bridge;
 use crate::relay::{Outgoing, RelayConfig, ServerMessage};
 
-/// Type alias for the IMAP session over TLS.
-pub type ImapSession = async_imap::Session<tokio_rustls::client::TlsStream<tokio::net::TcpStream>>;
+/// A connection an IMAP session can run over.
+pub trait MailStream:
+    tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + std::fmt::Debug + Send
+{
+}
+
+impl<S> MailStream for S where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + std::fmt::Debug + Send
+{
+}
+
+/// An IMAP session, over TLS unless said otherwise.
+pub type ImapSession<S = tokio_rustls::client::TlsStream<tokio::net::TcpStream>> =
+    async_imap::Session<S>;
 
 /// Environment variable naming a PEM file of additional certificate
 /// authorities to trust for the relay, on top of the platform store.
@@ -162,14 +176,23 @@ impl std::fmt::Display for ConnectError {
     }
 }
 
-/// Establish an IMAP session with the Chatmail relay and select
-/// INBOX, whose UIDVALIDITY comes back with it: see [`select_inbox`].
+/// What selecting INBOX says of it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Inbox {
+    /// Its UIDVALIDITY: UIDs name the same messages only while it is
+    /// unchanged, which a mailbox whose index is rebuilt is not.
+    pub uid_validity: Option<u32>,
+    /// Its UIDNEXT, above every UID it has given out.
+    pub uid_next: Option<u32>,
+}
+
+/// Establish an IMAP session with the Chatmail relay and select INBOX.
 pub async fn connect_imap(
     tls_connector: &TlsConnector,
     config: &RelayConfig,
     address: &str,
     password: &str,
-) -> Result<(ImapSession, Option<u32>), ConnectError> {
+) -> Result<(ImapSession, Inbox), ConnectError> {
     let unreachable = |detail: String| ConnectError::Unreachable(detail);
     let tcp = tokio::net::TcpStream::connect((&*config.imap_host, config.imap_port))
         .await
@@ -183,127 +206,254 @@ pub async fn connect_imap(
         .await
         .map_err(|e| unreachable(format!("TLS handshake failed: {e}")))?;
 
-    let client = async_imap::Client::new(tls_stream);
+    open_inbox(tls_stream, address, password).await
+}
 
-    let mut session = client
+/// Log in over `stream` and select INBOX.
+pub async fn open_inbox<S: MailStream>(
+    stream: S,
+    address: &str,
+    password: &str,
+) -> Result<(ImapSession<S>, Inbox), ConnectError> {
+    let mut session = async_imap::Client::new(stream)
         .login(address, password)
         .await
         .map_err(|(e, _)| ConnectError::Refused(format!("IMAP login failed: {e}")))?;
 
-    let uid_validity = select_inbox(&mut session).await.map_err(unreachable)?;
-    Ok((session, uid_validity))
-}
-
-/// Select INBOX, and return its UIDVALIDITY: UIDs name the same messages
-/// only while it is unchanged, which a mailbox whose index is rebuilt is
-/// not.
-pub async fn select_inbox<S>(session: &mut async_imap::Session<S>) -> Result<Option<u32>, String>
-where
-    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + std::fmt::Debug + Send,
-{
     let inbox = session
         .select("INBOX")
         .await
-        .map_err(|e| format!("INBOX select failed: {e}"))?;
-    Ok(inbox.uid_validity)
-}
-
-/// What [`fetch_messages`] found.
-pub struct Fetched {
-    pub messages: Vec<ServerMessage>,
-    /// The newest UID looked at, or `since_uid` when none was newer. A
-    /// message that is not a chat message counts too, so it is not fetched
-    /// again.
-    pub newest: u32,
-}
-
-/// Fetch messages from the IMAP mailbox and return them as
-/// [`ServerMessage::Message`] values.
-///
-/// `since_uid` of 0 means "all messages"; otherwise, messages with
-/// UIDs strictly greater than `since_uid` are returned.
-pub async fn fetch_messages<S>(
-    session: &mut async_imap::Session<S>,
-    since_uid: u32,
-) -> Result<Fetched, String>
-where
-    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + std::fmt::Debug + Send,
-{
-    let query = if since_uid == 0 {
-        "1:*".to_owned()
-    } else {
-        format!("{}:*", since_uid.saturating_add(1))
+        .map_err(|e| ConnectError::Unreachable(format!("INBOX select failed: {e}")))?;
+    let inbox = Inbox {
+        uid_validity: inbox.uid_validity,
+        uid_next: inbox.uid_next,
     };
+    Ok((session, inbox))
+}
 
-    let messages = session
-        .uid_fetch(&query, "(UID RFC822 INTERNALDATE)")
-        .await
-        .map_err(|e| format!("IMAP FETCH failed: {e}"))?;
+/// The most messages a batch holds.
+const BATCH_MAX_COUNT: u64 = 50;
+/// The most bytes of mail a batch holds, by the sizes the mailbox gives,
+/// unless its one message is larger.
+const BATCH_MAX_BYTES: u64 = 8 * 1024 * 1024;
 
-    let mut result = Vec::new();
-    let mut newest = since_uid;
+/// How much [`fetch_batch`] fetches at once.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BatchLimits {
+    count: u64,
+    bytes: u64,
+}
 
-    use futures_lite::StreamExt;
-    let mut stream = messages;
-    while let Some(fetch_result) = stream.next().await {
-        let fetch = match fetch_result {
-            Ok(f) => f,
-            Err(e) => {
-                warn!(error = %e, "IMAP fetch stream error");
-                continue;
-            }
-        };
-
-        let uid = match fetch.uid {
-            Some(u) => u,
-            None => continue,
-        };
-        // A range past the newest UID still names the newest message
-        // (RFC 3501, 6.4.8), which the page already holds.
-        if uid <= since_uid {
-            continue;
+impl BatchLimits {
+    /// What the page asked for, no more than a batch holds; a 0 asks for
+    /// that much.
+    pub fn asked(max_count: u64, max_bytes: u64) -> Self {
+        let within = |asked: u64, most: u64| if asked == 0 { most } else { asked.min(most) };
+        Self {
+            count: within(max_count, BATCH_MAX_COUNT),
+            bytes: within(max_bytes, BATCH_MAX_BYTES),
         }
-        newest = newest.max(uid);
-
-        let body = match fetch.body() {
-            Some(b) => b,
-            None => continue,
-        };
-
-        let from = mime_bridge::extract_from(body)
-            .ok()
-            .flatten()
-            .unwrap_or_default();
-
-        if from.is_empty() {
-            continue;
-        }
-
-        let ciphertext = match mime_bridge::extract_ciphertext_body(body) {
-            Ok(ct) => ct,
-            Err(_) => continue,
-        };
-
-        let autocrypt_header = mime_bridge::extract_autocrypt_header(body).ok().flatten();
-
-        let timestamp = fetch
-            .internal_date()
-            .map(|d| d.timestamp())
-            .unwrap_or_else(|| chrono::Utc::now().timestamp());
-
-        result.push(ServerMessage::Message {
-            uid,
-            from,
-            body_b64: B64.encode(&ciphertext),
-            autocrypt_header_b64: autocrypt_header.map(|h| B64.encode(h.header_value.as_bytes())),
-            timestamp,
-        });
     }
 
-    Ok(Fetched {
-        messages: result,
-        newest,
+    /// The UIDs to fetch of `sizes`, every UID there is with its message's
+    /// size: the lowest, within both limits, and always one.
+    fn of(self, sizes: &BTreeMap<u32, u32>) -> Vec<u32> {
+        let mut taken = Vec::new();
+        let mut bytes = 0;
+        for (&uid, &size) in sizes {
+            bytes += u64::from(size);
+            let over = taken.len() as u64 >= self.count || bytes > self.bytes;
+            if over && !taken.is_empty() {
+                break;
+            }
+            taken.push(uid);
+        }
+        taken
+    }
+}
+
+/// What [`fetch_batch`] found.
+#[derive(Debug)]
+pub struct Batch {
+    /// The chat messages, as [`ServerMessage::Message`], in UID order.
+    pub messages: Vec<ServerMessage>,
+    /// The newest UID looked at, or the one asked after when none was
+    /// newer. Mail that is not a chat message counts too, so it is not
+    /// fetched again.
+    pub through_uid: u32,
+    /// Whether the mailbox holds any message past it.
+    pub more: bool,
+    /// Whether the server reported new mail meanwhile, which it does once:
+    /// [`idle_until`] is told, so that mail is not left to wait for more.
+    pub arrived: bool,
+}
+
+/// Fetch the oldest messages with a UID above `since_uid`, as many as
+/// `limits` allow. Their sizes are read first, so no more is fetched than
+/// is sent; and reading a message does not mark it as seen, which
+/// [`mark_seen`] does once the page has shown it.
+pub async fn fetch_batch<S: MailStream>(
+    session: &mut ImapSession<S>,
+    since_uid: u32,
+    limits: BatchLimits,
+) -> Result<Batch, String> {
+    let mut arrived = false;
+    let newer = format!("{}:*", since_uid.saturating_add(1));
+    let size = |_, attributes: &[AttributeValue<'_>]| {
+        attributes.iter().find_map(|attribute| match attribute {
+            AttributeValue::Rfc822Size(size) => Some(*size),
+            _ => None,
+        })
+    };
+    let mut sizes = uid_fetch(session, &newer, "(UID RFC822.SIZE)", &mut arrived, size).await?;
+    // A range past the newest UID still names the newest message
+    // (RFC 3501, 6.4.8), which the page already holds.
+    sizes.retain(|uid, _| *uid > since_uid);
+
+    let wanted = limits.of(&sizes);
+    let mut messages = BTreeMap::new();
+    if !wanted.is_empty() {
+        let uids = uid_set(wanted.iter().copied());
+        let query = "(UID INTERNALDATE BODY.PEEK[])";
+        messages = uid_fetch(session, &uids, query, &mut arrived, chat_message).await?;
+    }
+
+    Ok(Batch {
+        messages: messages.into_values().collect(),
+        // A message the answer left out has been expunged meanwhile.
+        through_uid: wanted.last().copied().unwrap_or(since_uid),
+        more: wanted.len() < sizes.len(),
+        arrived,
     })
+}
+
+/// What `read` makes of each message a `UID FETCH` answers with, by UID,
+/// leaving out those it makes nothing of, such as a flag another session
+/// changed meanwhile; and whether new mail was reported, in `arrived`.
+///
+/// An error unless the server says that this is the whole answer: one that
+/// it refuses or that is cut off may have left out any message. async-imap's
+/// own `uid_fetch` tells neither from a whole one.
+async fn uid_fetch<S: MailStream, T>(
+    session: &mut ImapSession<S>,
+    uids: &str,
+    query: &str,
+    arrived: &mut bool,
+    read: impl Fn(u32, &[AttributeValue<'_>]) -> Option<T>,
+) -> Result<BTreeMap<u32, T>, String> {
+    let failed = |e: &dyn std::fmt::Display| format!("IMAP FETCH failed: {e}");
+    let tag = session
+        .run_command(format!("UID FETCH {uids} {query}"))
+        .await
+        .map_err(|e| failed(&e))?;
+    let mut found = BTreeMap::new();
+    loop {
+        let response = session.read_response().await.map_err(|e| failed(&e))?;
+        let Some(response) = response else {
+            return Err(failed(&"the connection was lost"));
+        };
+        match response.parsed() {
+            Response::Fetch(_, attributes) => {
+                let uid = attributes.iter().find_map(|attribute| match attribute {
+                    AttributeValue::Uid(uid) => Some(*uid),
+                    _ => None,
+                });
+                found.extend(uid.and_then(|uid| Some((uid, read(uid, attributes)?))));
+            }
+            Response::Done {
+                tag: done,
+                status,
+                outcome,
+            } if *done == tag => {
+                return match status {
+                    Status::Ok => Ok(found),
+                    _ => Err(failed(&format!("{status:?}, {outcome:?}"))),
+                };
+            }
+            other => *arrived |= reports_mail(other),
+        }
+    }
+}
+
+/// Whether the server says in `response` that new mail has arrived.
+fn reports_mail(response: &Response<'_>) -> bool {
+    matches!(
+        response,
+        Response::MailboxData(MailboxDatum::Exists(_) | MailboxDatum::Recent(_))
+    )
+}
+
+/// The chat message `uid`, whose `attributes` hold the mail and when it
+/// arrived, or `None` for mail that names no one sender, does not parse, or
+/// is empty where a chat message has its ciphertext, such as a SecureJoin
+/// request, which Delta Chat sends in plain text.
+fn chat_message(uid: u32, attributes: &[AttributeValue<'_>]) -> Option<ServerMessage> {
+    let mail = attributes.iter().find_map(|attribute| match attribute {
+        AttributeValue::BodySection {
+            section: None,
+            data,
+            ..
+        } => data.as_deref(),
+        _ => None,
+    })?;
+    let from = mime_bridge::extract_from(mail).ok().flatten()?;
+    let ciphertext = mime_bridge::extract_ciphertext_body(mail).ok()?;
+    if ciphertext.is_empty() {
+        return None;
+    }
+    let autocrypt_header = mime_bridge::extract_autocrypt_header(mail).ok().flatten();
+    let timestamp = attributes
+        .iter()
+        .find_map(|attribute| match attribute {
+            AttributeValue::InternalDate(date) => {
+                chrono::DateTime::parse_from_str(date, "%d-%b-%Y %H:%M:%S %z").ok()
+            }
+            _ => None,
+        })
+        .map_or_else(|| chrono::Utc::now().timestamp(), |date| date.timestamp());
+
+    Some(ServerMessage::Message {
+        uid,
+        from,
+        body_b64: B64.encode(&ciphertext),
+        autocrypt_header_b64: autocrypt_header.map(|h| B64.encode(h.header_value.as_bytes())),
+        timestamp,
+    })
+}
+
+/// `uids` as an IMAP UID set, in order, runs written as ranges. It is made
+/// from numbers alone, so nothing else can reach a command through it.
+fn uid_set(uids: impl IntoIterator<Item = u32>) -> String {
+    let mut runs: Vec<(u32, u32)> = Vec::new();
+    for uid in uids.into_iter().collect::<BTreeSet<u32>>() {
+        match runs.last_mut() {
+            Some((_, last)) if uid - *last == 1 => *last = uid,
+            _ => runs.push((uid, uid)),
+        }
+    }
+    let run = |(first, last): &(u32, u32)| {
+        if first == last {
+            first.to_string()
+        } else {
+            format!("{first}:{last}")
+        }
+    };
+    runs.iter().map(run).collect::<Vec<_>>().join(",")
+}
+
+/// Mark the messages `uids` name, at least one, as seen. Done once the
+/// server says so; a message that is gone counts as marked.
+pub async fn mark_seen<S: MailStream>(
+    session: &mut ImapSession<S>,
+    uids: &[NonZeroU32],
+) -> Result<(), String> {
+    let uids = uid_set(uids.iter().map(|uid| uid.get()));
+    // Silent: the answer names each message otherwise, and these would
+    // fill the queue that new mail is reported through.
+    session
+        .run_command_and_check_ok(format!("UID STORE {uids} +FLAGS.SILENT (\\Seen)"))
+        .await
+        .map_err(|e| format!("IMAP STORE failed: {e}"))
 }
 
 /// How long [`idle_until`] waits on the server.
@@ -336,17 +486,16 @@ pub struct Woken<T> {
 /// session's state is unknown, and it is dropped; what `other` finished
 /// with, if it had, comes back with the error.
 ///
-/// New mail the server reported outside IDLE, during a fetch, as IDLE
-/// began or while leaving it, waits among the session's unsolicited
-/// responses: any there counts at once, so none waits for the next.
-pub async fn idle_until<S, T>(
-    session: async_imap::Session<S>,
+/// New mail the server reported outside IDLE counts at once, so none waits
+/// for the next: what it reported during a batch, which `arrived` says, and
+/// what waits among the session's unsolicited responses, reported during
+/// another command, as IDLE began or while leaving it.
+pub async fn idle_until<S: MailStream, T>(
+    session: ImapSession<S>,
+    arrived: bool,
     other: impl Future<Output = T>,
     patience: Patience,
-) -> Result<(async_imap::Session<S>, Woken<T>), (String, Option<T>)>
-where
-    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + std::fmt::Debug + Send,
-{
+) -> Result<(ImapSession<S>, Woken<T>), (String, Option<T>)> {
     tokio::pin!(other);
     let reported = session.unsolicited_responses.clone();
     let mail_reported = || {
@@ -359,7 +508,7 @@ where
         }
         arrived
     };
-    if mail_reported() {
+    if mail_reported() || arrived {
         // Whatever the page sent is not left behind the mail.
         let other = futures_lite::future::poll_once(other.as_mut()).await;
         return Ok((session, Woken { mail: true, other }));
@@ -385,12 +534,7 @@ where
             tokio::pin!(wait);
             tokio::select! {
                 idled = &mut wait => match idled {
-                    Ok(IdleResponse::NewData(data))
-                        if matches!(
-                            data.parsed(),
-                            Response::MailboxData(MailboxDatum::Exists(_) | MailboxDatum::Recent(_))
-                        ) =>
-                    {
+                    Ok(IdleResponse::NewData(data)) if reports_mail(data.parsed()) => {
                         break true;
                     }
                     // Flags another session set, say: nothing to fetch.
@@ -464,44 +608,32 @@ const OUTER_DATE_SLACK_SECS: i64 = 3600;
 /// `asked` is kept when it lies within [`OUTER_DATE_SPREAD_SECS`] before
 /// `now`, or [`OUTER_DATE_SLACK_SECS`] earlier still, and is replaced by
 /// a time drawn at random from that spread when it does not: Delta Chat
-/// never writes a later one. With none asked, the page wrote no inner
-/// headers, so the real time goes outside, the only `Date` there is.
-fn outer_date(now: i64, asked: Option<i64>) -> i64 {
+/// never writes a later one.
+fn outer_date(now: i64, asked: i64) -> i64 {
     let earliest = now - OUTER_DATE_SPREAD_SECS - OUTER_DATE_SLACK_SECS;
-    match asked {
-        None => now,
-        Some(date) if (earliest..=now).contains(&date) => date,
-        Some(_) => now - rand::random_range(0..OUTER_DATE_SPREAD_SECS),
+    if (earliest..=now).contains(&asked) {
+        asked
+    } else {
+        now - rand::random_range(0..OUTER_DATE_SPREAD_SECS)
     }
 }
 
 /// Why [`send_message`] refuses a message id the client sent.
 pub const BAD_MESSAGE_ID: &str = "the message id is not a random UUID at localhost";
 
-/// The `Message-ID` of a message, without its angle brackets, given
-/// `asked`, the one the client wrote inside the encryption: kept when it
-/// is a lowercase UUID at `localhost`, the form Delta Chat writes and the
-/// page makes, which can stand in a header; refused otherwise. With none
-/// asked, the page wrote no inner headers, so a new one of that form.
-fn message_id(asked: Option<&str>) -> Result<String, String> {
-    let Some(id) = asked else {
-        return Ok(format!("{}@localhost", uuid::Uuid::new_v4()));
-    };
-    let canonical = id
-        .strip_suffix("@localhost")
+/// Whether `id`, the `Message-ID` the client wrote inside the encryption,
+/// without its angle brackets, is a lowercase UUID at `localhost`: the form
+/// Delta Chat writes and the page makes, which can stand in a header.
+fn is_message_id(id: &str) -> bool {
+    id.strip_suffix("@localhost")
         .and_then(|text| uuid::Uuid::try_parse(text).ok().map(|uuid| (text, uuid)))
-        .is_some_and(|(text, uuid)| uuid.hyphenated().to_string() == text);
-    if canonical {
-        Ok(id.to_owned())
-    } else {
-        Err(BAD_MESSAGE_ID.to_owned())
-    }
+        .is_some_and(|(text, uuid)| uuid.hyphenated().to_string() == text)
 }
 
 /// The message [`send_message`] sends from `from_addr` at `now` (Unix
 /// seconds), or why it is refused: a body that is not an encrypted
 /// OpenPGP message and nothing else, which the relay would refuse too, or
-/// a message id [`message_id`] refuses.
+/// a message id that [`is_message_id`] does not know.
 ///
 /// PGP/MIME (RFC 3156: `multipart/encrypted` with a `Version: 1` control
 /// part, then the ciphertext in armour) under the outer headers Delta
@@ -525,21 +657,52 @@ fn outgoing_message(from_addr: &str, now: i64, outgoing: &Outgoing) -> Result<St
     let date = chrono::DateTime::from_timestamp(outer_date(now, outgoing.outer_date), 0)
         .ok_or("the outer date is out of range")?
         .to_rfc2822();
-    let message_id = message_id(outgoing.message_id.as_deref())?;
+    if !is_message_id(&outgoing.message_id) {
+        return Err(BAD_MESSAGE_ID.to_owned());
+    }
 
     Ok(format!(
         "From: <{from_addr}>\r\n\
          Date: {date}\r\n\
-         Message-ID: <{message_id}>\r\n\
+         Message-ID: <{}>\r\n\
          MIME-Version: 1.0\r\n\
          To: \"hidden-recipients\": ;\r\n\
          Subject: [...]\r\n\
          Content-Type: multipart/encrypted; protocol=\"application/pgp-encrypted\"; \
          boundary=\"{boundary}\"\r\n\
          \r\n{}",
+        outgoing.message_id,
         pgp_mime_body(&boundary, &ciphertext)
     ))
 }
+
+/// Why [`send_message`] did not see a message sent.
+#[derive(Debug, PartialEq, Eq)]
+pub enum SendError {
+    /// It was not sent.
+    NotSent(String),
+    /// The connection was lost while the relay was handed the message,
+    /// which it may have taken or not.
+    Unanswered(String),
+}
+
+/// What stops a message before it is handed over.
+impl From<String> for SendError {
+    fn from(detail: String) -> Self {
+        Self::NotSent(detail)
+    }
+}
+
+impl std::fmt::Display for SendError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NotSent(detail) | Self::Unanswered(detail) => f.write_str(detail),
+        }
+    }
+}
+
+/// How long connecting to the relay to send may take.
+const SMTP_CONNECT_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Send `outgoing` from `from_addr` via SMTPS, as [`outgoing_message`]
 /// writes it.
@@ -548,18 +711,16 @@ pub async fn send_message(
     from_addr: &str,
     password: &str,
     outgoing: &Outgoing,
-) -> Result<(), String> {
-    use lettre::transport::smtp::authentication::Credentials;
-    use lettre::transport::smtp::client::{Certificate, Tls, TlsParameters};
-    use lettre::{AsyncSmtpTransport, AsyncTransport, Tokio1Executor};
+) -> Result<(), SendError> {
+    use lettre::transport::smtp::authentication::{Credentials, DEFAULT_MECHANISMS};
+    use lettre::transport::smtp::client::{AsyncSmtpConnection, Certificate, TlsParameters};
+    use lettre::transport::smtp::extension::ClientId;
 
     let raw_message = outgoing_message(from_addr, chrono::Utc::now().timestamp(), outgoing)?;
 
-    let creds = Credentials::new(from_addr.to_owned(), password.to_owned());
-
-    // The same trust set the IMAP connector uses. `relay()` builds its own
-    // parameters from lettre's roots otherwise, so a relay behind a private
-    // authority would provision and fetch but fail to send.
+    // The same trust set the IMAP connector uses. lettre reads only its own
+    // roots otherwise, so a relay behind a private authority would provision
+    // and fetch but fail to send.
     let mut tls = TlsParameters::builder(config.smtp_host.to_string());
     for certificate in extra_root_certs() {
         let certificate = Certificate::from_der(certificate.to_vec())
@@ -570,25 +731,47 @@ pub async fn send_message(
         .build()
         .map_err(|e| format!("SMTP TLS configuration failed: {e}"))?;
 
-    let mailer = AsyncSmtpTransport::<Tokio1Executor>::relay(&config.smtp_host)
-        .map_err(|e| format!("SMTP relay config failed: {e}"))?
-        .port(config.smtp_port)
-        .tls(Tls::Wrapper(tls))
-        .credentials(creds)
-        .build();
-
     let from: lettre::Address = from_addr.parse().map_err(|e| format!("bad From: {e}"))?;
     let to: lettre::Address = outgoing.to.parse().map_err(|e| format!("bad To: {e}"))?;
-
     let envelope = lettre::address::Envelope::new(Some(from), vec![to])
         .map_err(|e| format!("envelope construction failed: {e}"))?;
 
-    mailer
-        .send_raw(&envelope, raw_message.as_bytes())
+    // Connected here rather than by lettre's transport, which does not tell
+    // a relay it could not reach from one lost with the message in hand.
+    let mut relay = AsyncSmtpConnection::connect_tokio1(
+        (&*config.smtp_host, config.smtp_port),
+        Some(SMTP_CONNECT_TIMEOUT),
+        &ClientId::default(),
+        Some(tls),
+        None,
+    )
+    .await
+    .map_err(|e| format!("SMTP connection failed: {e}"))?;
+    let credentials = Credentials::new(from_addr.to_owned(), password.to_owned());
+    relay
+        .auth(DEFAULT_MECHANISMS, &credentials)
         .await
-        .map_err(|e| format!("SMTP send failed: {e}"))?;
+        .map_err(|e| format!("SMTP login failed: {e}"))?;
+    hand_over(relay, &envelope, raw_message.as_bytes()).await
+}
 
-    Ok(())
+/// Hand `message` to `relay`, then leave it. Only a refusal, the relay's or
+/// lettre's own, says that the message was not sent.
+async fn hand_over(
+    mut relay: lettre::transport::smtp::client::AsyncSmtpConnection,
+    envelope: &lettre::address::Envelope,
+    message: &[u8],
+) -> Result<(), SendError> {
+    match relay.send(envelope, message).await {
+        Ok(_) => {
+            relay.abort().await;
+            Ok(())
+        }
+        Err(e) if e.is_permanent() || e.is_transient() || e.is_client() => {
+            Err(SendError::NotSent(format!("SMTP send failed: {e}")))
+        }
+        Err(e) => Err(SendError::Unanswered(format!("SMTP send cut off: {e}"))),
+    }
 }
 
 #[cfg(test)]
@@ -707,20 +890,21 @@ OiIwENmeuWDbN7XsIs/6lqOs7RM0nFKjmA==
     const ID: &str = "0b6f2c3e-8d41-4a5f-9e27-3c1d5a7b9f02@localhost";
 
     /// A send of `body_b64` to b@chat.example.
-    fn to_b(body_b64: &str, outer_date: Option<i64>) -> Outgoing {
+    fn to_b(body_b64: &str, outer_date: i64) -> Outgoing {
         Outgoing {
+            client_id: uuid::Uuid::nil(),
             to: "b@chat.example".to_owned(),
             body_b64: body_b64.to_owned(),
             outer_date,
-            message_id: Some(ID.to_owned()),
+            message_id: ID.to_owned(),
         }
     }
 
     /// Sends to a relay whose name never resolves, so anything past the
     /// encryption check ends as a connection error, not as its refusal.
-    async fn send(body_b64: &str) -> Result<(), String> {
+    async fn send(body_b64: &str) -> Result<(), SendError> {
         let config = crate::relay::RelayConfig::from_domain("relay.invalid");
-        send_message(&config, "a@chat.example", "pw", &to_b(body_b64, None)).await
+        send_message(&config, "a@chat.example", "pw", &to_b(body_b64, NOW)).await
     }
 
     // ..... outgoing_message and outer_date .....
@@ -729,7 +913,7 @@ OiIwENmeuWDbN7XsIs/6lqOs7RM0nFKjmA==
 
     const NOW: i64 = 1_800_000_000;
 
-    fn outgoing(date: Option<i64>) -> String {
+    fn outgoing(date: i64) -> String {
         outgoing_message("a@chat.example", NOW, &to_b(CIPHERTEXT_B64, date)).expect("a message")
     }
 
@@ -741,7 +925,7 @@ OiIwENmeuWDbN7XsIs/6lqOs7RM0nFKjmA==
 
     #[test]
     fn the_outer_headers_hide_what_delta_chat_hides() {
-        let raw = outgoing(Some(NOW - 4321));
+        let raw = outgoing(NOW - 4321);
         let parsed = mailparse::parse_mail(raw.as_bytes()).expect("a parse");
         let header = |name: &str| parsed.headers.get_all_values(name);
         assert_eq!(header("From"), ["<a@chat.example>"]);
@@ -784,27 +968,6 @@ OiIwENmeuWDbN7XsIs/6lqOs7RM0nFKjmA==
     }
 
     #[test]
-    fn a_page_that_sends_no_message_id_gets_a_new_one_of_the_form_pages_send() {
-        let id = || {
-            let old = Outgoing {
-                message_id: None,
-                ..to_b(CIPHERTEXT_B64, None)
-            };
-            let raw = outgoing_message("a@chat.example", NOW, &old).expect("a message");
-            let parsed = mailparse::parse_mail(raw.as_bytes()).expect("a parse");
-            let value = parsed.headers.get_first_value("Message-ID").expect("one");
-            value
-                .strip_prefix('<')
-                .and_then(|v| v.strip_suffix('>'))
-                .expect("in angle brackets")
-                .to_owned()
-        };
-        let (first, second) = (id(), id());
-        assert_eq!(message_id(Some(&first)), Ok(first.clone()));
-        assert_ne!(first, second);
-    }
-
-    #[test]
     fn a_message_id_of_another_form_is_refused() {
         for bad in [
             String::new(),
@@ -817,8 +980,8 @@ OiIwENmeuWDbN7XsIs/6lqOs7RM0nFKjmA==
             ID[1..].to_owned(),
         ] {
             let asked = Outgoing {
-                message_id: Some(bad.clone()),
-                ..to_b(CIPHERTEXT_B64, None)
+                message_id: bad.clone(),
+                ..to_b(CIPHERTEXT_B64, NOW)
             };
             assert_eq!(
                 outgoing_message("a@chat.example", NOW, &asked),
@@ -832,7 +995,7 @@ OiIwENmeuWDbN7XsIs/6lqOs7RM0nFKjmA==
     fn the_outer_date_reads_as_the_page_writes_it_with_the_day_unpadded() {
         // The page names this date in `HP-Outer: Date` with the same text
         // (`mailDate` in the front end, tested on the same instant).
-        let raw = outgoing(Some(1_799_485_200));
+        let raw = outgoing(1_799_485_200);
         assert!(
             raw.contains("\r\nDate: Sat, 9 Jan 2027 09:00:00 +0000\r\n"),
             "{raw}"
@@ -840,14 +1003,9 @@ OiIwENmeuWDbN7XsIs/6lqOs7RM0nFKjmA==
     }
 
     #[test]
-    fn a_page_that_asks_no_outer_date_has_its_real_date_written() {
-        assert_eq!(date_of(&outgoing(None)), NOW);
-    }
-
-    #[test]
     fn a_date_the_client_could_not_have_chosen_is_replaced() {
         for asked in [NOW + 1, NOW + OUTER_DATE_SLACK_SECS, 0] {
-            let date = date_of(&outgoing(Some(asked)));
+            let date = date_of(&outgoing(asked));
             assert!(
                 NOW - OUTER_DATE_SPREAD_SECS < date && date <= NOW,
                 "{asked} gave {}",
@@ -861,9 +1019,8 @@ OiIwENmeuWDbN7XsIs/6lqOs7RM0nFKjmA==
         let now = 1_800_000_000;
         let earliest = now - OUTER_DATE_SPREAD_SECS - OUTER_DATE_SLACK_SECS;
         for asked in [now, now - 1, now - OUTER_DATE_SPREAD_SECS, earliest] {
-            assert_eq!(outer_date(now, Some(asked)), asked, "{}", now - asked);
+            assert_eq!(outer_date(now, asked), asked, "{}", now - asked);
         }
-        assert_eq!(outer_date(now, None), now);
         for asked in [
             earliest - 1,
             now + 1,
@@ -872,7 +1029,7 @@ OiIwENmeuWDbN7XsIs/6lqOs7RM0nFKjmA==
             i64::MAX,
         ] {
             for _ in 0..64 {
-                let date = outer_date(now, Some(asked));
+                let date = outer_date(now, asked);
                 assert!(
                     (now - OUTER_DATE_SPREAD_SECS < date) && (date <= now),
                     "{asked} gave {}",
@@ -885,8 +1042,7 @@ OiIwENmeuWDbN7XsIs/6lqOs7RM0nFKjmA==
     #[test]
     fn the_server_spreads_its_own_outer_dates() {
         let now = 1_800_000_000;
-        let dates: std::collections::HashSet<i64> =
-            (0..64).map(|_| outer_date(now, Some(0))).collect();
+        let dates: std::collections::HashSet<i64> = (0..64).map(|_| outer_date(now, 0)).collect();
         assert!(dates.len() > 32, "{} distinct dates of 64", dates.len());
     }
 
@@ -913,94 +1069,138 @@ OiIwENmeuWDbN7XsIs/6lqOs7RM0nFKjmA==
     async fn plain_text_is_refused_before_anything_is_sent() {
         assert_eq!(
             send(&B64.encode("meet me at noon")).await,
-            Err(NOT_ENCRYPTED.to_owned())
+            Err(SendError::NotSent(NOT_ENCRYPTED.to_owned()))
         );
         let fake = "-----BEGIN PGP MESSAGE-----\n\
                     aGVsbG8gd29ybGQgY2lwaGVydGV4dA==\n\
                     -----END PGP MESSAGE-----\n";
-        assert_eq!(send(&B64.encode(fake)).await, Err(NOT_ENCRYPTED.to_owned()));
+        assert_eq!(
+            send(&B64.encode(fake)).await,
+            Err(SendError::NotSent(NOT_ENCRYPTED.to_owned()))
+        );
     }
 
     #[tokio::test]
-    async fn real_ciphertext_gets_past_the_check() {
-        let outcome = send(CIPHERTEXT_B64).await;
-        assert!(outcome.is_err(), "relay.invalid accepted a message");
-        assert_ne!(outcome, Err(NOT_ENCRYPTED.to_owned()));
+    async fn real_ciphertext_gets_past_the_check_and_not_to_a_relay_out_of_reach() {
+        match send(CIPHERTEXT_B64).await {
+            Err(SendError::NotSent(why)) => {
+                assert!(why.starts_with("SMTP connection failed"), "{why}");
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// What comes of a message handed to a relay that answers its MAIL,
+    /// RCPT, DATA and the message itself with `replies`, in turn, and hangs
+    /// up instead of the next.
+    async fn handed_over(replies: &'static [&'static str]) -> Result<(), SendError> {
+        use lettre::transport::smtp::client::AsyncSmtpConnection;
+        use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("a port");
+        let port = listener.local_addr().expect("an address").port();
+        let relay = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.expect("a connection");
+            let (read, mut write) = tokio::io::split(stream);
+            let mut lines = tokio::io::BufReader::new(read).lines();
+            let mut say = async |reply: &str| {
+                let line = format!("{reply}\r\n");
+                write.write_all(line.as_bytes()).await.expect("an answer");
+            };
+            say("220 relay.example").await;
+            lines.next_line().await.expect("EHLO");
+            say("250 relay.example").await;
+            let mut heard = Vec::new();
+            for reply in replies.iter().map(Some).chain([None]) {
+                let in_message = heard.last().is_some_and(|line| line == "DATA");
+                loop {
+                    let line = lines.next_line().await.expect("a line").expect("a line");
+                    let ended = !in_message || line == ".";
+                    heard.push(line);
+                    if ended {
+                        break;
+                    }
+                }
+                match reply {
+                    Some(reply) => say(reply).await,
+                    None => break,
+                }
+            }
+            heard
+        });
+
+        let connection = AsyncSmtpConnection::connect_tokio1(
+            ("127.0.0.1", port),
+            None,
+            &lettre::transport::smtp::extension::ClientId::default(),
+            None,
+            None,
+        )
+        .await
+        .expect("a connection");
+        let address = |text: &str| text.parse::<lettre::Address>().expect("an address");
+        let to = vec![address("b@chat.example")];
+        let envelope = lettre::address::Envelope::new(Some(address("a@chat.example")), to)
+            .expect("an envelope");
+        let outcome = hand_over(connection, &envelope, b"Subject: hello\r\n\r\nhello\r\n").await;
+        let heard = relay.await.expect("the relay's lines");
+        assert!(heard[0].starts_with("MAIL"), "{heard:?}");
+        if replies.len() > 2 {
+            assert!(heard.contains(&".".to_owned()), "no message: {heard:?}");
+        }
+        outcome
+    }
+
+    #[tokio::test]
+    async fn a_message_is_not_sent_only_if_the_relay_refused_it() {
+        assert_eq!(
+            handed_over(&["250 ok", "250 ok", "354 go", "250 ok"]).await,
+            Ok(())
+        );
+        for refused in [
+            &["250 ok", "550 no such user"][..],
+            &["250 ok", "250 ok", "354 go", "451 later"],
+            &["250 ok", "250 ok", "354 go", "554 no"],
+        ] {
+            let outcome = handed_over(refused).await;
+            assert!(
+                matches!(outcome, Err(SendError::NotSent(_))),
+                "{refused:?}: {outcome:?}"
+            );
+        }
+        // It has the whole message, and is gone before it says what became
+        // of it.
+        let outcome = handed_over(&["250 ok", "250 ok", "354 go"]).await;
+        assert!(
+            matches!(outcome, Err(SendError::Unanswered(_))),
+            "{outcome:?}"
+        );
     }
 
     // ..... Fetching and IDLE, against a scripted server .....
 
-    use std::sync::Mutex;
-    use std::time::Duration;
-    use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _};
+    use crate::scripted::Step::{self, HangUp, Pause, Say};
+    use crate::scripted::{self, Heard, Held, ok};
+    use tokio::io::DuplexStream;
 
-    enum Step {
-        Say(String),
-        Pause(Duration),
-    }
-    use Step::{Pause, Say};
-
-    /// What a scripted server answers by default: OK, under the tag.
-    fn ok(tag: &str) -> Vec<Step> {
-        vec![Say(format!("{tag} OK done\r\n"))]
-    }
-
-    /// A session logged in to a server that answers each line it is sent
-    /// as `script` says, given the line's tag (the IDLE's, for `DONE`)
-    /// and its command, and that records every line.
+    /// A session logged in to a server that answers as `script` says, and
+    /// the lines it is sent.
     async fn scripted(
         script: impl Fn(&str, &str) -> Vec<Step> + Send + 'static,
-    ) -> (
-        async_imap::Session<tokio::io::DuplexStream>,
-        Arc<Mutex<Vec<String>>>,
-    ) {
-        let (client, server) = tokio::io::duplex(64 * 1024);
-        let heard = Arc::new(Mutex::new(Vec::new()));
-        let log = Arc::clone(&heard);
-        tokio::spawn(async move {
-            let (read, mut write) = tokio::io::split(server);
-            let mut lines = tokio::io::BufReader::new(read).lines();
-            let _ = write.write_all(b"* OK ready\r\n").await;
-            let mut idling = String::new();
-            while let Ok(Some(line)) = lines.next_line().await {
-                log.lock().expect("the log").push(line.clone());
-                let (tag, command) = match line.split_once(' ') {
-                    Some((tag, command)) => (tag.to_owned(), command.to_owned()),
-                    None => (idling.clone(), line.clone()),
-                };
-                if command == "IDLE" {
-                    idling = tag.clone();
-                }
-                for step in script(&tag, &command) {
-                    match step {
-                        Say(text) => {
-                            if write.write_all(text.as_bytes()).await.is_err() {
-                                return;
-                            }
-                        }
-                        Pause(pause) => tokio::time::sleep(pause).await,
-                    }
-                }
-            }
-        });
-        let session = async_imap::Client::new(client)
-            .login("u", "p")
-            .await
-            .map_err(|(e, _)| e)
-            .expect("a login");
+    ) -> (ImapSession<DuplexStream>, Heard) {
+        let (client, heard) = scripted::serve(script);
+        let (session, _) = open_inbox(client, "u", "p").await.expect("a login");
         (session, heard)
     }
 
-    fn began_idle(heard: &Mutex<Vec<String>>) -> bool {
-        heard
-            .lock()
-            .expect("the log")
-            .iter()
-            .any(|l| l.ends_with(" IDLE"))
+    fn began_idle(heard: &Heard) -> bool {
+        heard.contains("IDLE")
     }
 
-    fn left_idle(heard: &Mutex<Vec<String>>) -> bool {
-        heard.lock().expect("the log").iter().any(|l| l == "DONE")
+    fn left_idle(heard: &Heard) -> bool {
+        heard.contains("DONE")
     }
 
     /// Patience a test can wait out.
@@ -1011,26 +1211,27 @@ OiIwENmeuWDbN7XsIs/6lqOs7RM0nFKjmA==
 
     /// `idle_until` with [`QUICK`] patience, given at most five seconds.
     async fn try_idle<T>(
-        session: async_imap::Session<tokio::io::DuplexStream>,
+        session: ImapSession<DuplexStream>,
         other: impl Future<Output = T>,
-    ) -> Result<(async_imap::Session<tokio::io::DuplexStream>, Woken<T>), (String, Option<T>)> {
+    ) -> Result<(ImapSession<DuplexStream>, Woken<T>), (String, Option<T>)> {
         try_idle_with(session, other, QUICK).await
     }
 
     async fn try_idle_with<T>(
-        session: async_imap::Session<tokio::io::DuplexStream>,
+        session: ImapSession<DuplexStream>,
         other: impl Future<Output = T>,
         patience: Patience,
-    ) -> Result<(async_imap::Session<tokio::io::DuplexStream>, Woken<T>), (String, Option<T>)> {
-        tokio::time::timeout(Duration::from_secs(5), idle_until(session, other, patience))
+    ) -> Result<(ImapSession<DuplexStream>, Woken<T>), (String, Option<T>)> {
+        let wait = idle_until(session, false, other, patience);
+        tokio::time::timeout(Duration::from_secs(5), wait)
             .await
             .expect("the wait ends")
     }
 
     async fn idle<T>(
-        session: async_imap::Session<tokio::io::DuplexStream>,
+        session: ImapSession<DuplexStream>,
         other: impl Future<Output = T>,
-    ) -> (async_imap::Session<tokio::io::DuplexStream>, Woken<T>) {
+    ) -> (ImapSession<DuplexStream>, Woken<T>) {
         try_idle(session, other)
             .await
             .map_err(|(error, _)| error)
@@ -1132,23 +1333,56 @@ OiIwENmeuWDbN7XsIs/6lqOs7RM0nFKjmA==
     }
 
     #[tokio::test]
-    async fn selecting_the_inbox_reads_its_uidvalidity() {
-        let (mut session, _) = scripted(|tag, command| {
-            if command.starts_with("SELECT") {
-                vec![Say(format!(
-                    "* 2 EXISTS\r\n* OK [UIDVALIDITY 1763000000] UIDs valid\r\n\
-                     {tag} OK [READ-WRITE] Select completed\r\n"
-                ))]
-            } else {
-                ok(tag)
-            }
-        })
-        .await;
+    async fn mail_reported_during_a_batch_is_fetched_without_idling() {
+        for during in ["RFC822.SIZE", "BODY"] {
+            let held = mailbox(chats([5], 10));
+            let (mut session, heard) = scripted(move |tag, command| {
+                let mut steps = held(tag, command);
+                if command.contains(during) {
+                    steps.insert(0, Say("* 2 EXISTS\r\n".to_owned()));
+                }
+                steps
+            })
+            .await;
+            let batch = fetch_batch(&mut session, 0, most()).await.expect("a fetch");
+            assert_eq!((uids_of(&batch), batch.more), (vec![5], false));
+            assert!(batch.arrived, "{during}");
 
+            let forever = std::future::pending::<()>();
+            let waited = idle_until(session, batch.arrived, forever, QUICK).await;
+            let (_, woken) = waited.map_err(|(error, _)| error).expect("no error");
+            assert!(woken.mail, "{during}");
+            assert!(!began_idle(&heard), "{during}: it waited first");
+        }
+        let (mut session, _) = scripted(mailbox(chats([5], 10))).await;
+        let batch = fetch_batch(&mut session, 0, most()).await.expect("a fetch");
+        assert!(!batch.arrived, "none was reported");
+    }
+
+    #[tokio::test]
+    async fn opening_the_inbox_reads_its_uidvalidity_and_uidnext() {
+        let opened = |select: &'static str| async move {
+            let (client, _) = scripted::serve(move |tag, command| {
+                if command.starts_with("SELECT") {
+                    vec![Say(format!(
+                        "{select}{tag} OK [READ-WRITE] Select completed\r\n"
+                    ))]
+                } else {
+                    ok(tag)
+                }
+            });
+            let (_, inbox) = open_inbox(client, "u", "p").await.expect("an inbox");
+            (inbox.uid_validity, inbox.uid_next)
+        };
         assert_eq!(
-            select_inbox(&mut session).await.expect("a select"),
-            Some(1_763_000_000)
+            opened(
+                "* 2 EXISTS\r\n* OK [UIDVALIDITY 1763000000] UIDs valid\r\n\
+                 * OK [UIDNEXT 412] Predicted next UID\r\n"
+            )
+            .await,
+            (Some(1_763_000_000), Some(412))
         );
+        assert_eq!(opened("* 2 EXISTS\r\n").await, (None, None));
     }
 
     #[tokio::test]
@@ -1258,84 +1492,322 @@ OiIwENmeuWDbN7XsIs/6lqOs7RM0nFKjmA==
         );
     }
 
-    /// A message as the relay stores it, answering a `UID FETCH`.
-    fn fetched(uid: u32) -> String {
-        let packets = B64.decode(CIPHERTEXT_B64).expect("a fixture");
-        let message = format!(
-            "From: a@chat.example\r\n\
-             Content-Type: multipart/encrypted; protocol=\"application/pgp-encrypted\"; \
-             boundary=\"b\"\r\n\r\n{}",
-            pgp_mime_body("b", &packets)
-        );
-        format!(
-            "* {uid} FETCH (UID {uid} RFC822 {{{}}}\r\n{message} \
-             INTERNALDATE \"17-Nov-2026 08:00:00 +0000\")\r\n",
-            message.len()
-        )
+    /// Mail that is no chat message.
+    fn plain(uid: u32) -> Held {
+        Held {
+            mail: "Subject: hello\r\n\r\nplain text\r\n".to_owned(),
+            ..Held::new(uid, 10)
+        }
     }
 
-    #[tokio::test]
-    async fn a_fetch_from_a_uid_returns_only_newer_messages() {
-        // `5:*` names message 5 too, and so would `9:*` with nothing past 6.
-        let (mut session, _) = scripted(|tag, command| {
-            if command.starts_with("UID FETCH") {
-                vec![Say(format!(
-                    "{}{}{tag} OK done\r\n",
-                    fetched(5),
-                    fetched(6)
-                ))]
-            } else {
-                ok(tag)
-            }
-        })
-        .await;
+    /// A SecureJoin request as Delta Chat sends it, in plain text, when
+    /// someone scans a member's invitation.
+    fn securejoin_request(uid: u32) -> Held {
+        let mail = "From: <c@chat.example>\r\nSecure-Join: vc-request\r\n\
+                    Content-Type: multipart/mixed; boundary=b\r\n\
+                    \r\n\r\n\
+                    --b\r\nContent-Type: text/plain\r\n\r\nSecure-Join: vc-request\r\n--b--\r\n";
+        Held {
+            mail: mail.to_owned(),
+            ..Held::new(uid, 10)
+        }
+    }
 
-        let uids: Vec<u32> = fetch_messages(&mut session, 5)
-            .await
-            .expect("a fetch")
+    fn mailbox(held: Vec<Held>) -> impl Fn(&str, &str) -> Vec<Step> + Send + 'static {
+        move |tag, command| scripted::mailbox(&held, tag, command)
+    }
+
+    /// Messages of `size` bytes each, as the server tells it.
+    fn chats(uids: impl IntoIterator<Item = u32>, size: u32) -> Vec<Held> {
+        uids.into_iter().map(|uid| Held::new(uid, size)).collect()
+    }
+
+    /// As much as a batch holds.
+    fn most() -> BatchLimits {
+        BatchLimits::asked(0, 0)
+    }
+
+    fn uids_of(batch: &Batch) -> Vec<u32> {
+        batch
             .messages
-            .into_iter()
-            .filter_map(|m| match m {
-                ServerMessage::Message { uid, .. } => Some(uid),
-                _ => None,
+            .iter()
+            .map(|message| match message {
+                ServerMessage::Message { uid, .. } => *uid,
+                other => panic!("not a message: {other:?}"),
             })
-            .collect();
-        assert_eq!(uids, [6]);
+            .collect()
     }
 
-    /// A mail that is no chat message, which the fetch skips.
-    fn fetched_plain(uid: u32) -> String {
-        let message = "Subject: hello\r\n\r\nplain text\r\n";
-        format!(
-            "* {uid} FETCH (UID {uid} RFC822 {{{}}}\r\n{message} \
-             INTERNALDATE \"17-Nov-2026 08:00:00 +0000\")\r\n",
-            message.len()
-        )
-    }
-
-    #[tokio::test]
-    async fn the_newest_uid_fetched_counts_a_message_skipped() {
-        let (mut session, _) = scripted(|tag, command| {
-            if command.starts_with("UID FETCH") {
-                vec![Say(format!(
-                    "{}{}{tag} OK done\r\n",
-                    fetched(5),
-                    fetched_plain(6)
-                ))]
-            } else {
-                ok(tag)
-            }
-        })
-        .await;
-
-        let fetched = fetch_messages(&mut session, 4).await.expect("a fetch");
-        assert_eq!(fetched.messages.len(), 1);
-        assert_eq!(fetched.newest, 6);
-        let none = fetch_messages(&mut session, 9).await.expect("a fetch");
-        assert_eq!(none.newest, 9, "asking after the newest held keeps it");
-        let last = fetch_messages(&mut session, u32::MAX)
+    /// The batch after `since_uid`: its messages, `through_uid` and `more`.
+    async fn batch(held: Vec<Held>, since_uid: u32, limits: BatchLimits) -> (Vec<u32>, u32, bool) {
+        let (mut session, _) = scripted(mailbox(held)).await;
+        let batch = fetch_batch(&mut session, since_uid, limits)
             .await
             .expect("a fetch");
-        assert_eq!(last.newest, u32::MAX);
+        (uids_of(&batch), batch.through_uid, batch.more)
+    }
+
+    #[test]
+    fn a_batch_is_as_large_as_asked_up_to_the_servers_most() {
+        let limits = |count, bytes| BatchLimits { count, bytes };
+        assert_eq!(BatchLimits::asked(0, 0), limits(50, 8 * 1024 * 1024));
+        assert_eq!(BatchLimits::asked(3, 1000), limits(3, 1000));
+        assert_eq!(
+            BatchLimits::asked(51, 8 * 1024 * 1024 + 1),
+            limits(50, 8 * 1024 * 1024)
+        );
+        assert_eq!(
+            BatchLimits::asked(u64::MAX, u64::MAX),
+            limits(50, 8 * 1024 * 1024)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_batch_holds_the_oldest_messages_up_to_the_count() {
+        let held = || chats((1..=120).map(|n| n * 2), 1000);
+        let (uids, through, more) = batch(held(), 0, most()).await;
+        assert_eq!(uids, (1..=50).map(|n| n * 2).collect::<Vec<_>>());
+        assert_eq!((through, more), (100, true));
+
+        let (uids, through, more) = batch(held(), 200, most()).await;
+        assert_eq!(uids, (101..=120).map(|n| n * 2).collect::<Vec<_>>());
+        assert_eq!((through, more), (240, false), "the last batch is short");
+
+        let (uids, through, more) = batch(held(), 4, BatchLimits::asked(2, 0)).await;
+        assert_eq!((uids, through, more), (vec![6, 8], 8, true));
+        let exactly = batch(held(), 140, most()).await;
+        assert_eq!((exactly.0.len(), exactly.1, exactly.2), (50, 240, false));
+    }
+
+    #[tokio::test]
+    async fn a_batch_holds_the_oldest_messages_up_to_the_bytes() {
+        const MIB: u32 = 1024 * 1024;
+        let (uids, through, more) = batch(chats(1..=5, 4 * MIB), 0, most()).await;
+        assert_eq!((uids, through, more), (vec![1, 2], 2, true));
+
+        let held = vec![Held::new(1, 300), Held::new(2, 701), Held::new(3, 1)];
+        let asked = BatchLimits::asked(0, 1000);
+        assert_eq!(
+            batch(held.clone(), 0, asked).await,
+            (vec![1], 1, true),
+            "a smaller message past one that does not fit waits for its turn"
+        );
+        assert_eq!(batch(held, 1, asked).await, (vec![2, 3], 3, false));
+    }
+
+    #[tokio::test]
+    async fn a_batch_always_holds_one_message() {
+        let held = || chats([7, 9], 30 * 1024 * 1024);
+        assert_eq!(batch(held(), 0, most()).await, (vec![7], 7, true));
+        assert_eq!(batch(held(), 7, most()).await, (vec![9], 9, false));
+        let asked = BatchLimits::asked(0, 1);
+        assert_eq!(batch(held(), 0, asked).await, (vec![7], 7, true));
+    }
+
+    #[tokio::test]
+    async fn only_the_bodies_a_batch_holds_are_fetched_and_none_is_marked_seen() {
+        let (mut session, heard) = scripted(mailbox(chats([3, 4, 5, 8, 9], 10))).await;
+        fetch_batch(&mut session, 2, BatchLimits::asked(4, 0))
+            .await
+            .expect("a fetch");
+        let fetches: Vec<String> = heard
+            .commands()
+            .into_iter()
+            .filter(|c| c.contains("FETCH"))
+            .collect();
+        assert_eq!(
+            fetches,
+            [
+                "UID FETCH 3:* (UID RFC822.SIZE)",
+                "UID FETCH 3:5,8 (UID INTERNALDATE BODY.PEEK[])",
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn mail_that_is_no_chat_message_is_looked_at_and_not_sent() {
+        let held = || vec![Held::new(5, 10), plain(6), plain(7)];
+        assert_eq!(batch(held(), 4, most()).await, (vec![5], 7, false));
+        let two = BatchLimits::asked(2, 0);
+        assert_eq!(
+            batch(held(), 4, two).await,
+            (vec![5], 6, true),
+            "it counts towards the batch"
+        );
+        assert_eq!(batch(held(), 5, two).await, (vec![], 7, false));
+
+        let request = vec![securejoin_request(5), Held::new(6, 10)];
+        assert_eq!(batch(request, 4, most()).await, (vec![6], 6, false));
+    }
+
+    #[tokio::test]
+    async fn a_chat_message_is_dated_as_the_mailbox_has_it() {
+        for (date, timestamp) in [
+            ("17-Nov-2026 08:00:00 +0000", 1_794_902_400),
+            // RFC 3501 pads the day with a space, and gives the zone.
+            (" 7-Nov-2026 18:30:00 +1030", 1_794_038_400),
+        ] {
+            let held = mailbox(chats([5], 10));
+            let (mut session, _) = scripted(move |tag, command| {
+                let mut steps = held(tag, command);
+                if let Some(Say(answer)) = steps.first_mut() {
+                    *answer = answer.replace("17-Nov-2026 08:00:00 +0000", date);
+                }
+                steps
+            })
+            .await;
+            let batch = fetch_batch(&mut session, 0, most()).await.expect("a fetch");
+            match &batch.messages[..] {
+                [ServerMessage::Message { timestamp: at, .. }] => {
+                    assert_eq!(*at, timestamp, "{date}")
+                }
+                other => panic!("not one message: {other:?}"),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_batch_after_the_newest_message_is_empty_and_stays_there() {
+        for since in [9, 4000, u32::MAX] {
+            assert_eq!(
+                batch(chats([5, 9], 10), since, most()).await,
+                (vec![], since, false)
+            );
+        }
+        assert_eq!(batch(vec![], 0, most()).await, (vec![], 0, false));
+    }
+
+    #[tokio::test]
+    async fn a_batch_is_in_uid_order_whatever_order_the_server_answers_in() {
+        let held = vec![Held::new(9, 10), Held::new(4, 10), Held::new(6, 10)];
+        assert_eq!(
+            batch(held, 3, BatchLimits::asked(2, 0)).await,
+            (vec![4, 6], 6, true)
+        );
+    }
+
+    /// Flags another session changes are reported in the middle of an
+    /// answer, with a UID but neither a size nor a body; so is a message it
+    /// expunges.
+    #[tokio::test]
+    async fn what_another_session_does_during_a_fetch_is_no_message() {
+        let held = mailbox(chats([5, 6], 10));
+        let (mut session, _) = scripted(move |tag, command| {
+            let mut steps = held(tag, command);
+            if command.starts_with("UID FETCH") {
+                let flags = "* 1 FETCH (UID 5 FLAGS (\\Seen))\r\n* 9 FETCH (UID 90 FLAGS ())\r\n";
+                steps.insert(0, Say(format!("{flags}* 3 EXPUNGE\r\n")));
+            }
+            steps
+        })
+        .await;
+        let batch = fetch_batch(&mut session, 0, most()).await.expect("a fetch");
+        assert_eq!(uids_of(&batch), [5, 6]);
+        assert_eq!((batch.through_uid, batch.more), (6, false));
+        assert!(!batch.arrived, "none of it is new mail");
+    }
+
+    /// A connection lost between two messages ends the answer without an
+    /// error: what had not come must not count as looked at.
+    #[tokio::test]
+    async fn a_connection_lost_during_a_fetch_is_an_error() {
+        for during in ["RFC822.SIZE", "BODY"] {
+            let held = mailbox(chats([5, 6], 10));
+            let (mut session, heard) = scripted(move |tag, command| {
+                let mut steps = held(tag, command);
+                if command.contains(during) {
+                    let Some(Say(answer)) = steps.first_mut() else {
+                        panic!("no answer")
+                    };
+                    answer.truncate(answer.find("* 2 FETCH").expect("two messages"));
+                    steps.push(HangUp);
+                }
+                steps
+            })
+            .await;
+            let cut_off = fetch_batch(&mut session, 0, most()).await;
+            assert!(cut_off.is_err(), "{during}: {cut_off:?}");
+            let last = heard.commands().pop().expect("a command");
+            assert!(last.contains(during), "it failed at {last}");
+        }
+    }
+
+    /// A fetch the server refuses has not answered for what it left out,
+    /// nothing or a part: that must not count as looked at.
+    #[tokio::test]
+    async fn a_refused_fetch_is_an_error() {
+        for (during, answered) in [
+            ("RFC822.SIZE", 0),
+            ("RFC822.SIZE", 1),
+            ("BODY", 0),
+            ("BODY", 1),
+        ] {
+            for refusal in ["NO [SERVERBUG] not this one", "BAD what"] {
+                let held = mailbox(chats([5, 6], 10));
+                let (mut session, _) = scripted(move |tag, command| {
+                    let mut steps = held(tag, command);
+                    if command.contains(during) {
+                        let Some(Say(answer)) = steps.first_mut() else {
+                            panic!("no answer")
+                        };
+                        let left = ["* 1 FETCH", "* 2 FETCH"][answered];
+                        answer.truncate(answer.find(left).expect("two messages"));
+                        *answer += &format!("{tag} {refusal}\r\n");
+                    }
+                    steps
+                })
+                .await;
+                let refused = fetch_batch(&mut session, 0, most()).await;
+                assert!(refused.is_err(), "{during}, {refusal}: {refused:?}");
+            }
+        }
+    }
+
+    // ..... Marking messages as seen .....
+
+    fn uids(uids: &[u32]) -> Vec<NonZeroU32> {
+        uids.iter()
+            .map(|uid| NonZeroU32::new(*uid).expect("a UID"))
+            .collect()
+    }
+
+    #[test]
+    fn a_uid_set_writes_runs_as_ranges_in_order() {
+        for (uids, set) in [
+            (vec![7], "7"),
+            (vec![3, 4, 5], "3:5"),
+            (vec![9, 3, 5, 4, 12, 11, 3], "3:5,9,11:12"),
+            (vec![1, 3, 5], "1,3,5"),
+            (vec![u32::MAX, u32::MAX - 1, 1], "1,4294967294:4294967295"),
+        ] {
+            assert_eq!(uid_set(uids), set);
+        }
+    }
+
+    #[tokio::test]
+    async fn marking_messages_seen_stores_the_flag_for_them_all_at_once() {
+        let (mut session, heard) = scripted(|tag, _| ok(tag)).await;
+        mark_seen(&mut session, &uids(&[8, 3, 4, 5]))
+            .await
+            .expect("a store");
+        assert_eq!(
+            heard.commands().last().expect("a command"),
+            "UID STORE 3:5,8 +FLAGS.SILENT (\\Seen)"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_refused_store_is_an_error_and_the_session_goes_on() {
+        let (mut session, _) = scripted(|tag, command| {
+            if command.starts_with("UID STORE") {
+                vec![Say(format!("{tag} NO [NOPERM] not today\r\n"))]
+            } else {
+                ok(tag)
+            }
+        })
+        .await;
+        let refused = mark_seen(&mut session, &uids(&[3])).await;
+        assert!(refused.is_err_and(|e| e.contains("not today")));
+        session.noop().await.expect("the session works after it");
     }
 }

@@ -90,6 +90,8 @@ services:
       NOOMBAT_HOST: "0.0.0.0"
       NOOMBAT_PORT: "8443"
       NOOMBAT_REDIS_URL: redis://redis:6379
+      # Every check comes from one address, and no check is of the limit.
+      NOOMBAT_RATE_LIMIT: "10000"
       NOOMBAT_JWT_SECRET: test-secret-at-least-32-bytes-long!!
       NOOMBAT_KEK: 0f1e2d3c4b5a69788796a5b4c3d2e1f00f1e2d3c4b5a69788796a5b4c3d2e1f0
       NOOMBAT_CHATMAIL_DOMAIN: chat.test.local

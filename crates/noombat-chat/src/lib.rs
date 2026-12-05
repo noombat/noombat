@@ -24,4 +24,6 @@ pub mod mime_bridge;
 pub mod provision;
 pub mod relay;
 pub mod report;
+#[cfg(any(test, feature = "test-support"))]
+pub mod scripted;
 pub mod session;

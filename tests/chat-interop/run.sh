@@ -20,6 +20,7 @@
 #        18. Setting chat up again, with a new Chatmail password.
 #        19. First contact between two members in two browser contexts.
 #        20. A round trip with Delta Chat on the relay (deltachat-probe.py).
+#        21. A mailbox of more than one batch of messages, through the socket.
 #
 # Usage:
 #   tests/chat-interop/seed.sh tests/chat-interop/compose.yml
@@ -785,10 +786,12 @@ fi
 # the chat page itself: grace sets chat up while her key cannot be
 # published, and her next unlock publishes it; frank writes to her first,
 # by handle, on that key, is told so with its fingerprint, and reads her
-# reply; reconnecting, her page asks only for what is new, or for all of
-# it once told the mailbox's UIDs changed, and shows each message once.
-# Playwright drives Firefox from tests/e2e, at https://$NOOMBAT_DOMAIN
-# through the stack's Caddy.
+# reply; a message the server refuses, or whose answer is lost, says so
+# and is sent again; reconnecting, her page asks only for what is new, or
+# for all of it once told the mailbox's UIDs changed, and shows each
+# message once; and her Chat credentials page tells an answer that never
+# came from a wrong password. Playwright drives Firefox from tests/e2e, at
+# https://$NOOMBAT_DOMAIN through the stack's Caddy.
 PLAYWRIGHT="$HERE/../e2e/node_modules/.bin/playwright"
 if [ ! -x "$PLAYWRIGHT" ]; then
     skip "Two browsers: Playwright is not installed in tests/e2e"
@@ -844,6 +847,39 @@ at its time and once, and she reads its reply"
 $(grep -v '^ok:' "$DC_DIR/probe.log" | tail -n 20) $(printf '%s' "$DC_NODE" | tail -n 30)"
     fi
     rm -rf "$DC_DIR"
+fi
+
+# 21. A mailbox that holds more than the server sends at once. 110 messages
+# are put in bob's over IMAP, and two that are no chat messages among them;
+# the web client's modules, under Node, ask for them batch by batch and
+# acknowledge each batch. They arrive whole, in order and once each, and
+# only the two never passed to the page are left without the \Seen flag:
+# an acknowledgement marks a message, and fetching it does not.
+BATCHES_COUNT=110
+BOB_TOKEN=$(token_for bob "$CHAT_BOB_AUTH_KEY")
+bob_mailbox() {
+    "$HERE/mailbox-probe.py" localhost 993 "bob@${CHATMAIL_DOMAIN}" \
+        "$BOB_CHATMAIL_PASSWORD" "$@" 2>&1
+}
+if [ -z "$BOB_TOKEN" ] || [ -z "${BOB_CHATMAIL_PASSWORD:-}" ]; then
+    skip "Batches: bob has no session or no provisioned credential"
+elif ! command -v python3 >/dev/null 2>&1; then
+    skip "Batches: python3 is needed to drive an IMAP session"
+elif [ ! -x "$VITEST" ]; then
+    skip "Batches: the frontend's packages are not installed"
+elif ! FILLED=$(bob_mailbox fill "$BATCHES_COUNT"); then
+    fail "Batches: bob's mailbox could not be filled: $FILLED"
+elif ! BATCHES=$(cd "$HERE/../../frontend" && NOOMBAT_URL="$NOOMBAT" \
+      NOOMBAT_DOMAIN="$NOOMBAT_DOMAIN" CHAT_DOMAIN="$CHATMAIL_DOMAIN" \
+      BATCHES_COUNT="$BATCHES_COUNT" BATCHES_TOKEN="$BOB_TOKEN" \
+      BATCHES_ADDRESS="bob@${CHATMAIL_DOMAIN}" BATCHES_PASSWORD="$BOB_CHATMAIL_PASSWORD" \
+      "$VITEST" run --config vitest.interop.config.ts interop/batches 2>&1); then
+    fail "Batches failed: $(printf '%s' "$BATCHES" | tail -n 30)"
+elif UNSEEN=$(bob_mailbox unseen) && [ "$UNSEEN" = 2 ]; then
+    pass "Batches: $BATCHES_COUNT messages reach bob's page whole, in order and once, \
+and are marked as seen"
+else
+    fail "Batches: $UNSEEN of bob's messages are not marked as seen, where two should not be"
 fi
 
 # ..... Summary .....

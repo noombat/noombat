@@ -8,11 +8,12 @@ This directory contains the test environment and runner for verifying Noombat's 
 |------------------------|------------------------------------------------------|
 | `compose.yml`          | Compose stack: Noombat, relay, databases, Caddy      |
 | `Caddyfile`            | HTTPS at `test.local` for the browser check          |
-| `run.sh`               | Test runner: 36 assertions (see below)               |
+| `run.sh`               | Test runner: 37 assertions (see below)               |
 | `build-local.sh`       | Build the binary for the local loop                  |
 | `compose.localbin.yml` | Overlay for the local loop                           |
 | `fixtures/`            | Bob's throwaway key and one message encrypted to it  |
 | `deltachat-probe.py`   | Delta Chat's half of check 20                        |
+| `mailbox-probe.py`     | Fills bob's mailbox for check 21, over IMAP          |
 
 ## Running
 
@@ -25,7 +26,7 @@ until curl -sf http://localhost:8443/healthz >/dev/null; do sleep 2; done
 # Seed the accounts the suite signs in as.
 tests/chat-interop/seed.sh tests/chat-interop/compose.yml
 
-# Check 17 runs the frontend's modules, so install its packages.
+# Checks 17, 20 and 21 run the frontend's modules, so install its packages.
 (cd frontend && pnpm install --frozen-lockfile)
 
 # Check 19 drives Firefox through Playwright, from tests/e2e.
@@ -45,7 +46,7 @@ tests/chat-interop/run.sh http://localhost:8443
 docker compose -p chat-interop -f tests/chat-interop/compose.yml down -v
 ```
 
-CI runs the same steps, installing the frontend's packages before `run.sh` for check 17, `tests/e2e`'s with Firefox for check 19, and Delta Chat's two packages for check 20 (hash-pinned in `.github/deltachat/requirements.txt`, into a venv of their own), in the `chat-interop` job of `.github/workflows/ci-e2e.yml`. Pin `-p chat-interop` as above: the project name decides the network and volume names, and the job depends on them.
+CI runs the same steps, installing the frontend's packages before `run.sh` for checks 17, 20 and 21, `tests/e2e`'s with Firefox for check 19, and Delta Chat's two packages for check 20 (hash-pinned in `.github/deltachat/requirements.txt`, into a venv of their own), in the `chat-interop` job of `.github/workflows/ci-e2e.yml`. Pin `-p chat-interop` as above: the project name decides the network and volume names, and the job depends on them.
 
 ## Local loop
 
@@ -84,7 +85,7 @@ A skipped assertion exits non-zero when `CI` is set. Locally a skip is a conveni
 
 ## Test Cases
 
-Sections 10, 11, 13, 16 and 18 carry several assertions each, so twenty-one sections produce thirty-six assertions. Check 17 runs the web client's own modules under Node (`frontend/interop/`), so it needs the frontend's packages installed. Check 19 runs the page itself in two Firefox browser contexts (`tests/e2e/chat/`), so it needs `tests/e2e`'s packages and Playwright's Firefox. Check 20 needs the frontend's packages and Delta Chat's RPC server and client.
+Sections 10, 11, 13, 16 and 18 carry several assertions each, so twenty-two sections produce thirty-seven assertions. Checks 17, 20 and 21 run the web client's own modules under Node (`frontend/interop/`), so they need the frontend's packages installed. Check 19 runs the page itself in two Firefox browser contexts (`tests/e2e/chat/`), so it needs `tests/e2e`'s packages and Playwright's Firefox. Check 20 also needs Delta Chat's RPC server and client.
 
 | #  | Section           | Assertion                                           |
 |----|-------------------|-----------------------------------------------------|
@@ -124,3 +125,4 @@ Sections 10, 11, 13, 16 and 18 carry several assertions each, so twenty-one sect
 | 18 | Set up again      | The setup pushes alice's actor document             |
 | 19 | Two browsers      | frank writes first on grace's key; she replies      |
 | 20 | Delta Chat        | carol and Delta Chat each read what the other sent  |
+| 21 | Batches           | 110 messages arrive whole, in order, marked as seen |

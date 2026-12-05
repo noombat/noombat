@@ -5,11 +5,12 @@
 """Send one chat message over the relay WebSocket and report the outcome.
 
 Usage: send-probe.py BASE_URL SESSION_TOKEN CHATMAIL_PASSWORD RECIPIENT [BODY_FILE [OUTER_DATE MESSAGE_ID]]
-Exit 0 when the server confirms the send, 1 otherwise.
+Exit 0 when the server confirms the send by the name the probe gave it,
+1 otherwise.
 
-With OUTER_DATE (Unix seconds) and MESSAGE_ID (without angle brackets),
-the frame carries them as the chat page's does, which records both
-inside the encryption and asks the server to write them outside.
+OUTER_DATE (Unix seconds) and MESSAGE_ID (without angle brackets) are what
+the chat page records inside the encryption and asks the server to write
+outside; without them, the time now and a new id of the form it makes.
 
 Sending is the only part of the Chatmail integration that leaves over
 SMTP, and SMTP resolves its TLS roots through lettre rather than through
@@ -27,6 +28,8 @@ import os
 import socket
 import struct
 import sys
+import time
+import uuid
 from urllib.parse import urlparse
 
 TIMEOUT_SECONDS = 30
@@ -117,17 +120,18 @@ class Frames:
                 return json.loads(payload.decode())
 
 
-def await_type(frames, wanted):
+def await_type(frames, wanted, client_id=None):
     """Read until `wanted` arrives, or the server reports an error.
 
-    Unsolicited `message` frames are expected: the session streams the
-    mailbox on connect, and this probe cares about neither.
+    Either must name `client_id`, the send it answers, or none for another.
     """
     while True:
         message = frames.next_text()
         kind = message.get("type")
+        if kind in (wanted, "error") and message.get("client_id") != client_id:
+            raise RuntimeError(f"the answer does not name the send {client_id}: {message}")
         if kind == wanted:
-            return message
+            return
         if kind == "error":
             raise RuntimeError(f"server error: {message.get('message')}")
 
@@ -137,9 +141,9 @@ def main():
         print(__doc__.splitlines()[2], file=sys.stderr)
         return 2
     base, token, password, recipient = sys.argv[1:5]
-    asked = {}
+    outer_date, message_id = int(time.time()), f"{uuid.uuid4()}@localhost"
     if len(sys.argv) == 8:
-        asked = {"outer_date": int(sys.argv[6]), "message_id": sys.argv[7]}
+        outer_date, message_id = int(sys.argv[6]), sys.argv[7]
     if len(sys.argv) >= 6:
         with open(sys.argv[5], "rb") as body_file:
             body_bytes = body_file.read()
@@ -162,12 +166,19 @@ def main():
 
         # The server refuses a body that is not OpenPGP, and otherwise
         # armours it and wraps it as PGP/MIME.
-        body = base64.b64encode(body_bytes).decode()
-        frame = {"type": "send", "to": recipient, "body_b64": body, **asked}
+        client_id = str(uuid.uuid4())
+        frame = {
+            "type": "send",
+            "client_id": client_id,
+            "to": recipient,
+            "body_b64": base64.b64encode(body_bytes).decode(),
+            "outer_date": outer_date,
+            "message_id": message_id,
+        }
         send_text(sock, json.dumps(frame))
-        confirmed = await_type(frames, "sent")
+        await_type(frames, "sent", client_id)
 
-        print(f"sent to {confirmed.get('to')}")
+        print(f"sent to {recipient}")
         return 0
     except (OSError, RuntimeError, ValueError) as error:
         print(f"{error}", file=sys.stderr)

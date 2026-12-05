@@ -183,7 +183,7 @@ docker compose -p chat-interop -f tests/chat-interop/compose.yml up -d --build -
 until curl -sf http://localhost:8443/healthz >/dev/null; do sleep 2; done
 tests/chat-interop/seed.sh tests/chat-interop/compose.yml
 
-# Run the tests. Checks 17 and 19 need packages installed first: see
+# Run the tests. Checks 17 and 19 to 21 need packages installed first: see
 # tests/chat-interop/README.md.
 tests/chat-interop/run.sh http://localhost:8443
 

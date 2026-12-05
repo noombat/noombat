@@ -14,7 +14,7 @@
  * outside, and opens it as the page does: decrypted, her key taken from
  * inside, her signature verified against it. Her second message reaches
  * his open session with nothing asked, and asking after it returns
- * nothing. The page's wiring around these modules is not run here.
+ * an empty batch. The page's wiring around these modules is not run here.
  *
  * Needs NOOMBAT_URL, NOOMBAT_DOMAIN (the instance's, for handles),
  * CHAT_DOMAIN, and for carol and dave a session token
@@ -50,7 +50,7 @@ it("carol writes to dave first, on the key his instance publishes, and he reads 
   const daveKey = resolved.key;
   const carolSocket = await chatSocket(carol);
   async function sendToDave(text: string): Promise<void> {
-    carolSocket.send(
+    await carolSocket.deliver(
       await composeSend({
         from: carol.address,
         to: dave.address,
@@ -61,7 +61,6 @@ it("carol writes to dave first, on the key his instance publishes, and he reads 
         now: Math.floor(Date.now() / 1000),
       }),
     );
-    await carolSocket.waitFor((m) => m.type === "sent");
   }
   const plaintext = `first contact through the instance, ${Date.now()}`;
   await sendToDave(plaintext);
@@ -70,22 +69,25 @@ it("carol writes to dave first, on the key his instance publishes, and he reads 
   // connects, and the server pushes what arrives after.
   const daveSocket = await chatSocket(dave);
   const fromCarol = (m: ServerMsg): boolean => m.type === "message" && m.from === carol.address;
-  const first = daveSocket.waitFor(fromCarol, 30_000);
+  const first = daveSocket.nextBatch(fromCarol, 30_000);
   daveSocket.send({ type: "fetch", since_uid: 0 });
-  const message = await first;
-  const pushed = daveSocket.waitFor(fromCarol, 30_000);
+  const [message] = (await first).messages;
+  const pushed = daveSocket.nextBatch(fromCarol, 30_000);
   await sendToDave("a second message, pushed");
-  const second = await pushed;
+  const [second] = (await pushed).messages;
   expect(second.uid).toBeGreaterThan(message.uid ?? 0);
   // Asked while the session idles, a fetch is answered: after the first
   // message, with the second alone; after the second, with nothing.
-  const again = daveSocket.waitFor((m) => m.type === "message", 15_000);
-  daveSocket.send({ type: "fetch", since_uid: message.uid });
-  expect((await again).uid).toBe(second.uid);
-  daveSocket.send({ type: "fetch", since_uid: second.uid });
-  await expect(daveSocket.waitFor((m) => m.type === "message", 2_000)).rejects.toThrow(
-    "nothing arrived",
-  );
+  for (const [after, uids] of [
+    [message.uid, [second.uid]],
+    [second.uid, []],
+  ]) {
+    const again = daveSocket.nextBatch();
+    daveSocket.send({ type: "fetch", since_uid: after });
+    const { messages, throughUid, more } = await again;
+    expect(messages.map((m) => m.uid)).toEqual(uids);
+    expect([throughUid, more]).toEqual([second.uid, false]);
+  }
   daveSocket.close();
   carolSocket.close();
   if (!message.body_b64 || !message.from) {

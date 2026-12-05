@@ -52,6 +52,7 @@ document.addEventListener("DOMContentLoaded", () => {
     decrypting: dataEl.dataset.labelDecrypting ?? "",
     copyPassword: dataEl.dataset.labelCopyPassword ?? "",
     noBlob: dataEl.dataset.labelNoBlob ?? "",
+    fetchFailed: dataEl.dataset.labelFetchFailed ?? "",
     sessionExpired: dataEl.dataset.labelSessionExpired ?? "",
     serverError: dataEl.dataset.labelServerError ?? "",
     wrongPassword: dataEl.dataset.labelWrongPassword ?? "",
@@ -89,19 +90,25 @@ document.addEventListener("DOMContentLoaded", () => {
 
     async function unlock(): Promise<void> {
       const password = passwordInput.value;
-      if (!password) return;
+      // Enter in the field reaches here while an attempt is under way.
+      if (!password || unlockBtn.disabled) return;
 
+      // What an earlier attempt said does not describe this one.
+      clearError(container);
       unlockBtn.disabled = true;
       unlockBtn.textContent = labels.decrypting;
 
       try {
         const domain = window.location.hostname;
         const blobKey = await deriveBlobKey(password, username, domain);
-        const result = await fetchBlob();
-        if (result.status !== "ok") {
+        const result = await fetchBlob().catch(() => null);
+        if (result?.status !== "ok") {
           unlockBtn.disabled = false;
           unlockBtn.textContent = labels.unlock;
-          if (result.status === "not_provisioned") {
+          if (result === null) {
+            // No answer came, or not all of one, as when the network is down.
+            showError(container, labels.fetchFailed);
+          } else if (result.status === "not_provisioned") {
             showError(container, labels.noBlob);
           } else if (result.status === "auth_error") {
             showError(container, labels.sessionExpired);
@@ -189,14 +196,16 @@ document.addEventListener("DOMContentLoaded", () => {
   });
 });
 
+/** Show `message`, after any earlier one is cleared. */
 function showError(container: HTMLElement, message: string): void {
-  let alert = container.querySelector("[role=alert]") as HTMLElement | null;
-  if (!alert) {
-    alert = document.createElement("div");
-    alert.setAttribute("role", "alert");
-    alert.className =
-      "bg-bg-danger-subtle border border-border-danger text-text-danger rounded px-4 py-3 mt-2 text-sm";
-    container.appendChild(alert);
-  }
+  const alert = document.createElement("div");
+  alert.setAttribute("role", "alert");
+  alert.className =
+    "bg-bg-danger-subtle border border-border-danger text-text-danger rounded px-4 py-3 mt-2 text-sm";
   alert.textContent = message;
+  container.appendChild(alert);
+}
+
+function clearError(container: HTMLElement): void {
+  container.querySelector("[role=alert]")?.remove();
 }

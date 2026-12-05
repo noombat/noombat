@@ -15,6 +15,8 @@ import { uint8ToBase64 } from "./provision";
 /** The `send` message the page writes to the chat socket. */
 export interface SendFrame {
   type: "send";
+  /** The page's own name for this send, under which the server answers. */
+  client_id: string;
   to: string;
   body_b64: string;
   outer_date: number;
@@ -34,7 +36,7 @@ export interface Compose {
   now: number;
 }
 
-/** The `send` frame for `message`. */
+/** The `send` frame for `message`, under a new name each time. */
 export async function composeSend(message: Compose): Promise<SendFrame> {
   const autocrypt =
     message.publicKey && message.publicKey.length > 0
@@ -54,6 +56,7 @@ export async function composeSend(message: Compose): Promise<SendFrame> {
   const cipher = await encryptMessage(message.recipientKey, message.privateKey, plain);
   return {
     type: "send",
+    client_id: crypto.randomUUID(),
     to: message.to,
     body_b64: uint8ToBase64(cipher),
     outer_date: outerDate,

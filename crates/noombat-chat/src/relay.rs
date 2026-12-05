@@ -7,8 +7,14 @@
 //! Chatmail relay (via IMAP/SMTP). The proxy sees only ciphertext
 //! and Autocrypt header bytes, i.e. it never decrypts message bodies.
 
+use std::num::NonZeroU32;
+
 use noombat_core::error::Result;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
+use uuid::Uuid;
+
+/// The most messages one `ack` names.
+pub const ACK_MAX_UIDS: usize = 1_000;
 
 /// A message from the browser to the relay.
 #[derive(Deserialize)]
@@ -28,33 +34,63 @@ pub enum ClientMessage {
     /// Send an encrypted message via SMTP.
     #[serde(rename = "send")]
     Send(Outgoing),
-    /// Ask for the messages in the mailbox newer than `since_uid`; from
-    /// then on, each new one is sent as it arrives.
+    /// Ask for the oldest messages in the mailbox newer than `since_uid`,
+    /// one batch of them, which [`ServerMessage::BatchEnd`] ends. Once a
+    /// batch leaves none, each new message is sent as it arrives.
     #[serde(rename = "fetch")]
     Fetch {
-        /// The IMAP UID of the newest message the page holds, 0 for none.
+        /// The IMAP UID after which to look, 0 for every message.
         since_uid: u32,
+        /// The most messages the batch may hold; 0, or none named, asks for
+        /// as many as the server gives, which a higher number gets too.
+        #[serde(default)]
+        max_count: u64,
+        /// The most bytes of mail the batch may hold, read as `max_count`
+        /// is; a batch always holds one message, whatever its size.
+        #[serde(default)]
+        max_bytes: u64,
     },
-    /// Acknowledge receipt of a message (mark as seen in IMAP).
+    /// Acknowledge messages the page has shown (mark them as seen in IMAP).
     #[serde(rename = "ack")]
-    Ack { uid: u32 },
+    Ack {
+        /// Their IMAP UIDs, at most [`ACK_MAX_UIDS`].
+        #[serde(deserialize_with = "acknowledged_uids")]
+        uids: Vec<NonZeroU32>,
+    },
+}
+
+/// Reads the UIDs of an `ack`: some, and no more than it may name.
+fn acknowledged_uids<'de, D>(deserializer: D) -> std::result::Result<Vec<NonZeroU32>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let uids = Vec::<NonZeroU32>::deserialize(deserializer)?;
+    if uids.is_empty() || uids.len() > ACK_MAX_UIDS {
+        return Err(serde::de::Error::custom(format!(
+            "an ack names 1 to {ACK_MAX_UIDS} messages"
+        )));
+    }
+    Ok(uids)
 }
 
 /// A message the browser encrypted, for the relay to send.
 #[derive(Debug, Deserialize)]
 pub struct Outgoing {
+    /// The page's own name for this send, which the answer to it carries:
+    /// [`ServerMessage::Sent`] or an error. Only a UUID, so that no other
+    /// text of the page's is sent back.
+    pub client_id: Uuid,
     /// Recipient Chatmail address.
     pub to: String,
     /// Base64-encoded encrypted message body (PGP/MIME). The sender's
-    /// Autocrypt header travels inside it; a page loaded before that
-    /// change also sends `autocrypt_header_b64`, which is ignored.
+    /// Autocrypt header travels inside it.
     pub body_b64: String,
     /// The outer `Date` the client recorded inside the encryption, in
-    /// Unix seconds. Absent from a page that writes no inner headers.
-    pub outer_date: Option<i64>,
+    /// Unix seconds.
+    pub outer_date: i64,
     /// The `Message-ID` the client wrote inside the encryption, without
-    /// its angle brackets. Absent from a page that writes no inner headers.
-    pub message_id: Option<String>,
+    /// its angle brackets.
+    pub message_id: String,
 }
 
 // Hand-written so the password never reaches a log.
@@ -66,11 +102,17 @@ impl std::fmt::Debug for ClientMessage {
                 .field("password", &"[REDACTED]")
                 .finish(),
             Self::Send(outgoing) => f.debug_tuple("Send").field(outgoing).finish(),
-            Self::Fetch { since_uid } => f
+            Self::Fetch {
+                since_uid,
+                max_count,
+                max_bytes,
+            } => f
                 .debug_struct("Fetch")
                 .field("since_uid", since_uid)
+                .field("max_count", max_count)
+                .field("max_bytes", max_bytes)
                 .finish(),
-            Self::Ack { uid } => f.debug_struct("Ack").field("uid", uid).finish(),
+            Self::Ack { uids } => f.debug_struct("Ack").field("uids", uids).finish(),
         }
     }
 }
@@ -80,11 +122,16 @@ impl std::fmt::Debug for ClientMessage {
 #[serde(tag = "type")]
 pub enum ServerMessage {
     /// Session established: IMAP login succeeded.
-    ///
-    /// The mailbox's UIDVALIDITY: UIDs from an earlier session name the
-    /// same messages only while it is unchanged.
     #[serde(rename = "ready")]
-    Ready { uid_validity: Option<u32> },
+    Ready {
+        /// The mailbox's UIDVALIDITY: UIDs from an earlier session name the
+        /// same messages only while it is unchanged.
+        uid_validity: Option<u32>,
+        /// The mailbox's UIDNEXT, above every UID it has given out: one at
+        /// or below a UID from an earlier session shows that UIDs were
+        /// given out again, under an unchanged UIDVALIDITY.
+        uid_next: Option<u32>,
+    },
     /// A new incoming encrypted message.
     #[serde(rename = "message")]
     Message {
@@ -99,16 +146,51 @@ pub enum ServerMessage {
         /// Message timestamp (Unix seconds).
         timestamp: i64,
     },
-    /// Confirmation that a message was sent.
-    #[serde(rename = "sent")]
-    Sent {
-        /// The recipient address.
-        to: String,
+    /// The end of a batch of messages, asked for or sent as they arrived.
+    #[serde(rename = "batch_end")]
+    BatchEnd {
+        /// The newest UID looked at, after which the next batch starts.
+        through_uid: u32,
+        /// Whether the mailbox holds any message past it. Until the page
+        /// has asked for the rest, none is sent as it arrives.
+        more: bool,
     },
+    /// The relay took the message the page sent as `client_id`.
+    #[serde(rename = "sent")]
+    Sent { client_id: Uuid },
+    /// The messages an `ack` named are marked as seen.
+    #[serde(rename = "acked")]
+    Acked { uids: Vec<NonZeroU32> },
     /// An error occurred: `code` for the client to explain in the
     /// member's language, `message` the detail, in English.
     #[serde(rename = "error")]
-    Error { code: ErrorCode, message: String },
+    Error {
+        code: ErrorCode,
+        message: String,
+        /// The send it answers, as the page named it; absent otherwise.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        client_id: Option<Uuid>,
+    },
+}
+
+impl ServerMessage {
+    /// An error that answers no send.
+    pub fn error(code: ErrorCode, message: impl Into<String>) -> Self {
+        Self::Error {
+            code,
+            message: message.into(),
+            client_id: None,
+        }
+    }
+
+    /// An error that answers the send the page named `client_id`.
+    pub fn send_error(client_id: Uuid, code: ErrorCode, message: impl Into<String>) -> Self {
+        Self::Error {
+            code,
+            message: message.into(),
+            client_id: Some(client_id),
+        }
+    }
 }
 
 /// What went wrong, as [`ServerMessage::Error`] names it.
@@ -133,6 +215,9 @@ pub enum ErrorCode {
     Blocked,
     /// The relay did not take a message.
     SendFailed,
+    /// The relay was lost before it said whether it took a message, so it
+    /// may have been sent or not.
+    SendUnconfirmed,
     /// Messages could not be fetched from the mailbox.
     FetchFailed,
     /// A fault on the server's side: a reply it could not serialise, or a
@@ -155,7 +240,7 @@ pub struct RelayConfig {
     /// Chatmail SMTP port (default: 465, SMTPS).
     pub smtp_port: u16,
     /// Idle timeout in seconds. When the WebSocket session is idle
-    /// (no inbound client messages) for longer than this duration,
+    /// (no client message is the member's doing) for longer than this,
     /// the server closes the WebSocket, discards the Chatmail
     /// password from memory, and terminates the IMAP session.
     pub idle_timeout_secs: u64,
@@ -179,10 +264,11 @@ impl RelayConfig {
 
 /// Track the last-activity timestamp for idle timeout enforcement.
 ///
-/// The WebSocket relay handler calls [`IdleTimer::touch`] on every
-/// inbound client message and races [`IdleTimer::remaining`] against the
-/// socket in a `tokio::select!`. When the sleep wins, the handler closes
-/// the WebSocket and clears the Chatmail password from memory.
+/// The WebSocket relay handler calls [`IdleTimer::touch`] on every client
+/// message that is the member's doing and races [`IdleTimer::remaining`]
+/// against the socket in a `tokio::select!`. When the sleep wins, the
+/// handler closes the WebSocket and clears the Chatmail password from
+/// memory.
 ///
 /// There is deliberately no `is_expired` to poll. A poll on an interval
 /// tick either wakes a sleeping connection many times an hour to learn
@@ -203,7 +289,7 @@ impl IdleTimer {
         }
     }
 
-    /// Record activity (call on every inbound client message).
+    /// Record activity (call on every message that is the member's doing).
     pub fn touch(&mut self) {
         self.last_activity = std::time::Instant::now();
     }
@@ -271,11 +357,25 @@ mod tests {
     use super::*;
 
     #[test]
-    fn debug_output_redacts_the_password() {
+    fn debug_output_redacts_the_password_and_shows_the_rest() {
         let auth = ClientMessage::Auth {
             password: "relay-password".into(),
         };
         let shown = format!("{auth:?}");
         assert!(!shown.contains("relay-password"), "{shown}");
+
+        let fetch = ClientMessage::Fetch {
+            since_uid: 7,
+            max_count: 8,
+            max_bytes: 9,
+        };
+        assert_eq!(
+            format!("{fetch:?}"),
+            "Fetch { since_uid: 7, max_count: 8, max_bytes: 9 }"
+        );
+        let ack = ClientMessage::Ack {
+            uids: vec![NonZeroU32::MIN, NonZeroU32::MAX],
+        };
+        assert_eq!(format!("{ack:?}"), "Ack { uids: [1, 4294967295] }");
     }
 }

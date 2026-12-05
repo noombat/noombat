@@ -130,7 +130,7 @@ export async function openMessage(
  * messages go through it in the order they arrived, since the key a
  * signature is checked against is the one the earlier messages left.
  */
-export function inOrder(): (task: () => Promise<void>) => Promise<void> {
+export function inOrder(): (task: () => Promise<void> | void) => Promise<void> {
   let queue: Promise<unknown> = Promise.resolve();
   return (task) => {
     const run = queue.then(task);
