@@ -1776,6 +1776,34 @@ z4kgkIr9mFRf1cyPyxaFkcBr7LOiGrzzkNxh5AutO3g=
         peers(&["peer.example", "atk.example", "victim.example"])
     }
 
+    /// A boundary of two million characters, with five million that look
+    /// like it in the middle of a line, is read in time proportional to the
+    /// message, and refused as any plain text is. A parser that searched
+    /// again from each such place would hold the filter for hours.
+    #[test]
+    fn a_long_boundary_with_lookalike_text_is_refused_promptly() {
+        let boundary = "-".repeat(2_000_000);
+        let raw = format!(
+            "From: <user@chat.example>\r\n\
+             Content-Type: multipart/mixed; boundary={boundary}\r\n\r\nA{}",
+            "-".repeat(5_000_000)
+        );
+        let started = Instant::now();
+        let verdict = inspect(
+            Mode::Outgoing,
+            raw.as_bytes(),
+            "user@chat.example",
+            &[],
+            &listed(),
+        );
+        assert!(matches!(verdict, Verdict::Refuse(_)), "{verdict:?}");
+        assert!(
+            started.elapsed() < Duration::from_secs(60),
+            "{:?}",
+            started.elapsed()
+        );
+    }
+
     #[test]
     fn outgoing_refuses_a_from_that_is_not_the_envelope_sender() {
         let raw = message("From: <someone.else@chat.example>\r\n", true);
