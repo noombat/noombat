@@ -58,16 +58,17 @@ services:
         condition: service_started
 
   db:
-    image: docker.io/library/postgres:18-alpine@sha256:1018733457011bf88d81db98cf43aac6d5150afc18787dbe204771fedf80ff95
+    image: docker.io/library/postgres:19-alpine@sha256:cac45fb483caee3668946088a1c0532db89d5285c28dbfeac889b4068296e06f
     environment:
       POSTGRES_USER: noombat
       POSTGRES_PASSWORD: noombat
       POSTGRES_DB: noombat
     volumes:
-      # PostgreSQL 18 sets PGDATA to /var/lib/postgresql/18/docker and
-      # declares VOLUME /var/lib/postgresql. Mounting the old
-      # /var/lib/postgresql/data makes the entrypoint refuse to start,
-      # even on an empty volume.
+      # From PostgreSQL 18 the image keeps its data in
+      # /var/lib/postgresql/<major version>/docker and declares VOLUME
+      # /var/lib/postgresql. Mounting the old /var/lib/postgresql/data makes
+      # the entrypoint refuse to start, even on an empty volume; so does a
+      # volume holding an earlier major version's data, until it is upgraded.
       - pg-data:/var/lib/postgresql
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U noombat"]
