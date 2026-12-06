@@ -1779,7 +1779,8 @@ z4kgkIr9mFRf1cyPyxaFkcBr7LOiGrzzkNxh5AutO3g=
     /// A boundary of two million characters, with five million that look
     /// like it in the middle of a line, is read in time proportional to the
     /// message, and refused as any plain text is. A parser that searched
-    /// again from each such place would hold the filter for hours.
+    /// again from each such place took minutes over this message, and takes
+    /// longer the larger the message.
     #[test]
     fn a_long_boundary_with_lookalike_text_is_refused_promptly() {
         let boundary = "-".repeat(2_000_000);
@@ -1796,9 +1797,9 @@ z4kgkIr9mFRf1cyPyxaFkcBr7LOiGrzzkNxh5AutO3g=
             &[],
             &listed(),
         );
-        assert!(matches!(verdict, Verdict::Refuse(_)), "{verdict:?}");
+        assert_eq!(verdict, Verdict::Refuse(REJECT_REPLY.to_string()));
         assert!(
-            started.elapsed() < Duration::from_secs(60),
+            started.elapsed() < Duration::from_secs(10),
             "{:?}",
             started.elapsed()
         );

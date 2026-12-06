@@ -50,9 +50,9 @@ and are not tested; the three service floors moved together and cannot be mixed 
 their predecessors' data directories.
 
 - Rust ≥ 1.96.0
-- PostgreSQL ≥ 18
+- PostgreSQL ≥ 19
 - Redis ≥ 8
-- Meilisearch ≥ 1.52
+- Meilisearch ≥ 1.59
 - Node.js 26 (pinned in `.nvmrc`; `frontend/package.json` declares `>=26 <27`)
 - pnpm 12, the release the `packageManager` field pins: `scripts/install-pnpm.sh` installs it
   and checks it against the hash pinned there, and the native executable it runs against the hash
