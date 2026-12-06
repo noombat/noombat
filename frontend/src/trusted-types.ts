@@ -46,21 +46,13 @@ const TEMPLATES = new Set(
 /** What Solid's templates are handed through; `null` where the browser has no Trusted Types. */
 export let solidPolicy: Policy | null = null;
 
-const NOTICE: Record<string, string> = {
-  "en-US":
-    "This page arrived without the security policy this release sends, which stops scripts from being added to it. Its server may have been modified: be careful what you enter here.",
-  "en-AU":
-    "This page arrived without the security policy this release sends, which stops scripts from being added to it. Its server may have been modified: be careful what you enter here.",
-  "pt-BR":
-    "Esta página chegou sem a política de segurança que esta versão envia, que impede que scripts sejam adicionados a ela. O servidor pode ter sido modificado: cuidado com o que você digita aqui.",
-};
-
 function showNotice(): void {
   const notice = document.createElement("p");
   notice.id = "policy-missing";
   notice.setAttribute("role", "alert");
   notice.className = "mb-4 border border-border-default rounded px-3 py-2 text-sm text-text-danger";
-  notice.textContent = NOTICE[document.documentElement.lang] ?? NOTICE["en-US"];
+  // In the page's language, from the locale files (`policy_missing_notice`).
+  notice.textContent = document.documentElement.dataset.policyMissing ?? "";
   const place = () => document.querySelector("main")?.prepend(notice);
   if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", place);
   else place();

@@ -82,16 +82,15 @@
 
             <div id="editor-mount"
                  data-name="content"
-                 data-placeholder="{{ i18n.t("compose_placeholder") }}"
                  data-rows="16"
-                 data-locale="{{ i18n.lang_attr() }}"
+                 data-strings="{{ i18n.island_strings("editor_island_") }}"
                  data-article-selector="#post-type-article">
                 <!-- Fallback for clients without JavaScript. -->
                 <noscript>
                     <textarea name="content"
                               rows="16"
                               class="w-full border border-border-default rounded p-3 font-mono text-sm bg-bg-primary text-text-primary"
-                              placeholder="{{ i18n.t("compose_placeholder") }}"></textarea>
+                              placeholder="{{ i18n.t("editor_island_placeholder") }}"></textarea>
                 </noscript>
             </div>
 

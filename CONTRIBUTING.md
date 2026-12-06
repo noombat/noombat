@@ -89,15 +89,23 @@ Do not use `askama::filters::escape` directly; it is not part of the public Aska
 
 ### Adding a new i18n key
 
-All user-facing strings are extracted into YAML locale files under `crates/noombat-api/locales/`.
+All user-facing strings are extracted into YAML locale files under `crates/noombat-api/locales/`,
+the islands' included: the chat page reads the `chat_island_` keys and the Markdown editor the
+`editor_island_` keys, which the page renders into the island's `data-strings` attribute
+(`I18n::island_strings`), and the island fills in each `%{name}` (`frontend/src/chat/strings.ts`,
+`frontend/src/editor/strings.ts`).
 When adding a key:
 
 1. Add the key and English value to `en-US.yml`.
 2. Add the same key and English value to `en-AU.yml` (identical unless Australian English differs).
-3. Add the key with a Portuguese (Brazilian) translation to `pt-BR.yml`.
+3. Add the key with a Portuguese (Brazilian) translation to `pt-BR.yml`, in the generic masculine
+   where it names a person ("o autor", "o destinatário").
 
-All files must contain the same set of keys.
-Missing keys in any locale will produce a runtime panic on the first request that references them.
+All files must contain the same set of keys, with the same `%{name}` placeholders.
+`cargo test -p noombat-api` fails on a key missing from a locale or a placeholder that differs, and
+the front end's `pnpm test` on a key an island reads that the files lack, or one under its prefix
+it never reads. A key missing all the same shows on a server-rendered page as the locale and its
+name (`pt-BR.edit_location`), and in an island as its name alone.
 
 ### Markdown content pipeline
 

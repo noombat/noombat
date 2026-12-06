@@ -7,7 +7,7 @@
  * end's three policies exist, and each lets through only its own strings.
  * The pages that build markup still work: htmx's answers through the
  * allowlist's parse, and the islands through Solid's templates. A page
- * that arrives without the directive says so.
+ * that arrives without the directive says so, in the words it carries.
  */
 
 import type { Page } from "@playwright/test";
@@ -77,18 +77,55 @@ test("the islands render through Solid's templates", async ({
   expect(violations).toEqual([]);
 });
 
-test("a page that arrives without the directive says so", async ({ page }) => {
+for (const [language, notice] of [
+  ["en-US", /^This page arrived without the security policy this release sends/],
+  ["pt-BR", /^Esta página chegou sem a política de segurança que esta versão envia/],
+] as const) {
+  test.describe(language, () => {
+    // The browser's language, which it sends as Accept-Language.
+    test.use({ locale: language });
+
+    test(`a page that arrives without the directive says so, in ${language}`, async ({ page }) => {
+      await page.route(
+        (url) => url.pathname === "/",
+        async (route) => {
+          // WebKit's fetch through the route leaves the browser's language out.
+          const response = await route.fetch({
+            headers: { ...route.request().headers(), "accept-language": language },
+          });
+          const headers = { ...response.headers() };
+          headers["content-security-policy"] = (headers["content-security-policy"] ?? "")
+            .replace(`${REQUIRE}; `, "")
+            .replace(`${POLICIES}; `, "");
+          await route.fulfill({ response, headers });
+        },
+      );
+      await page.goto("/");
+      await expect(page.locator("main #policy-missing[role=alert]")).toHaveText(notice);
+    });
+  });
+}
+
+test("the notice shows the words its page carries", async ({ page }) => {
   await page.route(
     (url) => url.pathname === "/",
     async (route) => {
       const response = await route.fetch();
+      const body = (await response.text()).replace(
+        /data-policy-missing="[^"]*"/,
+        'data-policy-missing="A notice from the page."',
+      );
       const headers = { ...response.headers() };
       headers["content-security-policy"] = (headers["content-security-policy"] ?? "")
         .replace(`${REQUIRE}; `, "")
         .replace(`${POLICIES}; `, "");
-      await route.fulfill({ response, headers });
+      delete headers["content-encoding"];
+      delete headers["content-length"];
+      await route.fulfill({ response, body, headers });
     },
   );
   await page.goto("/");
-  await expect(page.locator("main #policy-missing[role=alert]")).toBeVisible();
+  await expect(page.locator("main #policy-missing[role=alert]")).toHaveText(
+    "A notice from the page.",
+  );
 });

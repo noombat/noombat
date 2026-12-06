@@ -86,6 +86,27 @@ impl I18n {
     pub fn dir_attr(&self) -> &'static str {
         if is_rtl(&self.locale) { "rtl" } else { "ltr" }
     }
+
+    /// The words an island shows: every key under `prefix`, without it, as
+    /// one JSON object for the island's `data-strings` attribute, where the
+    /// template's escaping carries it whole. A key this locale lacks is the
+    /// default locale's; the island fills in each `%{name}` itself.
+    ///
+    /// ```ignore
+    /// i18n.island_strings("editor_island_")
+    /// // → {"placeholder":"Escreva Markdown aqui…", ...} (pt-BR)
+    /// ```
+    pub fn island_strings(&self, prefix: &str) -> String {
+        let backend = crate::_rust_i18n_backend();
+        let table = |locale: &str| backend.messages_for_locale(locale).unwrap_or_default();
+        let mut words = std::collections::BTreeMap::new();
+        for (key, text) in table(DEFAULT_LOCALE).into_iter().chain(table(&self.locale)) {
+            if let Some(name) = key.strip_prefix(prefix) {
+                words.insert(name.to_owned(), text.into_owned());
+            }
+        }
+        serde_json::to_string(&words).unwrap_or_default()
+    }
 }
 
 /// Whether a BCP 47 tag names a right-to-left script.
@@ -278,6 +299,41 @@ mod tests {
             locale: "en-US".to_owned(),
         };
         assert_eq!(i18n_en.lang_attr(), "en-US");
+    }
+
+    // ..... Islands .....
+
+    /// An island's words arrive as its keys without the prefix, in the
+    /// page's language, their slots unfilled, and no key from outside it.
+    #[test]
+    fn an_island_gets_its_keys_in_the_pages_language() {
+        let words = |locale: &str, prefix: &str| -> std::collections::BTreeMap<String, String> {
+            let i18n = I18n {
+                locale: locale.to_owned(),
+            };
+            serde_json::from_str(&i18n.island_strings(prefix)).expect("a JSON object of strings")
+        };
+        let chat = words("pt-BR", "chat_island_");
+        assert_eq!(chat.get("heading").map(String::as_str), Some("Mensagens"));
+        assert_eq!(
+            chat.get("key_changed").map(|text| placeholders(text)),
+            Some(["address", "date"].into())
+        );
+        let in_files = crate::_rust_i18n_backend()
+            .messages_for_locale("pt-BR")
+            .expect("pt-BR's messages")
+            .iter()
+            .filter(|(key, _)| key.starts_with("chat_island_"))
+            .count();
+        assert_eq!(chat.len(), in_files);
+        assert!(in_files > 50, "only {in_files} chat_island_ keys");
+        assert_eq!(
+            words("en-AU", "editor_island_")
+                .get("tab_preview")
+                .map(String::as_str),
+            Some("Preview")
+        );
+        assert!(words("en-US", "no_such_island_").is_empty());
     }
 
     // ..... Coverage .....

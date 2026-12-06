@@ -33,6 +33,7 @@
              data-needs-setup="{{ needs_setup }}"
              data-has-password="{{ has_password }}"
              data-locale="{{ i18n.lang_attr() }}"
+             data-strings="{{ i18n.island_strings("chat_island_") }}"
              aria-label="{{ i18n.t("aria_chat") }}">
             <!-- Fallback content for no-JS or while the island loads. -->
             <p class="text-text-secondary">{{ i18n.t("chat_empty") }}</p>

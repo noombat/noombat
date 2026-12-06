@@ -17,6 +17,7 @@ import { createSignal } from "solid-js";
 import { render, setTrustedTypesPolicy } from "solid-js/web";
 import { solidPolicy } from "../trusted-types";
 import Editor from "./Editor";
+import { wordsFrom } from "../i18n";
 import "./editor.css";
 
 // Solid builds its elements from template strings, which the page's
@@ -28,9 +29,8 @@ const mount = document.getElementById("editor-mount");
 if (mount) {
   const initial = mount.dataset.initialValue ?? "";
   const name = mount.dataset.name ?? "content_md";
-  const placeholder = mount.dataset.placeholder;
   const rows = mount.dataset.rows ? parseInt(mount.dataset.rows, 10) : undefined;
-  const locale = mount.dataset.locale ?? document.documentElement.lang ?? "en-US";
+  const words = wordsFrom(mount.dataset.strings);
   const label = mount.dataset.label;
 
   // Article mode, tracked live.
@@ -65,9 +65,8 @@ if (mount) {
         initialValue={initial}
         label={label}
         name={name}
-        placeholder={placeholder}
         rows={rows}
-        locale={locale}
+        words={words}
         article={isArticle()}
       />
     ),

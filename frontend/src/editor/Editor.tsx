@@ -18,49 +18,11 @@
  * below, and no preview while offline. The editor itself keeps working.
  */
 
-import { createSignal, createEffect, onCleanup, Show, type JSX } from "solid-js";
+import { createMemo, createSignal, createEffect, onCleanup, Show, type JSX } from "solid-js";
 import { withCsrf } from "../csrf";
 import { answerNodes } from "../fragment";
-
-// ..... i18n .....
-
-/** Translation keys used by the editor island. */
-interface EditorStrings {
-  tab_edit: string;
-  tab_preview: string;
-  placeholder: string;
-  preview_unavailable: string;
-}
-
-const TRANSLATIONS: Record<string, EditorStrings> = {
-  "en-US": {
-    tab_edit: "Edit",
-    tab_preview: "Preview",
-    placeholder:
-      "Write Markdown here\u2026 Use $\u2026$ for inline math, $$\u2026$$ for display math.",
-    preview_unavailable: "Preview unavailable. Your text is unaffected.",
-  },
-  "en-AU": {
-    tab_edit: "Edit",
-    tab_preview: "Preview",
-    placeholder:
-      "Write Markdown here\u2026 Use $\u2026$ for inline math, $$\u2026$$ for display math.",
-    preview_unavailable: "Preview unavailable. Your text is unaffected.",
-  },
-  "pt-BR": {
-    tab_edit: "Editar",
-    tab_preview: "Pr\u00e9-visualizar",
-    placeholder:
-      "Escreva Markdown aqui\u2026 Use $\u2026$ para f\u00f3rmulas em linha, $$\u2026$$ para f\u00f3rmulas em destaque.",
-    preview_unavailable:
-      "Pr\u00e9-visualiza\u00e7\u00e3o indispon\u00edvel. Seu texto n\u00e3o foi afetado.",
-  },
-};
-
-/** Resolve translations for the given locale, falling back to en-US. */
-function t(locale: string): EditorStrings {
-  return TRANSLATIONS[locale] ?? TRANSLATIONS["en-US"];
-}
+import type { Words } from "../i18n";
+import { editorStrings } from "./strings";
 
 // ..... Editor component .....
 
@@ -69,12 +31,10 @@ export interface EditorProps {
   initialValue?: string;
   /** Hidden input name for form submission. */
   name?: string;
-  /** Override placeholder text (takes precedence over locale). */
-  placeholder?: string;
   /** Minimum rows for the textarea. */
   rows?: number;
-  /** BCP 47 locale tag (e.g. "en-US", "pt-BR"). Defaults to "en-US". */
-  locale?: string;
+  /** The editor's words, rendered by the server in the member's language. */
+  words: Words;
   /**
    * Accessible name for the source textarea.
    *
@@ -96,7 +56,7 @@ export interface EditorProps {
 }
 
 export default function Editor(props: EditorProps): JSX.Element {
-  const strings = () => t(props.locale ?? "en-US");
+  const strings = createMemo(() => editorStrings(props.words));
 
   const [source, setSource] = createSignal(props.initialValue ?? "");
   const [preview, setPreview] = createSignal("");
@@ -210,7 +170,7 @@ export default function Editor(props: EditorProps): JSX.Element {
           class={`noombat-editor__source ${activeTab() === "edit" ? "" : "noombat-editor__source--hidden"}`}
           aria-label={props.label}
           rows={props.rows ?? 12}
-          placeholder={props.placeholder ?? strings().placeholder}
+          placeholder={strings().placeholder}
           value={source()}
           onInput={(e) => setSource(e.currentTarget.value)}
         />

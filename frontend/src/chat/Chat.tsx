@@ -14,7 +14,7 @@
  * viewports it renders a two-column layout.
  */
 
-import { createSignal, onCleanup, onMount, For, Show, type JSX } from "solid-js";
+import { createMemo, createSignal, onCleanup, onMount, For, Show, type JSX } from "solid-js";
 import { keyFingerprint, formatFingerprint } from "./crypto";
 import type { PeerStateTable } from "./autocrypt";
 import { decryptBlob, fetchBlob, type CredentialBlob } from "./blob";
@@ -37,6 +37,8 @@ import {
   type SendStates,
 } from "./sends";
 import { describeServerError, reconnectsAfter } from "./server-error";
+import { chatStrings } from "./strings";
+import type { Words } from "../i18n";
 
 // ..... Base64 helpers .....
 
@@ -48,303 +50,6 @@ function base64ToUint8(b64: string): Uint8Array {
     bytes[i] = bin.charCodeAt(i);
   }
   return bytes;
-}
-
-// ..... i18n .....
-
-interface ChatStrings {
-  heading: string;
-  empty: string;
-  send: string;
-  placeholder: string;
-  report: string;
-  contacts: string;
-  connecting: string;
-  disconnected: string;
-  notProvisioned: string;
-  setupChat: string;
-  setUpWithPassword: string;
-  password: string;
-  setupFailed: string;
-  setupTooSoon: string;
-  setupError: string;
-  setUpElsewhere: string;
-  savingFailed: string;
-  unlockFailed: string;
-  enterPassword: string;
-  unlock: string;
-  keyChanged: (address: string, date: string) => string;
-  verifyDetails: string;
-  yourFingerprint: string;
-  peerFingerprint: string;
-  fingerprintHint: string;
-  copy: string;
-  copied: string;
-  noPeerKey: string;
-  usingInstanceKey: (address: string, fingerprint: string) => string;
-  noPublishedKey: (who: string) => string;
-  noPublishedKeyForHandle: (who: string) => string;
-  notAddressOrHandle: (who: string) => string;
-  recipientPlaceholder: string;
-  invalidPublishedKey: (who: string) => string;
-  lookupFailed: string;
-  instanceKeyNote: string;
-  chatNotSetUp: string;
-  sessionExpired: string;
-  httpError: (status: number) => string;
-  incorrectPassword: string;
-  encryptionFailed: (detail: string) => string;
-  signatureVerified: string;
-  signatureVerifiedBadge: string;
-  signatureFailed: string;
-  signatureFailedBadge: string;
-  encryptedUnverified: string;
-  loginFailed: string;
-  connectFailed: string;
-  idleTimeout: string;
-  blocked: string;
-  sendFailed: string;
-  /** What each bubble the member sent says of itself. */
-  sendStates: Record<SendState, string>;
-  tryAgain: string;
-  fetchFailed: string;
-  sessionEnded: string;
-  serverFault: (detail: string) => string;
-  encryptionUnavailable: string;
-  decryptionFailed: string;
-  close: string;
-}
-
-const TRANSLATIONS: Record<string, ChatStrings> = {
-  "en-US": {
-    heading: "Messages",
-    empty: "No messages yet.",
-    send: "Send",
-    placeholder: "Write a message\u2026",
-    report: "Report",
-    contacts: "Contacts",
-    connecting: "Connecting\u2026",
-    disconnected: "Disconnected. Reconnecting\u2026",
-    notProvisioned: "To send encrypted messages, set a password for your Noombat account.",
-    setupChat: "Set up chat",
-    password: "Password",
-    setUpWithPassword: "Enter your Noombat password to set up encrypted chat on this account.",
-    setupFailed: "Chat could not be set up. Check the password and try again.",
-    setupTooSoon: "Chat was set up a moment ago. Try again in a minute.",
-    setupError: "Chat could not be set up just now. Try again later.",
-    setUpElsewhere:
-      "Chat was set up in another tab or on another device. Reload this page to unlock it.",
-    savingFailed:
-      "Your contacts' keys could not be saved. Messages still work, but keys learned on this page may be lost when you close it.",
-    unlockFailed: "Chat could not be unlocked just now. Try again.",
-    enterPassword: "Enter your Noombat password to unlock encrypted chat.",
-    unlock: "Unlock",
-    keyChanged: (address, date) =>
-      `The encryption key for ${address} changed on ${date}. Verify the new fingerprint out of band if this is unexpected.`,
-    verifyDetails: "Verify keys",
-    yourFingerprint: "Your fingerprint",
-    peerFingerprint: "Their fingerprint",
-    fingerprintHint:
-      "Compare these over a channel this server does not control, such as in person or by telephone. Matching fingerprints mean no one has substituted a key.",
-    copy: "Copy",
-    copied: "Copied",
-    noPeerKey: "No key is known for this contact yet.",
-    usingInstanceKey: (address, fingerprint) =>
-      `Using the key published for ${address}, fingerprint ${fingerprint}. Compare it with them over another channel.`,
-    noPublishedKeyForHandle: (who) =>
-      `No key for ${who}: they have not set up chat, do not share their key with you, or chat here cannot reach their instance. If they have chat, ask them to write to you first.`,
-    notAddressOrHandle: (who) => `${who} is neither a chat address nor a handle (@name@instance).`,
-    recipientPlaceholder: "recipient@chat.example.com or @name@instance.example",
-    noPublishedKey: (who) =>
-      `No key for ${who}: they have not set up chat, do not share their key with you, or are on another instance, where their handle (@name@instance) finds them. Ask them to write to you first.`,
-    invalidPublishedKey: (who) =>
-      `The key this instance gave for ${who} is not valid. Nothing was sent.`,
-    lookupFailed: "The key could not be looked up. Nothing was sent; try again.",
-    instanceKeyNote: "Provided by this instance; not yet seen in a message from them.",
-    chatNotSetUp: "Chat is not set up on this account yet.",
-    sessionExpired: "Session expired. Please log in again.",
-    httpError: (status) => `Server error (HTTP ${status}).`,
-    incorrectPassword: "Incorrect password.",
-    encryptionFailed: (detail) => `Encryption failed: ${detail}`,
-    signatureVerified: "Signature verified.",
-    signatureVerifiedBadge: "Verified.",
-    signatureFailed: "Signature verification failed.",
-    signatureFailedBadge: "Signature failed.",
-    encryptedUnverified: "Encrypted (unverified key).",
-    loginFailed: "The chat server did not accept this account's chat password.",
-    connectFailed: "The chat server could not be reached. Trying again shortly.",
-    idleTimeout: "Disconnected after a period of inactivity.",
-    blocked: "Messages to this address are blocked.",
-    sendFailed: "The message could not be sent. Try again.",
-    sendStates: {
-      sending: "Sending\u2026",
-      sent: "Sent.",
-      refused: "Not sent.",
-      unconfirmed: "May not have been sent: the connection closed before the server answered.",
-    },
-    tryAgain: "Try again",
-    fetchFailed: "New messages could not be fetched.",
-    sessionEnded: "Your session has ended. Sign in again to keep chatting.",
-    serverFault: (detail) => `The chat server reported an error: ${detail}`,
-    encryptionUnavailable: "[the encryption module could not be loaded]",
-    decryptionFailed: "[this message could not be decrypted]",
-    close: "Close",
-  },
-  "en-AU": {
-    heading: "Messages",
-    empty: "No messages yet.",
-    send: "Send",
-    placeholder: "Write a message\u2026",
-    report: "Report",
-    contacts: "Contacts",
-    connecting: "Connecting\u2026",
-    disconnected: "Disconnected. Reconnecting\u2026",
-    notProvisioned: "To send encrypted messages, set a password for your Noombat account.",
-    setupChat: "Set up chat",
-    password: "Password",
-    setUpWithPassword: "Enter your Noombat password to set up encrypted chat on this account.",
-    setupFailed: "Chat could not be set up. Check the password and try again.",
-    setupTooSoon: "Chat was set up a moment ago. Try again in a minute.",
-    setupError: "Chat could not be set up just now. Try again later.",
-    setUpElsewhere:
-      "Chat was set up in another tab or on another device. Reload this page to unlock it.",
-    savingFailed:
-      "Your contacts' keys could not be saved. Messages still work, but keys learnt on this page may be lost when you close it.",
-    unlockFailed: "Chat could not be unlocked just now. Try again.",
-    enterPassword: "Enter your Noombat password to unlock encrypted chat.",
-    unlock: "Unlock",
-    keyChanged: (address, date) =>
-      `The encryption key for ${address} changed on ${date}. Verify the new fingerprint out of band if this is unexpected.`,
-    verifyDetails: "Verify keys",
-    yourFingerprint: "Your fingerprint",
-    peerFingerprint: "Their fingerprint",
-    fingerprintHint:
-      "Compare these over a channel this server does not control, such as in person or by telephone. Matching fingerprints mean no one has substituted a key.",
-    copy: "Copy",
-    copied: "Copied",
-    noPeerKey: "No key is known for this contact yet.",
-    usingInstanceKey: (address, fingerprint) =>
-      `Using the key published for ${address}, fingerprint ${fingerprint}. Compare it with them over another channel.`,
-    noPublishedKeyForHandle: (who) =>
-      `No key for ${who}: they have not set up chat, do not share their key with you, or chat here cannot reach their instance. If they have chat, ask them to write to you first.`,
-    notAddressOrHandle: (who) => `${who} is neither a chat address nor a handle (@name@instance).`,
-    recipientPlaceholder: "recipient@chat.example.com or @name@instance.example",
-    noPublishedKey: (who) =>
-      `No key for ${who}: they have not set up chat, do not share their key with you, or are on another instance, where their handle (@name@instance) finds them. Ask them to write to you first.`,
-    invalidPublishedKey: (who) =>
-      `The key this instance gave for ${who} is not valid. Nothing was sent.`,
-    lookupFailed: "The key could not be looked up. Nothing was sent; try again.",
-    instanceKeyNote: "Provided by this instance; not yet seen in a message from them.",
-    chatNotSetUp: "Chat is not set up on this account yet.",
-    sessionExpired: "Session expired. Please log in again.",
-    httpError: (status) => `Server error (HTTP ${status}).`,
-    incorrectPassword: "Incorrect password.",
-    encryptionFailed: (detail) => `Encryption failed: ${detail}`,
-    signatureVerified: "Signature verified.",
-    signatureVerifiedBadge: "Verified.",
-    signatureFailed: "Signature verification failed.",
-    signatureFailedBadge: "Signature failed.",
-    encryptedUnverified: "Encrypted (unverified key).",
-    loginFailed: "The chat server did not accept this account's chat password.",
-    connectFailed: "The chat server could not be reached. Trying again shortly.",
-    idleTimeout: "Disconnected after a period of inactivity.",
-    blocked: "Messages to this address are blocked.",
-    sendFailed: "The message could not be sent. Try again.",
-    sendStates: {
-      sending: "Sending\u2026",
-      sent: "Sent.",
-      refused: "Not sent.",
-      unconfirmed: "May not have been sent: the connection closed before the server answered.",
-    },
-    tryAgain: "Try again",
-    fetchFailed: "New messages could not be fetched.",
-    sessionEnded: "Your session has ended. Sign in again to keep chatting.",
-    serverFault: (detail) => `The chat server reported an error: ${detail}`,
-    encryptionUnavailable: "[the encryption module could not be loaded]",
-    decryptionFailed: "[this message could not be decrypted]",
-    close: "Close",
-  },
-  "pt-BR": {
-    heading: "Mensagens",
-    empty: "Nenhuma mensagem ainda.",
-    send: "Enviar",
-    placeholder: "Escreva uma mensagem\u2026",
-    report: "Denunciar",
-    contacts: "Contatos",
-    connecting: "Conectando\u2026",
-    disconnected: "Desconectado. Reconectando\u2026",
-    notProvisioned:
-      "Para enviar mensagens criptografadas, defina uma senha para sua conta Noombat.",
-    setupChat: "Configurar chat",
-    password: "Senha",
-    setUpWithPassword:
-      "Digite sua senha do Noombat para configurar o chat criptografado nesta conta.",
-    setupFailed: "Não foi possível configurar o chat. Verifique a senha e tente novamente.",
-    setupTooSoon: "O chat foi configurado há pouco. Tente novamente daqui a um minuto.",
-    setupError: "Não foi possível configurar o chat agora. Tente novamente mais tarde.",
-    setUpElsewhere:
-      "O chat foi configurado em outra aba ou em outro dispositivo. Recarregue esta página para desbloqueá-lo.",
-    savingFailed:
-      "Não foi possível salvar as chaves dos seus contatos. As mensagens continuam funcionando, mas as chaves obtidas nesta página podem se perder quando você fechá-la.",
-    unlockFailed: "Não foi possível desbloquear o chat agora. Tente novamente.",
-    enterPassword: "Digite sua senha Noombat para desbloquear o chat criptografado.",
-    unlock: "Desbloquear",
-    keyChanged: (address, date) =>
-      `A chave de criptografia de ${address} mudou em ${date}. Verifique a nova impressão digital por outro meio se isso for inesperado.`,
-    verifyDetails: "Verificar chaves",
-    yourFingerprint: "Sua impressão digital",
-    peerFingerprint: "Impressão digital do contato",
-    fingerprintHint:
-      "Compare estes valores por um canal que este servidor não controla, como pessoalmente ou por telefone. Impressões digitais iguais significam que ninguém substituiu uma chave.",
-    copy: "Copiar",
-    copied: "Copiado",
-    noPeerKey: "Nenhuma chave é conhecida para este contato ainda.",
-    usingInstanceKey: (address, fingerprint) =>
-      `Usando a chave publicada para ${address}, impressão digital ${fingerprint}. Compare-a com a pessoa por outro canal.`,
-    noPublishedKeyForHandle: (who) =>
-      `Nenhuma chave para ${who}: a pessoa não configurou o chat, não compartilha a chave com você ou o chat daqui não alcança a instância dela. Se ela tiver chat, peça que escreva primeiro.`,
-    notAddressOrHandle: (who) =>
-      `${who} não é um endereço de chat nem um identificador (@nome@instância).`,
-    recipientPlaceholder: "destinatario@chat.example.com ou @nome@instancia.example",
-    noPublishedKey: (who) =>
-      `Nenhuma chave para ${who}: a pessoa não configurou o chat, não compartilha a chave com você ou está em outra instância, onde o identificador dela (@nome@instância) a encontra. Peça que ela escreva primeiro.`,
-    invalidPublishedKey: (who) =>
-      `A chave que esta instância forneceu para ${who} não é válida. Nada foi enviado.`,
-    lookupFailed: "Não foi possível consultar a chave. Nada foi enviado; tente novamente.",
-    instanceKeyNote: "Fornecida por esta instância; ainda não vista em uma mensagem da pessoa.",
-    chatNotSetUp: "O chat ainda não está configurado nesta conta.",
-    sessionExpired: "Sessão expirada. Entre novamente.",
-    httpError: (status) => `Erro do servidor (HTTP ${status}).`,
-    incorrectPassword: "Senha incorreta.",
-    encryptionFailed: (detail) => `Falha na criptografia: ${detail}`,
-    signatureVerified: "Assinatura verificada.",
-    signatureVerifiedBadge: "Verificada.",
-    signatureFailed: "Falha na verificação da assinatura.",
-    signatureFailedBadge: "Falha na assinatura.",
-    encryptedUnverified: "Criptografada (chave não verificada).",
-    loginFailed: "O servidor de chat não aceitou a senha de chat desta conta.",
-    connectFailed: "Não foi possível alcançar o servidor de chat. Tentando novamente em instantes.",
-    idleTimeout: "Desconectado após um período de inatividade.",
-    blocked: "Mensagens para este endereço estão bloqueadas.",
-    sendFailed: "Não foi possível enviar a mensagem. Tente novamente.",
-    sendStates: {
-      sending: "Enviando\u2026",
-      sent: "Enviada.",
-      refused: "Não enviada.",
-      unconfirmed: "Pode não ter sido enviada: a conexão caiu antes da resposta do servidor.",
-    },
-    tryAgain: "Tente novamente",
-    fetchFailed: "Não foi possível buscar novas mensagens.",
-    sessionEnded: "Sua sessão terminou. Entre novamente para continuar conversando.",
-    serverFault: (detail) => `O servidor de chat informou um erro: ${detail}`,
-    encryptionUnavailable: "[não foi possível carregar o módulo de criptografia]",
-    decryptionFailed: "[não foi possível descriptografar esta mensagem]",
-    close: "Fechar",
-  },
-};
-
-function t(locale: string): ChatStrings {
-  return TRANSLATIONS[locale] ?? TRANSLATIONS["en-US"];
 }
 
 // ..... Types .....
@@ -395,6 +100,9 @@ export interface ChatProps {
    *  blob encryption key derivation). This may differ from the
    *  Chatmail address local part. */
   username: string;
+  /** The page's words, rendered by the server in the member's language. */
+  words: Words;
+  /** The member's language, for dates and times. */
   locale?: string;
   /** An address with no usable setup: chat is to be set up again. */
   needsSetup?: boolean;
@@ -403,7 +111,7 @@ export interface ChatProps {
 }
 
 export default function Chat(props: ChatProps): JSX.Element {
-  const strings = () => t(props.locale ?? "en-US");
+  const strings = createMemo(() => chatStrings(props.words));
 
   const [messages, setMessages] = createSignal<ChatMessage[]>([]);
   const [sends, setSends] = createSignal<SendStates>(new Map());

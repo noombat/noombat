@@ -3,7 +3,8 @@
 # Type-checks and lints the frontend and the e2e specs, checks both with
 # Prettier, runs the Vitest unit suite, and builds the frontend twice to
 # compare the output, on changes to frontend source, configuration,
-# tests/e2e, or this workflow file.
+# tests/e2e, this workflow file, or the server's locale files and templates,
+# which carry the islands' words and which the Vitest suite reads.
 #
 # Path filters are per-workflow rather than per-job, so an e2e-only
 # change runs the frontend jobs as well; that is cheaper than leaving
@@ -21,6 +22,8 @@ on:
       - ".github/workflows/ci-frontend.yml"
       - "frontend/**"
       - "tests/e2e/**"
+      - "crates/noombat-api/locales/**"
+      - "crates/noombat-api/templates/**"
       - ".prettierrc.json"
       - ".prettierignore"
       - "scripts/check-reproducible.sh"
@@ -32,6 +35,8 @@ on:
       - ".github/workflows/ci-frontend.yml"
       - "frontend/**"
       - "tests/e2e/**"
+      - "crates/noombat-api/locales/**"
+      - "crates/noombat-api/templates/**"
       - ".prettierrc.json"
       - ".prettierignore"
       - "scripts/check-reproducible.sh"
