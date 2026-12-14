@@ -91,7 +91,7 @@ services:
       retries: 10
 
   meilisearch:
-    image: docker.io/getmeili/meilisearch:v1.59@sha256:159db8c7967f7443f7f4b73fe0382e31cbdc27727641d9867d246c71685ad0e5
+    image: docker.io/getmeili/meilisearch:v1.60@sha256:886ac790377daf1aa13a837c59591bd763c3d4917c22e098fa86d684dfdba9e3
     environment:
       MEILI_MASTER_KEY: ${MEILI_MASTER_KEY:-noombat-dev-key}
       # Development by default, production selected by compose.prod.yml,
