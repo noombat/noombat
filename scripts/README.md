@@ -1,6 +1,6 @@
 # Scripts
 
-Development and maintenance scripts for the Noombat workspace.
+Development and maintenance scripts for the noombat workspace.
 
 ## Quick Reference
 
@@ -97,7 +97,7 @@ pnpm exec playwright test  # against scripts/e2e-stack.sh up, at https://localho
 
 ## `smoke-test.sh`
 
-Black-box HTTP test suite that verifies a running Noombat server responds correctly.
+Black-box HTTP test suite that verifies a running noombat server responds correctly.
 Tests health, WebFinger, NodeInfo, and outbox endpoints via `curl`.
 
 ```sh

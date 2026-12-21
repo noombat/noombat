@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # SPDX-FileCopyrightText: 2026 Gabriel Henrique Lopes Gomes Alves Nunes
 
-# Caddyfile for Noombat production deployment.
+# Caddyfile for noombat production deployment.
 #
 # Replace {$NOOMBAT_DOMAIN} with the actual domain, or set the
 # environment variable before starting Caddy.

@@ -588,7 +588,7 @@ pub(crate) struct RemoteContent {
 
 /// Upper bound on a single peer-supplied string before sanitisation.
 ///
-/// Generous, because Noombat federates long-form Articles and not just
+/// Generous, because noombat federates long-form Articles and not just
 /// Notes, but bounded, because `content` arrives from an unauthenticated
 /// stranger and every byte of it is sanitised, indexed into Meilisearch
 /// and rendered into other people's feeds. Without a cap the only limit

@@ -3,8 +3,8 @@
 
 # Chat interoperability test environment.
 #
-# Spins up Noombat, the Chatmail relay container and PostgreSQL/Redis on
-# a shared network, with Caddy serving Noombat over HTTPS for a browser.
+# Spins up noombat, the Chatmail relay container and PostgreSQL/Redis on
+# a shared network, with Caddy serving noombat over HTTPS for a browser.
 # Tests verify:
 #   1. The Chatmail admin sidecar is serving.
 #   2. Account registration and login via the HTTP API.
@@ -64,7 +64,7 @@ services:
       # Submission, so the suite can try to send as somebody else.
       - "465:465"
     # The entrypoint writes the CA it signs the relay certificate with
-    # here, and Noombat mounts the same volume read-only to trust it.
+    # here, and noombat mounts the same volume read-only to trust it.
     volumes:
       - chatmail-ca:/etc/ssl/chatmail-ca
     networks:
@@ -115,7 +115,7 @@ services:
     depends_on:
       db: { condition: service_healthy }
       redis: { condition: service_started }
-      # Healthy, not merely started: the CA has to exist before Noombat
+      # Healthy, not merely started: the CA has to exist before noombat
       # builds its HTTP client, because `SSL_CERT_FILE` is read once at
       # startup and a path that is not there yet aborts the process with
       # "No CA certificates were loaded from the system". The container
@@ -130,7 +130,7 @@ services:
   # it is served from, and opens its WebSocket at `wss://` on the
   # instance's domain. So the browser check (run.sh, check 19) loads it at
   # https://test.local, port 443, through Caddy. The other checks reach
-  # Noombat on 8443 directly.
+  # noombat on 8443 directly.
 
   caddy:
     image: docker.io/library/caddy:2.11.9-alpine@sha256:003a97808e781aa9f7e75cc2f43d34d461099031faf5e20faefb9f61126836f0
@@ -141,7 +141,7 @@ services:
     networks: [chattest]
 
 volumes:
-  # Carries the relay CA from the chatmail container to Noombat. Named
+  # Carries the relay CA from the chatmail container to noombat. Named
   # rather than a bind mount, because the file is generated at boot and
   # has no source on the host.
   chatmail-ca: {}

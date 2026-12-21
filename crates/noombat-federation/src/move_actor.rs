@@ -8,7 +8,7 @@
 //!
 //! 1. The **target** actor (on the new instance) lists the **source**
 //!    actor's AP URI as an alias in its `alsoKnownAs` property (or
-//!    equivalent). In Noombat, aliases are stored in the
+//!    equivalent). In noombat, aliases are stored in the
 //!    `actor_aliases` table.
 //! 2. The **source** actor sends a `Move` activity:
 //!

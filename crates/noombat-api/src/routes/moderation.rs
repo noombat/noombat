@@ -296,7 +296,7 @@ pub enum ReportAction {
     /// Block a specific sender to recipient pair at the relay level
     /// (via the sidecar).
     BlockSenderPair,
-    /// Suspend the target actor's Noombat account (triggers the
+    /// Suspend the target actor's noombat account (triggers the
     /// full five-step suspension procedure).
     Suspend,
 }

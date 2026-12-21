@@ -219,7 +219,7 @@ VOLUME ["/home/vmail"]
 # Health check: IMAP, and a TLS handshake with the admin sidecar, which
 # s6 restarts in a loop when it fails at startup while IMAP stays up.
 # `start-period` and a short interval because readiness is a dependency,
-# not just a monitor: a stack can start Noombat only once this reports
+# not just a monitor: a stack can start noombat only once this reports
 # healthy (tests/chat-interop does), since it reads the CA this one writes.
 HEALTHCHECK --start-period=10s --interval=5s --timeout=5s \
     CMD doveadm service status imap \

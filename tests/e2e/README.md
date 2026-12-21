@@ -1,6 +1,6 @@
 # End-to-End Tests
 
-Playwright suite driving real browsers against a running Noombat stack. It covers the three things the Rust and unit suites cannot reach: what a browser actually renders, what headers the server actually sends, and whether the pages are accessible.
+Playwright suite driving real browsers against a running noombat stack. It covers the three things the Rust and unit suites cannot reach: what a browser actually renders, what headers the server actually sends, and whether the pages are accessible.
 
 ## Components
 
@@ -35,7 +35,7 @@ This directory is its own pnpm project, `noombat-e2e`, separate from `frontend/`
 ## Running
 
 ```sh
-# Raise PostgreSQL, Redis, Meilisearch, Noombat and Caddy, and seed the fixtures.
+# Raise PostgreSQL, Redis, Meilisearch, noombat and Caddy, and seed the fixtures.
 # The front end is built first when its build is missing or older than its source.
 scripts/e2e-stack.sh up
 

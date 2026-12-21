@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # SPDX-FileCopyrightText: 2026 Gabriel Henrique Lopes Gomes Alves Nunes
 #
-# List Chatmail mailboxes on the relay that no Noombat account claims.
+# List Chatmail mailboxes on the relay that no noombat account claims.
 #
 # For a relay holding accounts the application did not create, such as an
 # address claimed by a login attempt on a relay that created accounts on

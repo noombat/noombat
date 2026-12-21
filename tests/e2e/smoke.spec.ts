@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // SPDX-FileCopyrightText: 2026 Gabriel Henrique Lopes Gomes Alves Nunes
 
-// Cross-browser smoke tests for the Noombat server.
+// Cross-browser smoke tests for the noombat server.
 //
-// These run against a live Noombat instance (default: localhost:8443),
+// These run against a live noombat instance (default: localhost:8443),
 // seeded by `scripts/e2e-stack.sh up` or by the matching statements in
 // .github/workflows/ci-e2e.yml: an actor `testuser` and two posts it owns,
 // each with a fixed id.

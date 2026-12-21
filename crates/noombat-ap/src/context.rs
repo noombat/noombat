@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // SPDX-FileCopyrightText: 2026 Gabriel Henrique Lopes Gomes Alves Nunes
-//! JSON-LD context constants for ActivityPub and Noombat extensions.
+//! JSON-LD context constants for ActivityPub and noombat extensions.
 
 use serde_json::{Value, json};
 
@@ -28,7 +28,7 @@ pub const DATA_INTEGRITY_CONTEXT: &str = "https://w3id.org/security/data-integri
 /// hands a JSON-LD processor terms it must drop.
 pub const MULTIKEY_CONTEXT: &str = "https://w3id.org/security/multikey/v1";
 
-/// The Noombat extension namespace.
+/// The noombat extension namespace.
 pub const NOOMBAT_NS: &str = "https://noombat.org/ns#";
 
 /// The schema.org namespace.

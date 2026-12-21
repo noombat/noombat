@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: 2026 Gabriel Henrique Lopes Gomes Alves Nunes
 
 #![forbid(unsafe_code)]
-//! Noombat server entry point.
+//! noombat server entry point.
 //!
 //! Loads configuration, runs migrations, spawns the delivery-queue worker,
 //! and starts the Axum HTTP listener.
@@ -406,7 +406,7 @@ async fn main() -> anyhow::Result<()> {
         .extract()
         .expect("failed to load configuration");
 
-    info!(domain = %config.domain, "starting Noombat server");
+    info!(domain = %config.domain, "starting noombat server");
 
     // ..... Production guard rails .....
     //
@@ -528,7 +528,7 @@ async fn main() -> anyhow::Result<()> {
         &config.domain,
     ));
     let http_client = noombat_federation::http::client(
-        format!("Noombat/{}", env!("CARGO_PKG_VERSION")),
+        format!("noombat/{}", env!("CARGO_PKG_VERSION")),
         Duration::from_secs(30),
     )
     .expect("failed to build HTTP client");

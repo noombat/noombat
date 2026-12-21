@@ -194,7 +194,7 @@ jobs:
               --no-default-features --features postgres,rustls
           sqlx migrate run --source migrations
 
-      - name: Build Noombat server
+      - name: Build noombat server
         run: cargo build --release --bin noombat
 
       # Node from .nvmrc, not the image's, so the front end builds on the Node it pins.
@@ -319,7 +319,7 @@ jobs:
           cat /tmp/stand-in-orcid.log
           exit 1
 
-      - name: Start Noombat server
+      - name: Start noombat server
         run: |
           # The default media root is /var/lib/noombat/media, which the
           # image provides and a runner does not.
@@ -521,7 +521,7 @@ jobs:
           path: tests/e2e/playwright-report/
           retention-days: 14
 
-  # The two interop stacks build Noombat from the same Dockerfile with
+  # The two interop stacks build noombat from the same Dockerfile with
   # nothing different, so one job builds every interop image, the server
   # once, and the interop jobs load them instead of building their own.
   interop-images:
@@ -533,7 +533,7 @@ jobs:
 
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
-      - name: Build the federation stack's Noombat image
+      - name: Build the federation stack's noombat image
         working-directory: tests/interop
         run: |
           # bake resolves a compose file's `context` and `dockerfile`
@@ -587,7 +587,7 @@ jobs:
   # Runs the harness the repository documents, the invocation of
   # `run.sh` a developer runs locally, not a topology kept only here.
   #
-  # `tests/interop/compose.yml` is the topology: Noombat containerised as
+  # `tests/interop/compose.yml` is the topology: noombat containerised as
   # `noombat-backend` on the `interop` network, behind Caddy terminating
   # TLS, serving `noombat.localhost:8443`. A natively built server on
   # localhost over plain HTTP is cheaper, but it is a different test:
@@ -598,7 +598,7 @@ jobs:
   # that runs, so proxy header handling and a scheme or port leaking into
   # generated URLs could not fail however broken they were.
   #
-  # The Noombat image comes from the interop-images job.
+  # The noombat image comes from the interop-images job.
   interop:
     name: Federation interop (GotoSocial)
     needs: interop-images
@@ -672,10 +672,10 @@ jobs:
             up -d --wait --no-build
 
       # `--wait` returns once the containers are running, which is not the
-      # same as Noombat having migrated or s6 having started the sidecar.
+      # same as noombat having migrated or s6 having started the sidecar.
       # Poll both endpoints the suite uses, so a slow start reports here,
       # with logs, instead of as a failed assertion.
-      - name: Wait for Noombat and the Chatmail admin sidecar
+      - name: Wait for noombat and the Chatmail admin sidecar
         run: |
           for _ in $(seq 1 45); do
             health=$(curl -s -o /dev/null -w '%{http_code}' \
@@ -692,7 +692,7 @@ jobs:
             admin=$(curl -s -o /dev/null -w '%{http_code}' --insecure \
               https://localhost:9100/admin/v1/accounts/probe@example.invalid/exists || true)
             if [ "$health" = "200" ] && [ "$admin" = "401" ]; then
-              echo "Noombat and the Chatmail admin sidecar are ready"
+              echo "noombat and the Chatmail admin sidecar are ready"
               exit 0
             fi
             sleep 2

@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: 2026 Gabriel Henrique Lopes Gomes Alves Nunes
 //! Well-known endpoints supporting external integrity monitoring.
 //!
-//! Noombat performs its cryptography in the browser, using JavaScript
+//! noombat performs its cryptography in the browser, using JavaScript
 //! this server delivers. That places the operator inside the trust
 //! boundary: serving one modified script to one user on one page load
 //! is sufficient to recover plaintext, and nothing in the transport or

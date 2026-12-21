@@ -541,7 +541,7 @@ fn decode_multibase_public_key(multibase: &str) -> Result<[u8; 32]> {
     let decoded = decode_base58btc_multibase(multibase, MAX_KEY_MULTIBASE_LEN, "public key")?;
 
     // The key may be stored with or without a multicodec prefix.
-    // Noombat's key generation stores the raw 32-byte key without
+    // noombat's key generation stores the raw 32-byte key without
     // a multicodec prefix. Remote actors may include the Ed25519
     // multicodec prefix `0xed 0x01`.
     let key_bytes: &[u8] = if decoded.len() == 34 && decoded[0] == 0xed && decoded[1] == 0x01 {
@@ -1203,7 +1203,7 @@ mod tests {
     fn multibase_public_key_without_multicodec_prefix() {
         let (_, verifying_key) = test_keypair();
 
-        // Encode without multicodec prefix (Noombat's own format).
+        // Encode without multicodec prefix (noombat's own format).
         let multibase = format!("z{}", bs58::encode(verifying_key.as_bytes()).into_string());
 
         let decoded = decode_multibase_public_key(&multibase).unwrap();

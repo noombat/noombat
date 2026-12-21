@@ -4,12 +4,12 @@
 // Automated WCAG 2.2 AA accessibility tests.
 //
 // These tests run axe-core against every user-facing page of the
-// Noombat server. Each test navigates to a page, waits for it to
+// noombat server. Each test navigates to a page, waits for it to
 // settle (HTMX partial loads), and asserts zero WCAG 2.2 AA
 // violations.
 //
 // Prerequisites:
-//   - A running Noombat instance at BASE_URL (default: localhost:8443).
+//   - A running noombat instance at BASE_URL (default: localhost:8443).
 //   - A seeded test actor "testuser" and its seeded article (see the
 //     smoke.spec.ts header).
 //   - NOOMBAT_JWT_SECRET set on that instance, which is what lets it

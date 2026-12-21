@@ -5,7 +5,7 @@
 use thiserror::Error;
 use uuid::Uuid;
 
-/// Top-level error type for the Noombat application.
+/// Top-level error type for the noombat application.
 #[derive(Debug, Error)]
 pub enum NoombatError {
     #[error("actor not found: {0}")]

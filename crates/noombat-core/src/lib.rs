@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: 2026 Gabriel Henrique Lopes Gomes Alves Nunes
 
 #![forbid(unsafe_code)]
-//! Core domain types, error types, and extension-point traits for Noombat.
+//! Core domain types, error types, and extension-point traits for noombat.
 
 pub mod actor;
 pub mod authorisation;

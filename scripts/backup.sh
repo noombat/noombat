@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # SPDX-FileCopyrightText: 2026 Gabriel Henrique Lopes Gomes Alves Nunes
 #
-# Backup script for a Noombat Compose deployment.
+# Backup script for a noombat Compose deployment.
 #
 # Usage:
 #   ./scripts/backup.sh /path/to/backup/dir

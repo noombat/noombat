@@ -36,7 +36,7 @@ use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
 /// `cv.rs` writes this at the top of the assembled source rather than
 /// into a template file, so that it precedes the `#let` bindings and
 /// applies to every template including custom ones.
-pub const TYPST_PRELUDE: &str = r#"// Noombat prelude: the only route by which user text enters the
+pub const TYPST_PRELUDE: &str = r#"// noombat prelude: the only route by which user text enters the
 // document. Each of these takes strings and arrays, never markup.
 #let nb-text(s) = s
 #let nb-seq(parts) = parts.join()

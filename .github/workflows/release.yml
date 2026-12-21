@@ -1,6 +1,6 @@
 # Release: build both images, attest to their contents, sign, publish.
 #
-# Noombat performs its cryptography in the browser, using JavaScript
+# noombat performs its cryptography in the browser, using JavaScript
 # the instance operator serves. An operator who wishes to read a user's
 # messages need not break any cipher: they can serve one modified script
 # to one user on one page load and exfiltrate the decrypted plaintext or

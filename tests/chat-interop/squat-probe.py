@@ -18,7 +18,7 @@ login that is then refused for some other reason.
 Certificate verification is off. The relay's CA is generated at boot
 inside the container and its leaf names `chat.test.local`, while this
 probe reaches it as localhost. The subject here is account creation, not
-the chain, which the provisioning path through Noombat covers.
+the chain, which the provisioning path through noombat covers.
 
 Usage: squat-probe.py <host> <port> <address> <password>
 """

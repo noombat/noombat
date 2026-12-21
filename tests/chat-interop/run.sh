@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # SPDX-FileCopyrightText: 2026 Gabriel Henrique Lopes Gomes Alves Nunes
 
-# Chat interoperability test runner for Noombat.
+# Chat interoperability test runner for noombat.
 #
 # Tests:
 #         00. The Chatmail admin sidecar is serving.
@@ -109,11 +109,11 @@ wait_for() {
 
 echo ""
 echo "=============================="
-echo "  Noombat Chat Interop Tests"
+echo "  noombat Chat Interop Tests"
 echo "=============================="
 echo ""
 
-wait_for "Noombat" "$NOOMBAT/healthz" || exit 1
+wait_for "noombat" "$NOOMBAT/healthz" || exit 1
 
 # The Chatmail admin sidecar. Asserted here because nothing else notices
 # when it is down: the container healthcheck is an IMAP NOOP, which
@@ -129,7 +129,7 @@ wait_for "Noombat" "$NOOMBAT/healthz" || exit 1
 # name on the relay's certificate does not resolve, and what it asserts
 # is that the process is up and serving rather than that the chain is
 # valid. Certificate validation is exercised by the provisioning path
-# below, which goes through Noombat inside the network and fails the
+# below, which goes through noombat inside the network and fails the
 # handshake if the CA is wrong.
 CHATMAIL_ADMIN="${CHATMAIL_ADMIN:-https://localhost:9100}"
 ADMIN_CODE=$(curl $CURL_OPTS --insecure -s -o /dev/null -w '%{http_code}' \
@@ -336,7 +336,7 @@ fi
 # It reaches the relay over IMAP with implicit TLS, so it passes only if
 # the certificate the relay serves verifies: the chatmail container signs
 # a leaf with a CA it generates at boot, the compose file shares that CA,
-# and Noombat trusts it through SSL_CERT_FILE.
+# and noombat trusts it through SSL_CERT_FILE.
 if [ -n "$ALICE_TOKEN" ]; then
     PROV_BODY=$(curl $CURL_OPTS -s -w '\n%{http_code}' \
       -X POST -H "Cookie: __Host-noombat_session=${ALICE_TOKEN}" \

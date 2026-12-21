@@ -1,6 +1,6 @@
-# Contributing to Noombat
+# Contributing to noombat
 
-Thank you for considering a contribution to Noombat.
+Thank you for considering a contribution to noombat.
 This document describes the development environment, conventions, and workflows.
 
 ## Development Environment
@@ -187,7 +187,7 @@ docker compose -f tests/interop/compose.yml down -v
 ```sh
 # Start the test environment and seed the accounts it signs in as.
 docker compose -p chat-interop -f tests/chat-interop/compose.yml up -d --build --wait
-# Noombat migrates before it serves: seed once it answers.
+# noombat migrates before it serves: seed once it answers.
 until curl -sf http://localhost:8443/healthz >/dev/null; do sleep 2; done
 tests/chat-interop/seed.sh tests/chat-interop/compose.yml
 

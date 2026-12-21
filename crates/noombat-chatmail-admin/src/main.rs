@@ -5,7 +5,7 @@
 //! Chatmail relay administration sidecar daemon.
 //!
 //! Exposes a private REST API on an internal-only network interface
-//! for account lifecycle operations required by Noombat's moderation
+//! for account lifecycle operations required by noombat's moderation
 //! layer: password rotation, session termination (`doveadm kick`),
 //! maildir deletion, and Postfix access map management.
 //!

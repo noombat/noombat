@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # SPDX-FileCopyrightText: 2026 Gabriel Henrique Lopes Gomes Alves Nunes
 
-# Build the Noombat binary for the local chat-interop loop, for use with
+# Build the noombat binary for the local chat-interop loop, for use with
 # compose.localbin.yml.
 #
 # Compiles in the Dockerfile's builder image because the binary has to run

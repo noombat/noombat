@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # SPDX-FileCopyrightText: 2026 Gabriel Henrique Lopes Gomes Alves Nunes
 
-# Test-server overlay for Noombat.
+# Test-server overlay for noombat.
 #
 # Builds all images from source (no released GHCR images), but
 # configures the stack closer to production than compose.yml alone:

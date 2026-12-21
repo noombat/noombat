@@ -1,12 +1,12 @@
 # Chat Interoperability Tests
 
-This directory contains the test environment and runner for verifying Noombat's Chatmail integration.
+This directory contains the test environment and runner for verifying noombat's Chatmail integration.
 
 ## Components
 
 | File                   | Purpose                                              |
 |------------------------|------------------------------------------------------|
-| `compose.yml`          | Compose stack: Noombat, relay, databases, Caddy      |
+| `compose.yml`          | Compose stack: noombat, relay, databases, Caddy      |
 | `Caddyfile`            | HTTPS at `test.local` for the browser check          |
 | `run.sh`               | Test runner: 37 assertions (see below)               |
 | `build-local.sh`       | Build the binary for the local loop                  |
@@ -20,7 +20,7 @@ This directory contains the test environment and runner for verifying Noombat's 
 ```sh
 # Build and start the test environment.
 docker compose -p chat-interop -f tests/chat-interop/compose.yml up -d --build --wait
-# Noombat migrates before it serves: seed once it answers.
+# noombat migrates before it serves: seed once it answers.
 until curl -sf http://localhost:8443/healthz >/dev/null; do sleep 2; done
 
 # Seed the accounts the suite signs in as.
@@ -65,19 +65,19 @@ Its limits are worth knowing before trusting a result. Templates, migrations and
 
 The instance domain is `test.local`, which is not `localhost`, so the server's production guard rails run in full and abort the process on any documented default. `compose.yml` therefore has to supply four values: a JWT secret of at least 32 bytes, a database credential that is not `noombat:noombat`, a KEK, and a Chatmail admin secret that is not the documented one. Miss any of them and the container exits before it binds a listener, which reads as a readiness timeout rather than as a configuration error. They are fixtures for a stack that lives for the length of one `docker compose up`, not secrets.
 
-Check 19 loads the chat page at `https://test.local`, on port 443, through Caddy, because the page derives each member's keys from their password and the host it is served from, and opens its WebSocket at `wss://` on the instance's domain. Firefox is told to map `test.local` to this machine and to accept any certificate, as Caddy's own CA signs this one. The other checks reach Noombat on 8443 directly.
+Check 19 loads the chat page at `https://test.local`, on port 443, through Caddy, because the page derives each member's keys from their password and the host it is served from, and opens its WebSocket at `wss://` on the instance's domain. Firefox is told to map `test.local` to this machine and to accept any certificate, as Caddy's own CA signs this one. The other checks reach noombat on 8443 directly.
 
 ## Chatmail Relay Container
 
 The `chatmail` service builds `Dockerfile.chatmail`, the same image the release workflow publishes, so the relay under test is the shipped one rather than a substitute. It runs on a test mail domain with allowlist polling disabled.
 
-Its entrypoint generates a local certificate authority and a leaf signed by it, rather than one self-signed certificate. A self-signed certificate produced by `openssl req -x509` is marked `CA:TRUE`, and a CA certificate offered as a server's own leaf is refused whatever the client trusts. The CA travels to Noombat through the `chatmail-ca` volume and is trusted through `SSL_CERT_FILE`, which is the same arrangement `tests/interop/compose.yml` uses for Caddy. Noombat waits for the relay to report healthy before starting, because `SSL_CERT_FILE` is read once when the HTTP client is built and a path that does not exist yet aborts the process.
+Its entrypoint generates a local certificate authority and a leaf signed by it, rather than one self-signed certificate. A self-signed certificate produced by `openssl req -x509` is marked `CA:TRUE`, and a CA certificate offered as a server's own leaf is refused whatever the client trusts. The CA travels to noombat through the `chatmail-ca` volume and is trusted through `SSL_CERT_FILE`, which is the same arrangement `tests/interop/compose.yml` uses for Caddy. noombat waits for the relay to report healthy before starting, because `SSL_CERT_FILE` is read once when the HTTP client is built and a path that does not exist yet aborts the process.
 
 The admin sidecar's port is published because `run.sh` runs on the host. Its liveness is asserted directly: every admin route requires the shared secret and there is no health route, so an unauthenticated 401 is the signal that the process is up. The container healthcheck cannot substitute for this, being an IMAP NOOP that Dovecot answers whether or not the sidecar is running.
 
 ## Coverage
 
-Provisioning is exercised end to end: the runner asks Noombat to provision a Chatmail account, which reaches the relay over IMAP with implicit TLS, so the assertion passes only if the certificate the relay serves verifies against the CA Noombat was given.
+Provisioning is exercised end to end: the runner asks noombat to provision a Chatmail account, which reaches the relay over IMAP with implicit TLS, so the assertion passes only if the certificate the relay serves verifies against the CA noombat was given.
 
 Check 20 exchanges messages with Delta Chat 2.69 itself: `deltachat-probe.py` makes it a mailbox on the relay through the admin sidecar, and `frontend/interop/deltachat.interop.ts` writes to it as a web member and reads its reply. The probe checks what Delta Chat shows, one line each, and `run.sh` prints the lines that failed; the pass line names the Delta Chat version that ran.
 

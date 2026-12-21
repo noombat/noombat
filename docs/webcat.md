@@ -4,7 +4,7 @@
 **Not a supported configuration.**
 **No release depends on this.**
 
-This document records what WEBCAT is, why it is relevant to Noombat, what remains unresolved, and what would have to be true before it is promoted.
+This document records what WEBCAT is, why it is relevant to noombat, what remains unresolved, and what would have to be true before it is promoted.
 
 ## What it is
 
@@ -42,15 +42,15 @@ These are the reasons this is exploratory rather than planned.
 
 **Application shape.**
 WEBCAT is described as targeting single-page browser applications, and the proof-of-concept deployments (Element, Jitsi, Standard Notes, Bitwarden, CryptPad, GlobaLeaks) are all of that kind.
-Noombat is not:
+noombat is not:
 it is server-rendered Askama HTML with JavaScript islands mounted per page, and the HTML varies per request and per user.
 Whether WEBCAT's manifest model covers server-rendered markup, or only the static assets it references, is the first thing to establish.
-If it requires the whole document to be static, Noombat does not qualify without substantial restructuring.
+If it requires the whole document to be static, noombat does not qualify without substantial restructuring.
 
 **Enrolment.**
 Only clearnet TLS domains can currently enrol.
 Enrolment is decentralised across community-run infrastructure.
-What enrolment demands of a self-hosting operator is unclear, and matters because Noombat is designed to be self-hosted:
+What enrolment demands of a self-hosting operator is unclear, and matters because noombat is designed to be self-hosted:
 a mechanism only a large instance can operate helps few of its users.
 
 **Maturity.**
@@ -63,7 +63,7 @@ Promote to a supported configuration only when **all** of the following hold:
 
 - WEBCAT has left alpha.
 - The server-rendered document model is compatible without restructuring the application into a single-page application, or that restructuring has been separately justified on its own merits.
-- A self-hosting operator can enrol without infrastructure Noombat does not otherwise require.
+- A self-hosting operator can enrol without infrastructure noombat does not otherwise require.
 - The full end-to-end suite passes with the extension enforcing.
 
 Until then this stays exploratory, and `SECURITY.md` continues to name Delta Chat as the operator-independent option that works today.

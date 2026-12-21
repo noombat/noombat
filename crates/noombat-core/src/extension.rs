@@ -48,7 +48,7 @@ pub trait AnalyticsBackend: Send + Sync + 'static {
     ) -> Result<Vec<Value>>;
 }
 
-/// Pluggable ActivityPub vocabulary extension (default: built-in Noombat namespace).
+/// Pluggable ActivityPub vocabulary extension (default: built-in noombat namespace).
 ///
 /// Implementations register additional JSON-LD namespaces. The federation
 /// service includes their properties in outbound objects and parses them

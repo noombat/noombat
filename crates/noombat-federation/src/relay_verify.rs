@@ -3,7 +3,7 @@
 //! Relay verification policy for inbound relay traffic.
 //!
 //! When a relay delivers an `Announce` wrapping a remote activity,
-//! Noombat must decide whether to trust the content without
+//! noombat must decide whether to trust the content without
 //! re-fetching it from the originating instance. The verification
 //! policy governs this decision.
 //!
@@ -35,7 +35,7 @@ use crate::integrity_proof::VerificationResult;
 /// another instance during verification: the `verify-or-fetch` re-fetch,
 /// and the key refresh in [`verify_inbound_proof`].
 ///
-/// Both are driven by inbound traffic, so uncapped they make Noombat an
+/// Both are driven by inbound traffic, so uncapped they make noombat an
 /// amplifier: the sender picks the victim and the burst size, and we
 /// supply the connections. One counter covers both because the resource
 /// being protected, outbound sockets aimed at a third party, is the same.

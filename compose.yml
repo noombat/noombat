@@ -162,7 +162,7 @@ services:
       # renewed certificate is thrown away by the next deployment.
       - chatmail-tls:/etc/ssl/certs
       - chatmail-tls-key:/etc/ssl/private
-      # The development CA, shared with Noombat so it can complete a
+      # The development CA, shared with noombat so it can complete a
       # handshake against this relay. Read-only there, since only this
       # container issues it.
       - chatmail-ca:/etc/ssl/chatmail-ca

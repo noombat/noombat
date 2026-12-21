@@ -160,7 +160,7 @@ impl ActorStatus {
     }
 }
 
-/// A Noombat actor: the central identity entity.
+/// A noombat actor: the central identity entity.
 ///
 /// # Deliberately Excluded Schema Columns
 ///

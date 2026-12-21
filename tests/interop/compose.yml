@@ -3,7 +3,7 @@
 
 # Interoperability test environment.
 #
-# Spins up Noombat, GoToSocial, and a Caddy reverse proxy on a shared
+# Spins up noombat, GoToSocial, and a Caddy reverse proxy on a shared
 # Docker network. Caddy provides TLS termination with an internal CA
 # so that both services can use `https://` AP IDs without requiring
 # publicly trusted certificates.
@@ -84,7 +84,7 @@ services:
       # GoToSocial arrives from Caddy's address.
       NOOMBAT_RATE_LIMIT: "10000"
       NOOMBAT_FED_RATE_LIMIT: "10000"
-      # Noombat's HTTP client verifies TLS and has no way to be told
+      # noombat's HTTP client verifies TLS and has no way to be told
       # not to, which is the right shape for a server that fetches
       # URLs strangers chose. The peer's certificate comes from Caddy's
       # internal CA, so the CA is what has to be trusted, and
@@ -124,7 +124,7 @@ services:
       # Disable LetsEncrypt; Caddy handles TLS.
       GTS_LETSENCRYPT_ENABLED: "false"
       # Caddy's certificate comes from its internal CA, which nothing
-      # here has a reason to trust, and Noombat's address on this
+      # here has a reason to trust, and noombat's address on this
       # network is private. Both refusals are correct in production and
       # both stop the peer being fetched at all here.
       GTS_HTTP_CLIENT_TLS_INSECURE_SKIP_VERIFY: "true"
@@ -159,7 +159,7 @@ services:
       - caddy-config:/config
     ports:
       - "8443:8443"
-    # Noombat waits for Caddy, because Caddy issues the CA Noombat has to
+    # noombat waits for Caddy, because Caddy issues the CA noombat has to
     # trust. Caddy resolves its upstreams per request, so it starts
     # happily against services that are not up yet and answers 502 until
     # they are.

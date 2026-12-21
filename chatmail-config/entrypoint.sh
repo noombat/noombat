@@ -194,7 +194,7 @@ EXT
 
     rm -f /tmp/chatmail.csr /tmp/chatmail-leaf.ext
     chmod 640 /etc/ssl/private/chatmail.key /etc/ssl/private/chatmail-ca.key
-    # World-readable: Noombat reads it from a shared volume as non-root.
+    # World-readable: noombat reads it from a shared volume as non-root.
     chmod 644 "$CHATMAIL_CA_DIR/ca.crt"
 fi
 

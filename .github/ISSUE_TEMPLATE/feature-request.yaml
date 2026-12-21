@@ -1,13 +1,13 @@
 # yaml-language-server: $schema=https://json.schemastore.org/github-issue-forms.json
 name: Feature Request
-description: Suggest an idea or enhancement for Noombat.
+description: Suggest an idea or enhancement for noombat.
 title: "[Feature]: "
 labels: ["enhancement"]
 body:
   - type: markdown
     attributes:
       value: |
-        Thanks for taking the time to suggest a feature for **Noombat**!
+        Thanks for taking the time to suggest a feature for **noombat**!
   - type: textarea
     id: problem
     attributes:

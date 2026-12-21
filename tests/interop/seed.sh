@@ -4,9 +4,9 @@
 #
 # Seed both sides of the interop stack.
 #
-# `run.sh` drives a Follow and a Create from Noombat's actor to
+# `run.sh` drives a Follow and a Create from noombat's actor to
 # GoToSocial's and then asks GoToSocial what it holds, so both accounts
-# have to exist before it starts. Neither instance creates them: Noombat
+# have to exist before it starts. Neither instance creates them: noombat
 # has no registration route reachable without a session, and GoToSocial
 # runs with `GTS_ACCOUNTS_REGISTRATION_OPEN=false`.
 #
@@ -49,7 +49,7 @@ for f in "$@"; do
     COMPOSE_ARGS+=(-f "$f")
 done
 
-# The port is part of the domain, not a separate variable: Noombat
+# The port is part of the domain, not a separate variable: noombat
 # builds every id it generates from `NOOMBAT_DOMAIN` alone, so an actor
 # id assembled here from a domain plus a port is an id the server would
 # not have written.

@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: 2026 Gabriel Henrique Lopes Gomes Alves Nunes
 //! Domain verification via `rel="me"` bidirectional linking.
 //!
-//! Verifies that an external URL links back to the user's Noombat
+//! Verifies that an external URL links back to the user's noombat
 //! profile using `<a rel="me" href="...">` or `<link rel="me" href="...">`.
 
 use noombat_core::error::{NoombatError, Result};
@@ -325,7 +325,7 @@ mod tests {
     #[test]
     fn finds_rel_me_link() {
         let html = r#"<html><body>
-            <a rel="me" href="https://noombat.social/users/alice">Noombat</a>
+            <a rel="me" href="https://noombat.social/users/alice">noombat</a>
         </body></html>"#;
         assert!(check_rel_me(html, BOTH));
     }
@@ -338,7 +338,7 @@ mod tests {
 
     #[test]
     fn finds_rel_me_href_first() {
-        let html = r#"<a href="https://noombat.social/users/alice" rel="me">Noombat</a>"#;
+        let html = r#"<a href="https://noombat.social/users/alice" rel="me">noombat</a>"#;
         assert!(check_rel_me(html, BOTH));
     }
 
@@ -356,7 +356,7 @@ mod tests {
 
     #[test]
     fn finds_rel_me_single_quotes() {
-        let html = "<a rel='me' href='https://noombat.social/users/alice'>Noombat</a>";
+        let html = "<a rel='me' href='https://noombat.social/users/alice'>noombat</a>";
         assert!(check_rel_me(html, BOTH));
     }
 
@@ -365,7 +365,7 @@ mod tests {
         let html = r#"<a
             rel="me"
             href="https://noombat.social/users/alice"
-        >Noombat</a>"#;
+        >noombat</a>"#;
         assert!(check_rel_me(html, BOTH));
     }
 
@@ -379,7 +379,7 @@ mod tests {
 
     #[test]
     fn finds_rel_me_at_prefix_url() {
-        let html = r#"<a rel="me" href="https://noombat.social/@alice">Noombat</a>"#;
+        let html = r#"<a rel="me" href="https://noombat.social/@alice">noombat</a>"#;
         assert!(check_rel_me(html, BOTH));
     }
 
@@ -387,7 +387,7 @@ mod tests {
     fn at_prefix_url_alone_is_sufficient() {
         // Only the /@alice form is in the href; only that form is
         // in the accepted list. Verification should still succeed.
-        let html = r#"<a rel="me" href="https://noombat.social/@alice">Noombat</a>"#;
+        let html = r#"<a rel="me" href="https://noombat.social/@alice">noombat</a>"#;
         assert!(check_rel_me(html, &["https://noombat.social/@alice"]));
     }
 }

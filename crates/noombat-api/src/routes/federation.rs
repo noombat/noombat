@@ -370,7 +370,7 @@ async fn verify_and_process_inbound(
     // Parsed twice, on purpose.
     //
     // The FEP-8b32 proof is computed over every property the sender
-    // included and `Activity` models only the ones Noombat acts on, so
+    // included and `Activity` models only the ones noombat acts on, so
     // the raw `Value` is needed as well as the typed view. Deriving the
     // typed view from the `Value` would be cheaper, but `Value` keeps the
     // last of a duplicated key while the derived `Deserialize` rejects

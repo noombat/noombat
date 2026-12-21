@@ -1,16 +1,16 @@
-# Verifying a Noombat build
+# Verifying a noombat build
 
-This document describes how to check that the JavaScript a Noombat instance serves you is the JavaScript this project released.
+This document describes how to check that the JavaScript a noombat instance serves you is the JavaScript this project released.
 
 ## Why this matters
 
-Noombat encrypts and decrypts messages in your browser.
+noombat encrypts and decrypts messages in your browser.
 The code that does so is delivered by the instance operator on every page load.
 An operator who wants to read your messages does not need to break any cipher:
 they can serve one modified script, to one user, on one page load, and have it send the plaintext or the private key somewhere else.
 The message is still encrypted in transit and still stored encrypted on the server, and none of that helps.
 
-This is a property of browser-delivered cryptography in general, not of Noombat specifically.
+This is a property of browser-delivered cryptography in general, not of noombat specifically.
 It is why "the source code is public" is not by itself an answer:
 the published source and the served bytes are different artefacts, and only the second one runs.
 
@@ -337,4 +337,4 @@ neither covers targeting, nor the next page load.
 Closing that gap requires the browser itself to enforce the check on every load, which is what the WEBCAT work described in [`SECURITY.md`](../SECURITY.md) aims at.
 
 If you need integrity today rather than detection, use a Delta Chat client with the credentials from `/settings/chat`.
-Delta Chat is reproducibly built and distributed through app stores, so its code does not come from the Noombat operator at all.
+Delta Chat is reproducibly built and distributed through app stores, so its code does not come from the noombat operator at all.

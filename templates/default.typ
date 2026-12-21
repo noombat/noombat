@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // SPDX-FileCopyrightText: 2026 Gabriel Henrique Lopes Gomes Alves Nunes
 
-// Default Noombat CV template.
+// Default noombat CV template.
 //
 // All variables are injected by the CV generation pipeline (cv.rs)
 // before this file is appended.

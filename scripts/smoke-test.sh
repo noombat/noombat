@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # SPDX-FileCopyrightText: 2026 Gabriel Henrique Lopes Gomes Alves Nunes
-# Verify that a running Noombat server responds correctly.
+# Verify that a running noombat server responds correctly.
 #
 # Prerequisites: the server must be running on localhost:8443.
 #
@@ -88,7 +88,7 @@ check_post() {
 }
 
 echo ""
-echo "===== Noombat Smoke Tests ====="
+echo "===== noombat Smoke Tests ====="
 echo ""
 
 echo "..... Health ....."

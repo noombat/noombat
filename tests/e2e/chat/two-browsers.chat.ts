@@ -481,11 +481,11 @@ test("first contact on a published key, with its fingerprint, and a reply", asyn
   await grace.goto("/settings/chat");
   await grace.getByRole("button", { name: "Show password" }).click();
   const reveal = grace.getByRole("button", { name: "Unlock" });
-  await grace.getByPlaceholder("Noombat password").fill(`${gracePassword}-not`);
+  await grace.getByPlaceholder("noombat password").fill(`${gracePassword}-not`);
   await reveal.click();
   await expect(grace.getByRole("alert")).toHaveText(WRONG_PASSWORD, SLOW);
   await grace.route("**/api/v1/me/chatmail_cred", (route) => route.abort());
-  await grace.getByPlaceholder("Noombat password").fill(gracePassword);
+  await grace.getByPlaceholder("noombat password").fill(gracePassword);
   await reveal.click();
   await expect(grace.getByRole("alert")).toHaveText(CREDENTIALS_FAILED, SLOW);
   await grace.unroute("**/api/v1/me/chatmail_cred");

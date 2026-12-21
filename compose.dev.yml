@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # SPDX-FileCopyrightText: 2026 Gabriel Henrique Lopes Gomes Alves Nunes
 
-# Development override for Noombat.
+# Development override for noombat.
 #
 # Usage:
 #   podman compose -f compose.yml -f compose.dev.yml up -d

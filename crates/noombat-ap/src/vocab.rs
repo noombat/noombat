@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // SPDX-FileCopyrightText: 2026 Gabriel Henrique Lopes Gomes Alves Nunes
-//! Noombat-specific ActivityPub vocabulary extension constants.
+//! noombat-specific ActivityPub vocabulary extension constants.
 
 /// Custom object type: a structured job posting.
 pub const JOB_POSTING: &str = "noombat:JobPosting";

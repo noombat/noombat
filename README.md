@@ -1,11 +1,11 @@
-# Noombat
+# noombat
 
 *The Fediverse professional networking platform.*
 
 The project mascot is the [**Numbat**](https://en.wikipedia.org/wiki/Numbat) (*Myrmecobius fasciatus*), a diurnal marsupial and the sole surviving member of its taxonomic family.
 It is also the faunal emblem of Western Australia.
 
-The **Noombat** spelling comes from the Aboriginal Australian **[Noongar](https://en.wikipedia.org/wiki/Noongar)** peoples' pronunciation.
+The **noombat** spelling comes from the Aboriginal Australian **[Noongar](https://en.wikipedia.org/wiki/Noongar)** peoples' pronunciation.
 We acknowledge and credit its linguistic heritage and treat it with care.
 We do not claim Noongar identity.
 
@@ -197,7 +197,7 @@ Environment variables take precedence.
 | `chatmail_admin_url`    | `NOOMBAT_CHATMAIL_ADMIN_URL`    | Admin sidecar REST API URL (internal-only, TLS, e.g. `https://chat.example.com:9100`). |
 | `chatmail_admin_secret` | `NOOMBAT_CHATMAIL_ADMIN_SECRET` | Shared secret for admin sidecar authentication.                                        |
 
-The `CHATMAIL_ALLOWLIST_URL` variable is configured on the Chatmail relay container (not the Noombat application server).
+The `CHATMAIL_ALLOWLIST_URL` variable is configured on the Chatmail relay container (not the noombat application server).
 
 ### TLS trust
 
@@ -351,7 +351,7 @@ pnpm build
 ```sh
 # Start the test environment and seed the accounts it signs in as.
 docker compose -p chat-interop -f tests/chat-interop/compose.yml up -d --build --wait
-# Noombat migrates before it serves: seed once it answers.
+# noombat migrates before it serves: seed once it answers.
 until curl -sf http://localhost:8443/healthz >/dev/null; do sleep 2; done
 tests/chat-interop/seed.sh tests/chat-interop/compose.yml
 
@@ -366,7 +366,7 @@ docker compose -p chat-interop -f tests/chat-interop/compose.yml down -v
 ### Federation interoperability tests
 
 ```sh
-# Start the federation test environment (Noombat + GotoSocial + Caddy).
+# Start the federation test environment (noombat + GotoSocial + Caddy).
 docker compose -f tests/interop/compose.yml up -d --build
 
 # Run the tests.
@@ -405,9 +405,9 @@ caller, so without it every route that acts for an account is unreachable.
 
 ### Chatmail (encrypted messaging)
 
-Every Noombat instance co-deploys its own Chatmail relay (`noombat-chatmail`) with a `noombat-chatmail-admin` sidecar daemon.
+Every noombat instance co-deploys its own Chatmail relay (`noombat-chatmail`) with a `noombat-chatmail-admin` sidecar daemon.
 The Chatmail relay is a standard upstream Chatmail deployment (Postfix + Dovecot + `filtermail` + OpenDKIM) packaged with the admin sidecar in a single container.
-A closed federation policy restricts message exchange to registered Noombat Chatmail domains via Postfix `transport_maps` allowlist.
+A closed federation policy restricts message exchange to registered noombat Chatmail domains via Postfix `transport_maps` allowlist.
 The admin sidecar exposes a private REST API for account lifecycle operations (password rotation, session termination, maildir deletion, access map management) required by the moderation layer.
 
 **Requirements:**
@@ -418,11 +418,11 @@ The admin sidecar exposes a private REST API for account lifecycle operations (p
 
 **Setup:**
 
-1. Configure the `chatmail` service in `compose.yml`. Set `MAIL_DOMAIN` to `chat.{DOMAIN}` and `CHATMAIL_ADMIN_SECRET` to a random secret shared with the Noombat application server.
+1. Configure the `chatmail` service in `compose.yml`. Set `MAIL_DOMAIN` to `chat.{DOMAIN}` and `CHATMAIL_ADMIN_SECRET` to a random secret shared with the noombat application server.
 2. Provision DNS records: A/AAAA for `chat.{DOMAIN}`, MX for `chat.{DOMAIN}` pointing to itself, and a DKIM TXT record under the `chat.{DOMAIN}` zone.
 3. Verify that the hosting provider permits outbound connections on port 25 and that the DNS records resolve correctly.
 4. Register the Chatmail domain in the project allowlist for inter-instance messaging.
-5. Set the following environment variables on the Noombat application server: `NOOMBAT_CHATMAIL_DOMAIN=chat.{DOMAIN}`, `NOOMBAT_CHATMAIL_AVAILABLE=true`, `NOOMBAT_CHATMAIL_ADMIN_URL=https://chat.{DOMAIN}:9100`, and `NOOMBAT_CHATMAIL_ADMIN_SECRET` (matching the value from step 1).
+5. Set the following environment variables on the noombat application server: `NOOMBAT_CHATMAIL_DOMAIN=chat.{DOMAIN}`, `NOOMBAT_CHATMAIL_AVAILABLE=true`, `NOOMBAT_CHATMAIL_ADMIN_URL=https://chat.{DOMAIN}:9100`, and `NOOMBAT_CHATMAIL_ADMIN_SECRET` (matching the value from step 1).
 6. Mount a valid TLS certificate and key at `/etc/ssl/certs/chatmail.pem` and `/etc/ssl/private/chatmail.key` in the chatmail container. If no certificate is mounted, the entrypoint generates a self-signed certificate suitable only for development.
 
 ## Changelog

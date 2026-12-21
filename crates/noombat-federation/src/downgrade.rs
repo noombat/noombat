@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: 2026 Gabriel Henrique Lopes Gomes Alves Nunes
 //! Downgrade serialisation for `noombat:*` vocabulary extensions.
 //!
-//! When delivering activities to non-Noombat instances, custom object
+//! When delivering activities to non-noombat instances, custom object
 //! types (e.g. `noombat:JobPosting`, `noombat:ScholarlyArticle`) must degrade
 //! gracefully to standard ActivityStreams types (`Note`, `Article`) so
 //! that Mastodon, Lemmy, GotoSocial, and other Fediverse software can
@@ -43,8 +43,8 @@ fn escape_html(input: &str) -> String {
 /// the original `noombat:*` type is preserved alongside a standard
 /// `Note` fallback.
 ///
-/// Noombat instances parse the `noombat:*` type and its extension
-/// properties; non-Noombat instances see a valid `Note` with a
+/// noombat instances parse the `noombat:*` type and its extension
+/// properties; non-noombat instances see a valid `Note` with a
 /// human-readable summary in the `content` field.
 pub fn downgrade_job_posting(posting: &Value, actor_ap_id: &str) -> Value {
     let title = posting

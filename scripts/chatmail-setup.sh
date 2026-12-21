@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # SPDX-FileCopyrightText: 2026 Gabriel Henrique Lopes Gomes Alves Nunes
 #
-# Noombat Chatmail setup wizard (CLI).
+# noombat Chatmail setup wizard (CLI).
 #
 # Verifies DNS records and outbound port 25 availability for the
 # Chatmail relay before the instance is deployed.
@@ -54,7 +54,7 @@ fi
 DOMAIN="$1"
 
 echo ""
-echo "Noombat Chatmail Setup Wizard"
+echo "noombat Chatmail Setup Wizard"
 echo "============================="
 echo ""
 echo "Verifying DNS records and network configuration for: ${DOMAIN}"
@@ -226,7 +226,7 @@ if [ "${FAILURES}" -eq 0 ]; then
     echo ""
     echo "Next steps:"
     echo "  1. If you have not yet registered this Chatmail domain in the"
-    echo "     Noombat project allowlist, do so before inter-instance"
+    echo "     noombat project allowlist, do so before inter-instance"
     echo "     messaging will function."
     echo "  2. Start the Compose stack:"
     echo "     NOOMBAT_DOMAIN=<your_domain> docker compose -f compose.yml -f compose.prod.yml up -d"

@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # SPDX-FileCopyrightText: 2026 Gabriel Henrique Lopes Gomes Alves Nunes
 #
-# Build a Noombat container image with the standard build arguments.
+# Build a noombat container image with the standard build arguments.
 #
 # Both verify.yml and release.yml call this, so the invocation exists once.
 #

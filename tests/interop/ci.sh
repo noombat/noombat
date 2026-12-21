@@ -8,7 +8,7 @@
 # Usage: tests/interop/ci.sh run|logs|down [extra compose file...]
 #        The stack is tests/interop/compose.yml plus any extra files, such
 #        as tests/interop/compose.latest.yml. `run` builds nothing: the
-#        Noombat image must already be built or loaded. The workflow maps
+#        noombat image must already be built or loaded. The workflow maps
 #        noombat.localhost and gotosocial.localhost to the runner first.
 
 set -euo pipefail
@@ -26,7 +26,7 @@ case "$cmd" in
     run)
         "${compose[@]}" up -d --wait --no-build
         # `--wait` returns as soon as the containers are up or healthy,
-        # which is not the same as Noombat having run its migrations and
+        # which is not the same as noombat having run its migrations and
         # bound its port behind Caddy. Ask the endpoint the tests will use.
         ready=""
         for _ in $(seq 1 30); do
@@ -37,13 +37,13 @@ case "$cmd" in
             sleep 2
         done
         if [ -z "$ready" ]; then
-            echo "::error::Noombat did not become ready within 60 seconds"
+            echo "::error::noombat did not become ready within 60 seconds"
             "${compose[@]}" logs --no-color
             exit 1
         fi
-        echo "Noombat is ready"
+        echo "noombat is ready"
         # Both accounts, on both instances: run.sh federates between them,
-        # and neither instance creates them (Noombat has no open
+        # and neither instance creates them (noombat has no open
         # registration route, GoToSocial runs with registration closed).
         tests/interop/seed.sh "${files[@]}"
         # --insecure: Caddy issues its own certificate for these names.

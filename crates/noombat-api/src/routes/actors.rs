@@ -359,7 +359,7 @@ struct LocalPost<'a> {
 /// Split out of the handler to give the signing step a seam. The proof on
 /// the inner object is the only proof a receiving instance can record,
 /// because the envelope is transport and is not stored; if this quietly
-/// stopped attaching one, every Noombat-to-Noombat post would silently
+/// stopped attaching one, every noombat-to-noombat post would silently
 /// federate as unproven and nothing else in the suite would notice. That
 /// is the shape of failure this codebase has already had once, when the
 /// sanitiser existed, was tested, and was not called.

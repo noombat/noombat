@@ -24,7 +24,7 @@
     {% if let Some(token) = csrf.value() %}
     <meta name="csrf-token" content="{{ token }}">
     {% endif %}
-    <title>{% block title %}Noombat{% endblock %}</title>
+    <title>{% block title %}noombat{% endblock %}</title>
     {% block head %}{% endblock %}
     <link rel="stylesheet" href="{{ crate::assets::url("main") }}">
     {% for href in crate::assets::stylesheets("htmx") %}

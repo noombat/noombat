@@ -16,8 +16,8 @@
 # is broken", which are different problems with different owners.
 #
 # A failure is expected to be actionable rather than urgent: read the
-# logs, decide whether Noombat or GoToSocial changed, and either fix
-# Noombat or bump the pin in tests/interop/compose.yml.
+# logs, decide whether noombat or GoToSocial changed, and either fix
+# noombat or bump the pin in tests/interop/compose.yml.
 
 name: Interop (GoToSocial latest)
 
@@ -53,7 +53,7 @@ jobs:
           docker image inspect docker.io/superseriousbusiness/gotosocial:latest \
             --format 'GoToSocial digest: {{index .RepoDigests 0}}'
 
-      - name: Build the Noombat image
+      - name: Build the noombat image
         working-directory: tests/interop
         run: |
           # bake resolves a compose file's `context` and `dockerfile`

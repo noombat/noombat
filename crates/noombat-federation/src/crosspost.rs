@@ -3,7 +3,7 @@
 //! Cross-post aggregation and de-duplication.
 //!
 //! When the same content (job posting, article, or post) is shared
-//! across multiple Noombat instances or federated communities,
+//! across multiple noombat instances or federated communities,
 //! duplicate entries may clutter feeds and fragment discussion.
 //!
 //! Each post carries a `canonical_uri` column (nullable). When the
@@ -55,13 +55,13 @@ pub async fn find_by_url_heuristic(pool: &PgPool, url: &str) -> Result<Option<Uu
 ///
 /// Checks the following locations, in priority order:
 ///
-/// 1. `noombat:canonicalUri`: the Noombat extension property.
+/// 1. `noombat:canonicalUri`: the noombat extension property.
 /// 2. `url`: the standard ActivityStreams URL property. Used as
 ///    a heuristic when no explicit canonical URI is present.
 ///
 /// Returns `None` if neither property exists.
 pub fn extract_canonical_uri(object: &serde_json::Value) -> Option<String> {
-    // Prefer the explicit Noombat extension property.
+    // Prefer the explicit noombat extension property.
     if let Some(uri) = object.get(vocab::CANONICAL_URI).and_then(|v| v.as_str()) {
         return Some(uri.to_owned());
     }

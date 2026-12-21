@@ -4,8 +4,8 @@
 //!
 //! Flow:
 //! 1. The user clicks "Sign in with ORCID."
-//! 2. Noombat sends the browser on to ORCID's `/oauth/authorize`.
-//! 3. On callback, Noombat exchanges the code for an access token and
+//! 2. noombat sends the browser on to ORCID's `/oauth/authorize`.
+//! 3. On callback, noombat exchanges the code for an access token and
 //!    the authenticated ORCID iD.
 //! 4. The ORCID iD is stored in the `orcid` column; if no local
 //!    account exists, one is created.
@@ -246,7 +246,7 @@ pub async fn handle_callback(
 
 // ..... Helpers .....
 
-/// Derive a Noombat-compatible username from an ORCID iD or name.
+/// Derive a noombat-compatible username from an ORCID iD or name.
 fn derive_username_from_orcid(orcid: &str, name: Option<&str>) -> String {
     if let Some(name) = name {
         let sanitised: String = name

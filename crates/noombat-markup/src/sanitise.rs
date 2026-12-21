@@ -221,7 +221,7 @@ static SANITISER_STRICT: LazyLock<Builder<'static>> = LazyLock::new(|| {
     builder
 });
 
-/// Clean an HTML string using the Noombat sanitisation profile.
+/// Clean an HTML string using the noombat sanitisation profile.
 ///
 /// Allows `style` on `<span>` because the only source of styled spans in
 /// normal operation is the trusted maths renderer. Where raw user-authored
@@ -418,7 +418,7 @@ mod tests {
     /// SVG animation tags (`animate`, `set`, `animateTransform`,
     /// `animateMotion`), enabling XSS via `javascript:` URLs.
     ///
-    /// The advisory does not affect Noombat because none of these
+    /// The advisory does not affect noombat because none of these
     /// tags are in the allowlist. This test ensures they are never
     /// added while the advisory remains unpatched. Remove this test
     /// (and the corresponding `ignore` entry in `deny.toml`) when

@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # SPDX-FileCopyrightText: 2026 Gabriel Henrique Lopes Gomes Alves Nunes
 
-# Interoperability test runner for Noombat.
+# Interoperability test runner for noombat.
 #
 # Usage:
 #   tests/interop/run.sh <noombat_url> <gotosocial_url>
@@ -20,7 +20,7 @@
 #
 # ..... WHAT THIS ASSERTS, AND WHERE .....
 #
-# The first section reads Noombat's own endpoints. Those checks are
+# The first section reads noombat's own endpoints. Those checks are
 # about shape: WebFinger, NodeInfo, the actor document, the outbox. Any
 # implementation could be substituted for the peer without changing a
 # single one of their outcomes, so on their own they say nothing about
@@ -30,24 +30,24 @@
 # what it holds. It is the only part that can fail for a reason internal
 # to federation:
 #
-#   Follow   Noombat signs a POST to GoToSocial's inbox. GoToSocial
+#   Follow   noombat signs a POST to GoToSocial's inbox. GoToSocial
 #            verifies the signature, which makes it resolve `alice`
 #            through WebFinger, fetch the actor document, and check the
 #            signature against the key in it. It then sends an Accept
-#            back, which Noombat verifies the same way in reverse.
+#            back, which noombat verifies the same way in reverse.
 #   Follow   The same exchange in the other direction, driven through
 #            GoToSocial's own API. It is what makes the Create below
-#            leave Noombat at all: delivery targets are the *followers*
+#            leave noombat at all: delivery targets are the *followers*
 #            of the posting actor, and a home timeline holds statuses
 #            from the accounts its owner follows, so both ends of the
 #            timeline assertion need `bob` to follow `alice` rather
 #            than the reverse.
-#   Create   Noombat signs a delivery of a Note to the follower's inbox.
+#   Create   noombat signs a delivery of a Note to the follower's inbox.
 #            GoToSocial verifies it, stores the status, and puts it in
 #            the follower's home timeline.
 #
 # So the cross-instance assertions are made against GoToSocial's API as
-# the followed account, plus two against Noombat's own collections:
+# the followed account, plus two against noombat's own collections:
 # `following` lists accepted follows only and is therefore the evidence
 # that the Accept arrived and verified, and `followers` is the same
 # evidence for the inbound Follow. Both are read with the session token,
@@ -60,7 +60,7 @@
 #   CI                    when set, a skip is a failure and an
 #                         unreachable peer is fatal
 #
-# Noombat's authenticated routes act for whoever the session says they
+# noombat's authenticated routes act for whoever the session says they
 # are, so this suite signs in as the seeded actor and carries the access
 # token it gets back. There is no instance-wide bearer to borrow.
 #
@@ -102,11 +102,11 @@ CURL_OPTS="${CURL_OPTS:-}"
     exit 1
 }
 
-# Filled in by the sign-in step, once Noombat is known to be up.
+# Filled in by the sign-in step, once noombat is known to be up.
 SESSION_TOKEN=""
 
 # Seconds to wait for an activity to cross. Delivery is queued on
-# Noombat's side and processed asynchronously on GoToSocial's, so every
+# noombat's side and processed asynchronously on GoToSocial's, so every
 # cross-instance assertion is a poll rather than a read.
 CROSS_TIMEOUT="${INTEROP_CROSS_TIMEOUT:-60}"
 
@@ -169,19 +169,19 @@ wait_for() {
 
 echo ""
 echo "=============================="
-echo "  Noombat Interoperability Tests"
+echo "  noombat Interoperability Tests"
 echo "=============================="
 echo ""
 
-if ! wait_for "Noombat" "$NOOMBAT/healthz"; then
-    echo "::error::Noombat did not become ready; no test can run"
+if ! wait_for "noombat" "$NOOMBAT/healthz"; then
+    echo "::error::noombat did not become ready; no test can run"
     exit 1
 fi
 
 # An unreachable peer is a missing suite, not a passing one. It is
-# recorded as a skip and the run continues, so that the Noombat half is
+# recorded as a skip and the run continues, so that the noombat half is
 # still reported; the skip is what fails the run under CI. Locally the
-# same skip is tolerated, so somebody working on the Noombat half is not
+# same skip is tolerated, so somebody working on the noombat half is not
 # blocked by a failed image pull.
 GTS_AVAILABLE=true
 if ! wait_for "GoToSocial" "$GOTOSOCIAL/readyz"; then
@@ -192,7 +192,7 @@ if ! wait_for "GoToSocial" "$GOTOSOCIAL/readyz"; then
 fi
 
 echo ""
-echo "--- Noombat S2S protocol (Noombat's own endpoints) ---"
+echo "--- noombat S2S protocol (noombat's own endpoints) ---"
 echo ""
 
 # The authority, port included: `state.domain` is what WebFinger
@@ -292,13 +292,13 @@ else
     fail "Shared inbox returned $STATUS for an unsigned delivery (expected 400 or 401)"
 fi
 
-# 8. Sign in to Noombat as the seeded actor.
+# 8. Sign in to noombat as the seeded actor.
 #
-#    Asserted here, among the Noombat checks, rather than beside the
+#    Asserted here, among the noombat checks, rather than beside the
 #    first request that needs it: a refusal is a fault in this instance
 #    or in the fixture, and reporting it from the middle of the
 #    federation section would read like a peer problem.
-echo "Noombat sign-in:"
+echo "noombat sign-in:"
 SESSION_TOKEN=$(jstr "$(curl $CURL_OPTS -s -X POST \
     -H 'Content-Type: application/json' \
     -d "{\"username\":\"${NOOMBAT_ACTOR}\",\"auth_key\":\"${FIXTURE_AUTH_KEY}\"}" \
@@ -385,7 +385,7 @@ else
 
     if [ -z "$GTS_ACCOUNT_ID" ]; then
         skip "Follow round trip: no GoToSocial session"
-        skip "Accept recorded by Noombat: no GoToSocial session"
+        skip "Accept recorded by noombat: no GoToSocial session"
         skip "Reverse Follow round trip: no GoToSocial session"
         skip "Create { Note } round trip: no GoToSocial session"
     else
@@ -409,20 +409,20 @@ else
         GTS_ACTOR_AP_ID="$GOTOSOCIAL/users/$GTS_ACTOR"
         NOOMBAT_ACTOR_AP_ID="$NOOMBAT/users/$NOOMBAT_ACTOR"
         # GoToSocial records a remote account's `url`, not its AP id,
-        # and Noombat's actor document carries `/@alice` there.
+        # and noombat's actor document carries `/@alice` there.
         NOOMBAT_ACTOR_URL="$NOOMBAT/@$NOOMBAT_ACTOR"
 
-        # 12. Follow, from Noombat to GoToSocial.
-        echo "Follow (Noombat -> GoToSocial):"
+        # 12. Follow, from noombat to GoToSocial.
+        echo "Follow (noombat -> GoToSocial):"
         STATUS=$(curl $CURL_OPTS -s -o /dev/null -w "%{http_code}" \
             -X POST -H "Authorization: Bearer $SESSION_TOKEN" \
             -H 'Content-Type: application/json' \
             -d "{\"target_ap_id\":\"$GTS_ACTOR_AP_ID\"}" \
             "$NOOMBAT/users/$NOOMBAT_ACTOR/following" 2>/dev/null)
         if [ "$STATUS" = "202" ]; then
-            pass "Noombat accepted the Follow for delivery (HTTP 202)"
+            pass "noombat accepted the Follow for delivery (HTTP 202)"
         else
-            fail "Noombat refused to enqueue the Follow (HTTP $STATUS)"
+            fail "noombat refused to enqueue the Follow (HTTP $STATUS)"
         fi
 
         # Asserted in GoToSocial's own state. Reaching this line means
@@ -441,9 +441,9 @@ else
         fi
 
         # The reverse direction: `following` lists accepted follows
-        # only, so this is Noombat having received GoToSocial's Accept
+        # only, so this is noombat having received GoToSocial's Accept
         # and verified its signature.
-        echo "Accept (GoToSocial -> Noombat):"
+        echo "Accept (GoToSocial -> noombat):"
         # Read as the owner. The follower and following collections are
         # private by default, so an anonymous fetch is answered 404 and
         # this would report a federation failure for a privacy setting.
@@ -453,14 +453,14 @@ else
                 2>/dev/null | grep -qF "$GTS_ACTOR_AP_ID"
         }
         if poll "$CROSS_TIMEOUT" noombat_follows_bob; then
-            pass "Noombat's following collection lists ${GTS_ACTOR} (Accept verified)"
+            pass "noombat's following collection lists ${GTS_ACTOR} (Accept verified)"
         else
-            fail "Noombat never accepted the follow; no verified Accept arrived"
+            fail "noombat never accepted the follow; no verified Accept arrived"
         fi
 
-        # 13. Follow, from GoToSocial to Noombat.
+        # 13. Follow, from GoToSocial to noombat.
         #
-        # Required by the Create below, twice over. Noombat picks its
+        # Required by the Create below, twice over. noombat picks its
         # delivery targets with `get_follower_inboxes`, which selects
         # `follows.following_id = alice`, so the follow made above
         # (alice -> bob) enqueues nothing and the activity never leaves
@@ -473,7 +473,7 @@ else
         # verify the Follow above, so the id is a lookup rather than a
         # second discovery, and a WebFinger hiccup cannot be reported
         # here as a delivery failure.
-        echo "Follow (GoToSocial -> Noombat):"
+        echo "Follow (GoToSocial -> noombat):"
         GTS_SEARCH=$(curl $CURL_OPTS -s --get \
             -H "Authorization: Bearer $GTS_TOKEN" \
             --data-urlencode "q=${NOOMBAT_ACTOR_AP_ID}" \
@@ -500,8 +500,8 @@ else
             fail "GoToSocial refused to enqueue the Follow (HTTP $STATUS)"
         fi
 
-        # Asserted in Noombat's own state. `followers` lists accepted
-        # follows only, so an entry there is Noombat having verified an
+        # Asserted in noombat's own state. `followers` lists accepted
+        # follows only, so an entry there is noombat having verified an
         # inbound signed Follow against a key it fetched from
         # GoToSocial, and having auto-accepted it.
         # As the owner, for the reason given at the following poll above.
@@ -511,9 +511,9 @@ else
                 2>/dev/null | grep -qF "$GTS_ACTOR_AP_ID"
         }
         if poll "$CROSS_TIMEOUT" noombat_has_follower; then
-            pass "Noombat's followers collection lists ${GTS_ACTOR}"
+            pass "noombat's followers collection lists ${GTS_ACTOR}"
         else
-            fail "Noombat never recorded a follow from ${GTS_ACTOR_AP_ID}"
+            fail "noombat never recorded a follow from ${GTS_ACTOR_AP_ID}"
         fi
 
         # And the Accept in the other direction. GoToSocial only moves a
@@ -521,7 +521,7 @@ else
         # signature verified, and only an accepted follow puts anything
         # in a home timeline, so this is what makes the assertion below
         # diagnosable rather than a bare timeout.
-        echo "Accept (Noombat -> GoToSocial):"
+        echo "Accept (noombat -> GoToSocial):"
         gts_follows_noombat() {
             curl $CURL_OPTS -s -H "Authorization: Bearer $GTS_TOKEN" \
                 "$GOTOSOCIAL/api/v1/accounts/$GTS_ACCOUNT_ID/following?limit=80" \
@@ -534,7 +534,7 @@ else
         fi
 
         # 14. Create { Note }, delivered to the follower's inbox.
-        echo "Create { Note } (Noombat -> GoToSocial):"
+        echo "Create { Note } (noombat -> GoToSocial):"
         MARKER="interop-note-$(date +%s)-$$"
         CREATE=$(curl $CURL_OPTS -s -X POST \
             -H "Authorization: Bearer $SESSION_TOKEN" \
@@ -546,14 +546,14 @@ else
         POST_URI=$(echo "$CREATE" | grep -o '"id":"[^"]*/posts/[^"/]*"' \
             | head -1 | cut -d'"' -f4)
         if [ -n "$POST_URI" ]; then
-            pass "Noombat published a Note ($POST_URI)"
+            pass "noombat published a Note ($POST_URI)"
         else
-            fail "Noombat did not return a Note id: $(echo "$CREATE" | head -c 200)"
+            fail "noombat did not return a Note id: $(echo "$CREATE" | head -c 200)"
         fi
 
         # Asserted in GoToSocial's own state, and the strongest single
         # check here: the status is in the follower's timeline only if
-        # GoToSocial verified the HTTP Signature on a POST Noombat made,
+        # GoToSocial verified the HTTP Signature on a POST noombat made,
         # parsed the activity and stored the object.
         gts_timeline_has_post() {
             [ -n "$POST_URI" ] || return 1
@@ -569,15 +569,15 @@ else
 
         # 15. Create { Note }, the other direction.
         #
-        # Everything above exercises Noombat's *outbound* path or its
+        # Everything above exercises noombat's *outbound* path or its
         # handling of Follow and Accept. Without this, nothing GoToSocial
-        # authored reaches Noombat's ingestion at all, and that path has
+        # authored reaches noombat's ingestion at all, and that path has
         # proven to hide several defects at once. This is the only
         # assertion in the suite that drives it.
         #
         # It works because ${NOOMBAT_ACTOR} follows ${GTS_ACTOR} above, so
         # a public status by ${GTS_ACTOR} is delivered here unprompted.
-        echo "Create { Note } (GoToSocial -> Noombat):"
+        echo "Create { Note } (GoToSocial -> noombat):"
         INBOUND_MARKER="interop-inbound-$(date +%s)-$$"
         GTS_STATUS=$(curl $CURL_OPTS -s -X POST \
             -H "Authorization: Bearer $GTS_TOKEN" \
@@ -592,7 +592,7 @@ else
         fi
 
         # Asserted through the feed ${NOOMBAT_ACTOR} would actually be
-        # served. Reaching it means Noombat verified the HTTP Signature on
+        # served. Reaching it means noombat verified the HTTP Signature on
         # a delivery GoToSocial made, resolved the signer from a keyId
         # that is a URL rather than a fragment, accepted addressing sent
         # as a single string, stored the post and rendered it.
@@ -602,7 +602,7 @@ else
                 2>/dev/null | grep -qF "$INBOUND_MARKER"
         }
         if poll "$CROSS_TIMEOUT" noombat_feed_has_inbound; then
-            pass "Noombat holds ${GTS_ACTOR}'s Note in ${NOOMBAT_ACTOR}'s feed"
+            pass "noombat holds ${GTS_ACTOR}'s Note in ${NOOMBAT_ACTOR}'s feed"
         else
             fail "${GTS_ACTOR}'s Note never reached ${NOOMBAT_ACTOR}'s feed"
         fi

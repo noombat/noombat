@@ -12,7 +12,7 @@
 # See https://reuse.software/ for the full specification.
 
 version = 1
-SPDX-PackageName = "Noombat"
+SPDX-PackageName = "noombat"
 SPDX-PackageDownloadLocation = "https://github.com/noombat/noombat"
 
 [[annotations]]

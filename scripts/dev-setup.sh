@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # SPDX-FileCopyrightText: 2026 Gabriel Henrique Lopes Gomes Alves Nunes
-# Initialise the Noombat development environment.
+# Initialise the noombat development environment.
 #
 # Prerequisites:
 #   - Rust >= 1.96.0

@@ -4,7 +4,7 @@
 /**
  * Session header construction for authenticated API requests.
  *
- * Noombat accepts two session carriers: an `Authorization: Bearer`
+ * noombat accepts two session carriers: an `Authorization: Bearer`
  * header and the `__Host-noombat_session` cookie. The server reads the
  * header first and falls back to the cookie when it names no token, as an
  * empty `Bearer ` does once `fetch` trims it, and a write the cookie

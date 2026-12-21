@@ -4,7 +4,7 @@
 # reason it is safe to stop looking there. That is what this file is for:
 # in default setup the same narrowing is a checkbox nobody can review.
 
-name: Noombat CodeQL configuration
+name: noombat CodeQL configuration
 
 # `security-extended`, not the default suite. The default one omits the
 # path-injection and log-injection queries, and both cover sinks that

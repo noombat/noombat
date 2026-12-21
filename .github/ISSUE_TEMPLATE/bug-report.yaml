@@ -1,13 +1,13 @@
 # yaml-language-server: $schema=https://json.schemastore.org/github-issue-forms.json
 name: Bug Report
-description: Report a bug or issue with Noombat.
+description: Report a bug or issue with noombat.
 title: "[Bug]: "
 labels: ["bug"]
 body:
   - type: markdown
     attributes:
       value: |
-        Thank you for reporting an issue with **Noombat**! Please provide as much detail as possible so we can reproduce it.
+        Thank you for reporting an issue with **noombat**! Please provide as much detail as possible so we can reproduce it.
   - type: textarea
     id: description
     attributes:
@@ -44,7 +44,7 @@ body:
     id: postgres-version
     attributes:
       label: PostgreSQL Version
-      description: Since Noombat uses SQLx with Postgres, please provide your Postgres version.
+      description: Since noombat uses SQLx with Postgres, please provide your Postgres version.
       placeholder: e.g., 16.2
   - type: textarea
     id: logs

@@ -4,13 +4,13 @@
 //!
 //! Flow:
 //! 1. User enters their Mastodon handle (e.g. `@alice@mastodon.social`).
-//! 2. Noombat performs WebFinger: discovers the instance domain.
-//! 3. Noombat registers (or reuses a cached) OAuth 2.0 client on that
+//! 2. noombat performs WebFinger: discovers the instance domain.
+//! 3. noombat registers (or reuses a cached) OAuth 2.0 client on that
 //!    instance via `POST /api/v1/apps`.
 //! 4. The user is redirected to their Mastodon instance to authorise.
-//! 5. On callback, Noombat exchanges the code for an access token,
+//! 5. On callback, noombat exchanges the code for an access token,
 //!    fetches the user's Mastodon profile, and creates or links a
-//!    local Noombat account.
+//!    local noombat account.
 
 use noombat_core::envelope;
 use noombat_core::error::{NoombatError, Result};
@@ -151,7 +151,7 @@ async fn discover_instance(domain: &str) -> Result<String> {
 /// checked, so it follows neither.
 fn pinned_client(domain: &str, addr: std::net::SocketAddr) -> Result<reqwest::Client> {
     reqwest::Client::builder()
-        .user_agent(format!("Noombat/{}", env!("CARGO_PKG_VERSION")))
+        .user_agent(format!("noombat/{}", env!("CARGO_PKG_VERSION")))
         .timeout(std::time::Duration::from_secs(30))
         .resolve(domain, addr)
         .redirect(reqwest::redirect::Policy::none())
@@ -193,7 +193,7 @@ async fn get_or_register_client(
     let resp = http_client
         .post(format!("{instance_base}/api/v1/apps"))
         .form(&[
-            ("client_name", "Noombat"),
+            ("client_name", "noombat"),
             ("redirect_uris", redirect_uri.as_str()),
             ("scopes", "read:accounts"),
             ("website", &format!("https://{our_domain}")),
@@ -295,7 +295,7 @@ pub async fn build_authorise_url(
 /// Handle the OAuth callback from a Mastodon instance.
 ///
 /// Exchanges the authorisation code for an access token, fetches the
-/// user's Mastodon profile, and creates or links a local Noombat
+/// user's Mastodon profile, and creates or links a local noombat
 /// account.
 ///
 /// `browser_actor` is the account whose session the finishing browser
@@ -385,7 +385,7 @@ pub async fn handle_callback(
         .map_err(|e| NoombatError::Federation(format!("malformed profile response: {e}")))?;
 
     // Derive a local username from the Mastodon account. Replace
-    // characters not valid in Noombat usernames.
+    // characters not valid in noombat usernames.
     let remote_acct = format!("{}@{}", account.acct, instance_domain);
 
     // Check whether a local actor already exists for this Mastodon
@@ -461,7 +461,7 @@ pub async fn handle_callback(
 
 // ..... Helpers .....
 
-/// Derive a Noombat-compatible username from a Mastodon account.
+/// Derive a noombat-compatible username from a Mastodon account.
 fn derive_username(acct: &str, instance_domain: &str) -> String {
     // Take the local part and sanitise: lowercase, ASCII letters,
     // digits, and underscores only.

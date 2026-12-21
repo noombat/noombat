@@ -11,7 +11,7 @@ A useful report states what an attacker gains, the position they must already oc
 
 ## What the encrypted chat does and does not protect
 
-Noombat's chat is end-to-end encrypted using OpenPGP with Autocrypt Level 1 key exchange.
+noombat's chat is end-to-end encrypted using OpenPGP with Autocrypt Level 1 key exchange.
 Message bodies are encrypted in the browser, and the private key is held in a credential blob encrypted under a key derived from the account password, which is never transmitted.
 The server stores ciphertext it cannot read.
 
@@ -28,7 +28,7 @@ The distinction matters more than the cipher choice:
   One altered script, delivered to one user, on one page load, can exfiltrate the decrypted plaintext or the private key.
   It leaves no trace in the transport, in the database, or in this repository, because the published source and the served bytes are different artefacts and only the second one runs.
 
-This is a property of browser-delivered cryptography in general, not of Noombat's implementation.
+This is a property of browser-delivered cryptography in general, not of noombat's implementation.
 No amount of care inside the application removes it, because the application is the thing being substituted.
 Any project claiming otherwise about a plain web client is overstating its guarantees.
 
@@ -70,10 +70,10 @@ A browser standard covering the same ground, WAICT, is under discussion.
 **3. A client the operator did not deliver.**
 The strongest option in this list, and the one that needs the operator to have finished a deployment step.
 Delta Chat validates the relay's certificate chain and refuses to connect to a relay presenting one it cannot verify, which is a relay whose operator has not yet obtained a publicly trusted certificate for `chat.`.
-Noombat's Chatmail account is a standard IMAP/SMTP account with a standard OpenPGP key.
+noombat's Chatmail account is a standard IMAP/SMTP account with a standard OpenPGP key.
 The chat credentials page at `/settings/chat` offers those credentials and a `DCACCOUNT` QR code that configures [Delta Chat](https://delta.chat) against the same account.
 
-Delta Chat is reproducibly built and distributed through app stores, so its code does not come from the Noombat operator at all.
+Delta Chat is reproducibly built and distributed through app stores, so its code does not come from the noombat operator at all.
 Reading the same conversations through it removes the operator from the code-supply path entirely.
 **If you have a threat model in which the instance operator is an adversary, use Delta Chat and treat the web client as a convenience.**
 

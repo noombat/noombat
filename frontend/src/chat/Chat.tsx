@@ -4,7 +4,7 @@
 /**
  * SolidJS chat island component.
  *
- * Manages the WebSocket connection to the Noombat chat relay,
+ * Manages the WebSocket connection to the noombat chat relay,
  * renders a contact list and conversation view, and delegates
  * cryptographic operations (encryption, decryption, Autocrypt state)
  * to OpenPGP.js and the TypeScript Autocrypt state machine.
@@ -96,7 +96,7 @@ interface ServerMsg extends FeedFrame {
 export interface ChatProps {
   wsUrl: string;
   chatmailAddr: string;
-  /** The Noombat username (used as the PBKDF2 salt component for
+  /** The noombat username (used as the PBKDF2 salt component for
    *  blob encryption key derivation). This may differ from the
    *  Chatmail address local part. */
   username: string;

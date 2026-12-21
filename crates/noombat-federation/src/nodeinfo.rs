@@ -48,7 +48,7 @@ pub struct NodeInfoParams {
     pub features: NodeInfoFeatures,
 }
 
-/// Noombat-specific feature flags included in the NodeInfo metadata.
+/// noombat-specific feature flags included in the NodeInfo metadata.
 ///
 /// Each field defaults to `false`; the server binary populates them
 /// from configuration at startup.
@@ -87,7 +87,7 @@ pub struct NodeInfoFeatures {
 /// - `FEP-fb2a`: actor metadata as `attachment` PropertyValue entries.
 const AP_EXTENSIONS: &[&str] = &["FEP-8b32", "FEP-c180", "FEP-fb2a"];
 
-/// Build the full NodeInfo 2.1 document with Noombat-specific metadata.
+/// Build the full NodeInfo 2.1 document with noombat-specific metadata.
 pub fn build(params: &NodeInfoParams) -> Value {
     let mut metadata = json!({
         "noombat:supportedVocabulary": [

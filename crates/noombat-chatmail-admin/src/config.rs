@@ -11,7 +11,7 @@ pub struct Config {
     pub listen_host: String,
     /// Listen port (default `9100`).
     pub listen_port: u16,
-    /// Shared secret for authenticating requests from the Noombat
+    /// Shared secret for authenticating requests from the noombat
     /// application server (`Authorization: Bearer <secret>`).
     pub admin_secret: String,
     /// Path to the vmail home directory (default `/home/vmail`).
@@ -44,7 +44,7 @@ pub struct Config {
     /// `transport_maps` closes the outbound direction; this closes the
     /// inbound one. Both are generated from the same allowlist.
     pub sender_domains_path: String,
-    /// PEM chain served to the Noombat application server
+    /// PEM chain served to the noombat application server
     /// (default `/etc/ssl/certs/chatmail.pem`).
     ///
     /// The relay's own certificate, not a second one. It is already

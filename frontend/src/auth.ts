@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: 2026 Gabriel Henrique Lopes Gomes Alves Nunes
 
 /**
- * Client-side split key derivation for Noombat authentication, and the
+ * Client-side split key derivation for noombat authentication, and the
  * forms that send a password-derived key.
  *
  * Derives a master key from the user's password via PBKDF2-SHA256

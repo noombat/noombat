@@ -6,7 +6,7 @@
 //! and Markdown to Typst converter.
 //!
 //! This crate is the single source of truth for all user-authored rich
-//! text in Noombat. Every Markdown field is processed through [`render`]
+//! text in noombat. Every Markdown field is processed through [`render`]
 //! (or [`render_with_options`] for Article content that permits raw HTML).
 
 pub mod doi;
@@ -200,7 +200,7 @@ fn transform_event<'a>(
                     }
                     // Render the DOI as a rich link with a data-doi attribute
                     // for optional client-side metadata enrichment. Degrades
-                    // to a standard hyperlink on non-Noombat Fediverse clients.
+                    // to a standard hyperlink on non-noombat Fediverse clients.
                     let link_html = format!(
                         "<a href=\"https://doi.org/{}\" class=\"doi-link\" data-doi=\"{}\">{}</a>",
                         escape_html(&doi_ref.doi),

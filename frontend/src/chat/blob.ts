@@ -5,7 +5,7 @@
  * Credential blob encryption and decryption.
  *
  * The blob contains the Chatmail password and the OpenPGP key pair. It is
- * encrypted with an AES-256-GCM key derived from the user's Noombat
+ * encrypted with an AES-256-GCM key derived from the user's noombat
  * password via the split key derivation chain:
  * PBKDF2 to HKDF-Expand("noombat-chat-crypto"). The peer state and the
  * history key are sealed under the same key in columns of their own
