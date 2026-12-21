@@ -283,7 +283,7 @@ async fn send_challenge(
     );
 
     mailer
-        .send(&challenge.email, "Confirm your email address", &body)
+        .send(&challenge.email, "Confirm your e-mail address", &body)
         .await?;
 
     Ok(())
@@ -1526,7 +1526,7 @@ async fn set_password(
         // the password was first set.
         if !noombat_identity::email::has_verified_email(&state.pool, actor_id).await? {
             return Err(ApiError(NoombatError::BadRequest(
-                "verify an email address before setting a password".into(),
+                "verify an e-mail address before setting a password".into(),
             )));
         }
     }

@@ -65,9 +65,9 @@ After cleaning, run `build.sh` to rebuild from scratch.
 
 ## `test.sh`
 
-Runs the checks CI runs that can run without a server: formatting, lints and unit tests for the Rust workspace, the repository's own gates (image pins, compose, templates, contrast, migrations, workflows, CodeQL configuration), the frontend's type-checking, linting, formatting and unit tests, and the end-to-end project's type-checking and linting.
-Gates that need docker, a built image, the cargo-deny release CI pins, shellcheck, a signed-in `gh` or `reuse` run only when those are present, and say so when skipped.
-CI also runs the browser and interop suites, the image builds, the Typst CV tests that need its binary, the safe-Rust check, the MSRV and reproducible builds, CodeQL and the database-backed tests, which this does not.
+Runs the checks CI runs that can run without a server: formatting, lints, and unit tests for the Rust workspace, the repository's own gates (image pins, compose, templates, contrast, migrations, workflows, CodeQL configuration), the frontend's type-checking, linting, formatting, and unit tests, and the end-to-end project's type-checking and linting.
+Gates that need docker, a built image, the cargo-deny release CI pins, shellcheck, a signed-in `gh`, or `reuse` run only when those are present, and say so when skipped.
+CI also runs the browser and interop suites, the image builds, the Typst CV tests that need its binary, the safe-Rust check, the MSRV and reproducible builds, CodeQL, and the database-backed tests, which this does not.
 
 ```sh
 ./scripts/test.sh          # all checks
@@ -140,13 +140,13 @@ Asserts that container images named in workflows are pinned by digest, that they
 ./scripts/check-image-pins.sh
 ```
 
-Exit `0` means pinned and in agreement, `1` means a disagreement, an unpinned image, or a Playwright, Caddy or Node mismatch, and `2` means a parser matched nothing and the run proves nothing.
+Exit `0` means pinned and in agreement, `1` means a disagreement, an unpinned image, or a Playwright, Caddy, or Node mismatch, and `2` means a parser matched nothing and the run proves nothing.
 
 This exists because a workflow `services:` or `container:` image is the one image reference no updater reaches.
 Dependabot's docker ecosystem reads Dockerfiles, docker-compose reads compose files, and github-actions reads `uses:`.
 On 2026-08-17 PR #48 raised Meilisearch in `compose.yml` and could not touch the copy in `ci.yml`; merging it as proposed would have left CI asserting against one Meilisearch while deployments ran another, and both would have started and passed.
 
-The durable half of the fix was to stop naming those images twice: `ci.yml`'s integration job now starts `db`, `redis` and `meilisearch` from `compose.yml` plus `compose.dev.yml` rather than repeating them in a `services:` block.
+The durable half of the fix was to stop naming those images twice: `ci.yml`'s integration job now starts `db`, `redis`, and `meilisearch` from `compose.yml` plus `compose.dev.yml` rather than repeating them in a `services:` block.
 This check covers what could not move, and pins what stayed.
 
 One image may be unpinned, with its reason printed on every run: GoToSocial floats in `tests/interop/compose.latest.yml`, which `ci-interop-latest.yml` runs on a schedule, and is pinned by digest in `tests/interop/compose.yml`.
@@ -250,8 +250,8 @@ Exit `0` means balanced, `1` means a violation, and `2` means the directory was 
 Askama compiles templates and validates only its own `{% %}` and `{# #}` syntax; HTML is passed through untouched.
 A comment left open therefore builds green, renders without a warning, and is visible only in a browser.
 Its blast radius is not the file it is in: the comment runs to the next `-->` in the *rendered* page, which is normally in the layout the template extends.
-Commit `01a4e5b` deleted a stylesheet `<link>` from `article.html` and left the opening `<!--` of its comment behind, which swallowed some 1200 characters of `base.html`, i.e. the `main.css` link, the htmx script, `</head>`, the `<body>` tag and the accessibility skip link.
-Every article page rendered unstyled and without htmx, and nothing in the build, the test suite or `check-inline-scripts.sh` failed.
+Commit `01a4e5b` deleted a stylesheet `<link>` from `article.html` and left the opening `<!--` of its comment behind, which swallowed some 1200 characters of `base.html`, i.e. the `main.css` link, the htmx script, `</head>`, the `<body>` tag, and the accessibility skip link.
+Every article page rendered unstyled and without htmx, and nothing in the build, the test suite, or `check-inline-scripts.sh` failed.
 
 What counts as a delimiter is what a browser would count, not what the source looks like.
 `{# ... #}` is removed before the scan, because Askama removes it before any HTML exists, so a `-->` written inside one closes nothing; those nest, so the removal counts depth rather than stopping at the first `#}`.

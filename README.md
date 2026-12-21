@@ -38,7 +38,7 @@ and exchange end-to-end encrypted direct messages via an integrated Chatmail rel
 
 ## Federation
 
-The instance speaks ActivityPub (Server-to-Server), WebFinger, HTTP Signatures and NodeInfo 2.1, and implements FEP-8b32 object integrity proofs, FEP-521a actor keys and FEP-dc88 mathematics.
+The instance speaks ActivityPub (Server-to-Server), WebFinger, HTTP Signatures, and NodeInfo 2.1, and implements FEP-8b32 object integrity proofs, FEP-521a actor keys, and FEP-dc88 mathematics.
 [`FEDERATION.md`](FEDERATION.md) documents this in the form [FEP-67ff](https://codeberg.org/fediverse/fep/src/branch/main/fep/67ff/fep-67ff.md) prescribes:
 the endpoints, the activities accepted and sent in each direction, the `noombat:` extension properties, the NodeInfo metadata, and the limits a peer will meet.
 It closes with what is advertised but not reached from any call site, so that a peer does not plan around it.

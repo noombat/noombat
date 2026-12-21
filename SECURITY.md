@@ -120,8 +120,8 @@ This is not only defence in depth:
 enforcement mechanisms in category 2 above rely on the CSP to constrain what enrolled pages may execute, so a policy weakened by `'unsafe-inline'` would forfeit that route.
 
 htmx, which swaps HTML from the server into a page after it loads, gets that HTML only through the release's own script, as does the editor's preview.
-It parses each answer itself, without declarative shadow roots, and keeps only the elements, attributes and values the honest answers use, an `id` or an `hx-target` only in the honest patterns, without serialising it again: no script, frame, template, stylesheet, refresh, form or title in an answer reaches the page, whichever way htmx inserts it.
-htmx's configuration is the release's, frozen where the server cannot change it, and htmx never sees an `HX-*` response header, so an answer cannot move the page, push an address or redirect a swap.
+It parses each answer itself, without declarative shadow roots, and keeps only the elements, attributes, and values the honest answers use, an `id` or an `hx-target` only in the honest patterns, without serialising it again: no script, frame, template, stylesheet, refresh, form, or title in an answer reaches the page, whichever way htmx inserts it.
+htmx's configuration is the release's, frozen where the server cannot change it, and htmx never sees an `HX-*` response header, so an answer cannot move the page, push an address, or redirect a swap.
 What an answer can still do is what an honest one does: arrange the release's own styles, which could imitate the page, and carry items whose `hx-get` or `hx-delete` asks for any path on the instance, to replace that item or the row or box it sits in.
 
 The policy also requires Trusted Types (`require-trusted-types-for 'script'`) and names the only three policies the page may make (`trusted-types noombat-parse noombat-solid default`).
@@ -171,7 +171,7 @@ source, so it is stated here.
 **Third-party telemetry is off.**
 Meilisearch reports to `telemetry.meilisearch.com` by default, in every mode.
 The reporting is gated solely on `MEILI_NO_ANALYTICS`; `MEILI_ENV` is one of the fields reported, not a condition on the reporting.
-The payload is a per-instance UUID persisted in its data directory, the host's OS name, kernel version, CPU core count, total RAM and largest disk size, days since first start, the document count of every index, its configuration flags, and whether TLS options such as client-certificate requirement and OCSP are configured.
+The payload is a per-instance UUID persisted in its data directory, the host's OS name, kernel version, CPU core count, total RAM, and largest disk size, days since first start, the document count of every index, its configuration flags, and whether TLS options such as client-certificate requirement and OCSP are configured.
 Its master key is not sent.
 `compose.yml` sets `MEILI_NO_ANALYTICS`, so a Compose deployment reports none of it.
 The per-index document counts are the reason: for a federated instance they are a periodic report of the size of one community, tied to an identifier that survives restarts.
@@ -180,7 +180,7 @@ The per-index document counts are the reason: for a federated instance they are 
 NodeInfo and the served asset manifest at `/.well-known/noombat/assets.json` are public endpoints, and Fediverse crawlers aggregate the former across instances.
 That is by design and is how a federated network is discoverable, but it is disclosure, and an operator should know it is happening rather than infer it.
 
-**Federation, DOI resolution, ORCID and Mastodon sign-in contact third parties by design.**
+**Federation, DOI resolution, ORCID, and Mastodon sign-in contact third parties by design.**
 They are requests the feature cannot work without, not reporting.
 
 ## Additional notes

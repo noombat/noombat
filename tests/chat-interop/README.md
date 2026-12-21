@@ -46,11 +46,11 @@ tests/chat-interop/run.sh http://localhost:8443
 docker compose -p chat-interop -f tests/chat-interop/compose.yml down -v
 ```
 
-CI runs the same steps, installing the frontend's packages before `run.sh` for checks 17, 20 and 21, `tests/e2e`'s with Firefox for check 19, and Delta Chat's two packages for check 20 (hash-pinned in `.github/deltachat/requirements.txt`, into a venv of their own), in the `chat-interop` job of `.github/workflows/ci-e2e.yml`. Pin `-p chat-interop` as above: the project name decides the network and volume names, and the job depends on them.
+CI runs the same steps, installing the frontend's packages before `run.sh` for checks 17, 20, and 21, `tests/e2e`'s with Firefox for check 19, and Delta Chat's two packages for check 20 (hash-pinned in `.github/deltachat/requirements.txt`, into a venv of their own), in the `chat-interop` job of `.github/workflows/ci-e2e.yml`. Pin `-p chat-interop` as above: the project name decides the network and volume names, and the job depends on them.
 
 ## Local loop
 
-`build-local.sh` and `compose.localbin.yml` exist so that changing Rust source or a Chatmail script does not cost an image build. The binary is compiled in the same builder image the Dockerfile uses, then mounted over the image's copy along with the relay's entrypoint and its Postfix, Dovecot and OpenDKIM configuration.
+`build-local.sh` and `compose.localbin.yml` exist so that changing Rust source or a Chatmail script does not cost an image build. The binary is compiled in the same builder image the Dockerfile uses, then mounted over the image's copy along with the relay's entrypoint and its Postfix, Dovecot, and OpenDKIM configuration.
 
 ```sh
 tests/chat-interop/build-local.sh
@@ -59,7 +59,7 @@ docker compose -p chat-interop \
     -f tests/chat-interop/compose.localbin.yml up -d --wait
 ```
 
-Its limits are worth knowing before trusting a result. Templates, migrations and the built frontend still come from the image, so a change to any of those makes the loop invalid. Nothing in either Dockerfile is exercised, `.dockerignore` included. CI builds the Dockerfile, so confirm a fix with a real build before shipping it.
+Its limits are worth knowing before trusting a result. Templates, migrations, and the built frontend still come from the image, so a change to any of those makes the loop invalid. Nothing in either Dockerfile is exercised, `.dockerignore` included. CI builds the Dockerfile, so confirm a fix with a real build before shipping it.
 
 ## Configuration
 

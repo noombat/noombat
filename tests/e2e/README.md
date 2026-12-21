@@ -30,7 +30,7 @@ Playwright suite driving real browsers against a running noombat stack. It cover
 | `playwright.chat.config.ts` | The chat stack's config, for `chat/` alone                        |
 | `chat/two-browsers.chat.ts` | Chat in two contexts: chat-interop check 19                       |
 
-This directory is its own pnpm project, `noombat-e2e`, separate from `frontend/` and with its own lockfile, `tsconfig.json` and ESLint config. Run `pnpm lint` and `pnpm typecheck` here; the frontend's do not cover it.
+This directory is its own pnpm project, `noombat-e2e`, separate from `frontend/` and with its own lockfile, `tsconfig.json`, and ESLint config. Run `pnpm lint` and `pnpm typecheck` here; the frontend's do not cover it.
 
 ## Running
 
@@ -52,7 +52,7 @@ scripts/e2e-stack.sh down
 
 `scripts/e2e-stack.sh` also takes `status`.
 
-`step-up-form.spec.ts` needs no stack, only a front-end build (`pnpm --dir frontend build`): it serves its page, the built bundles and the form's answers itself, and refuses every other request.
+`step-up-form.spec.ts` needs no stack, only a front-end build (`pnpm --dir frontend build`): it serves its page, the built bundles, and the form's answers itself, and refuses every other request.
 
 The stack serves the suite at `https://localhost:8443` through Caddy (`Caddyfile` here), with the server behind it on 8444, as production serves it behind TLS: WebKit keeps no `Secure` cookie over plain HTTP, so the session cookie would never reach it there.
 
@@ -60,12 +60,12 @@ The stack serves the suite at `https://localhost:8443` through Caddy (`Caddyfile
 
 The suite does not create its own data, but for `settings-lists.spec.ts`, which adds two skills to a seeded account and removes them, `compose-form.spec.ts`, which publishes one note to followers each run and leaves it, posts having no route that deletes them, and `sign-in-code.spec.ts`, which switches two-factor sign-in on for its account and changes its password, then puts both back. `scripts/e2e-stack.sh` seeds it and the specs address it by hard-coded value, so changing one place and not the others breaks the run as a timeout or a missing element rather than as a visible mismatch.
 
-| Fixture                                         | Also hard-coded in                                                                                                                                                                    |
-| ----------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `e2e_admin` and its auth key                    | `session.ts`, `scripts/e2e-stack.sh`, and the workflow's seeding step                                                                                                                 |
-| The code-step accounts, their password and keys | `two-factor.ts`, `scripts/e2e-stack.sh` (the keys and their hashes), the workflow's seeding step (the hashes), `frontend/src/auth.spec.ts` and `interop_fixture.rs` (both check them) |
-| The article permalink id                        | `smoke.spec.ts`, `accessibility.spec.ts`, `security-headers.spec.ts`, `reflow.spec.ts`, `scripts/e2e-stack.sh`, and the workflow's seeding step                                       |
-| The note permalink id                           | `smoke.spec.ts`, `accessibility.spec.ts`, `security-headers.spec.ts`, `reflow.spec.ts`, `scripts/e2e-stack.sh`, and the workflow's seeding step                                       |
+| Fixture                                          | Also hard-coded in                                                                                                                                                                     |
+| ------------------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `e2e_admin` and its auth key                     | `session.ts`, `scripts/e2e-stack.sh`, and the workflow's seeding step                                                                                                                  |
+| The code-step accounts, their password, and keys | `two-factor.ts`, `scripts/e2e-stack.sh` (the keys and their hashes), the workflow's seeding step (the hashes), `frontend/src/auth.spec.ts`, and `interop_fixture.rs` (both check them) |
+| The article permalink id                         | `smoke.spec.ts`, `accessibility.spec.ts`, `security-headers.spec.ts`, `reflow.spec.ts`, `scripts/e2e-stack.sh`, and the workflow's seeding step                                        |
+| The note permalink id                            | `smoke.spec.ts`, `accessibility.spec.ts`, `security-headers.spec.ts`, `reflow.spec.ts`, `scripts/e2e-stack.sh`, and the workflow's seeding step                                        |
 
 The ids are fixed so that a spec can address a permalink without discovering it first. Article and note are separate fixtures because a note permalink takes a different template branch, and exercising only one of them leaves the other template rendered by nothing.
 

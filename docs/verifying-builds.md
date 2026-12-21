@@ -30,7 +30,7 @@ Each release carries four files:
 | `*.sigstore.json`              | A Sigstore bundle for each of the above     |
 
 The server image manifest covers everything under `/opt/noombat` and `/usr/local/bin`: the
-`noombat` and `typst` binaries, the migrations, templates, locales and built assets, plus every
+`noombat` and `typst` binaries, the migrations, templates, locales, and built assets, plus every
 installed Debian package and its version.
 
 The chatmail image manifest covers the same ground for that image: `noombat-chatmail-admin`,
@@ -253,8 +253,8 @@ On an instance running the release, every line under each page reads `ok`.
 `UNKNOWN` shows a tag the release does not write, or a file the manifest does not name: code or styles the release never attested to.
 `UNKNOWN   no script or stylesheet the manifest names` means the page showed none in a form the release writes, which every page of the release does.
 The check accepts only the exact forms the release writes, so it also reports a harmless variation; read the tag before concluding anything.
-`POLICY` shows a rule for scripts, styles or Trusted Types that differs from the release's five, such as one allowing inline code or another origin, or one of the five missing, or a policy holding characters the release's does not.
-`RESPONSE` shows a page sent in another form than the release sends it, which a browser could read differently from the check, or with a header that loads a stylesheet or moves you to another page: an HTTP version other than 2 or 3, another content type or character set, a byte order mark, compression or a transfer coding, or a `Link`, `Refresh` or `Speculation-Rules` header.
+`POLICY` shows a rule for scripts, styles, or Trusted Types that differs from the release's five, such as one allowing inline code or another origin, or one of the five missing, or a policy holding characters the release's does not.
+`RESPONSE` shows a page sent in another form than the release sends it, which a browser could read differently from the check, or with a header that loads a stylesheet or moves you to another page: an HTTP version other than 2 or 3, another content type or character set, a byte order mark, compression or a transfer coding, or a `Link`, `Refresh`, or `Speculation-Rules` header.
 An instance whose proxy speaks only HTTP/1.1 cannot be checked this way.
 `NOTE` means the address answered with something other than its page, usually a redirect to the login page, so the page went unchecked: set `COOKIE` and run it again.
 Any character other than printable ASCII is shown as `?`.
@@ -268,7 +268,7 @@ Only enforcement inside the browser can do that;
 see the WEBCAT note in [`SECURITY.md`](../SECURITY.md).
 
 Nor does it read the answers htmx fetches from a page's attributes, whether on loading or on a click; a page's own markup can fetch one as it opens.
-The release's own script, which step 2 checks, turns each such answer into nodes itself and keeps only the elements, attributes and values honest answers use, so no script, frame, stylesheet, refresh, form or title in one reaches the page, and it hides `HX-*` headers from htmx, so none moves you elsewhere.
+The release's own script, which step 2 checks, turns each such answer into nodes itself and keeps only the elements, attributes, and values honest answers use, so no script, frame, stylesheet, refresh, form, or title in one reaches the page, and it hides `HX-*` headers from htmx, so none moves you elsewhere.
 What an answer can still do is what an honest one does: arrange the release's own classes, and carry items that ask the instance for another answer or to remove them.
 
 ## 4. Reproduce the build yourself

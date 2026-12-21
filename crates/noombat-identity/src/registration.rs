@@ -199,7 +199,7 @@ pub async fn register(
     // round trip rather than an RSA keypair.
     let email = req.email.as_deref().ok_or_else(|| {
         NoombatError::BadRequest(
-            "email is required: a password account with no address cannot be recovered".into(),
+            "e-mail is required: a password account with no address cannot be recovered".into(),
         )
     })?;
     noombat_core::email_address::qualify(email, "email")?;
