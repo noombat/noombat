@@ -342,10 +342,15 @@ fn new_recovery_code() -> String {
 }
 
 /// A recovery code as stored: without spaces or hyphens, in lower case.
+/// Crockford's base32 reads `o` as `0`, and `i` and `l` as `1`.
 fn normal_recovery_code(code: &str) -> String {
     code.chars()
         .filter(|c| !matches!(c, ' ' | '-'))
-        .map(|c| c.to_ascii_lowercase())
+        .map(|c| match c.to_ascii_lowercase() {
+            'o' => '0',
+            'i' | 'l' => '1',
+            c => c,
+        })
         .collect()
 }
 
@@ -619,6 +624,16 @@ mod tests {
         ] {
             assert_eq!(totp.generate(time).to_string(), expected, "at t={time}");
         }
+    }
+
+    /// A misread zero or one is read back as the digit; `u`, which looks
+    /// like no digit, is left to be refused.
+    #[test]
+    fn a_misread_recovery_code_is_the_same_code() {
+        assert_eq!(
+            normal_recovery_code("Oil0-LI1o 7kqZ-u2bV"),
+            "011011107kqzu2bv"
+        );
     }
 
     #[test]
