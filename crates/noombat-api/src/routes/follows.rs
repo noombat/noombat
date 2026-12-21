@@ -44,7 +44,7 @@ pub fn router() -> Router<AppState> {
 
 #[derive(Deserialize)]
 struct FollowTarget {
-    /// ActivityPub URI of the actor to follow (e.g. `https://mastodon.social/users/alice`).
+    /// ActivityPub URI of the actor to follow (e.g. `https://social.example/users/alice`).
     target_ap_id: String,
 }
 

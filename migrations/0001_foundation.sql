@@ -398,7 +398,7 @@ CREATE TABLE oauth_identities (
     id              UUID PRIMARY KEY DEFAULT gen_random_uuid(),
     actor_id        UUID NOT NULL REFERENCES actors(id) ON DELETE CASCADE,
     provider        TEXT NOT NULL CHECK (provider IN ('mastodon', 'orcid')),
-    -- For Mastodon: "alice@mastodon.social".
+    -- For Mastodon: "alice@social.example".
     -- For ORCID: "0000-0002-1825-0097".
     external_id     TEXT NOT NULL,
     created_at      TIMESTAMPTZ NOT NULL DEFAULT now(),

@@ -3,7 +3,7 @@
 //! "Sign in with Mastodon" via OAuth 2.0 dynamic client registration.
 //!
 //! Flow:
-//! 1. User enters their Mastodon handle (e.g. `@alice@mastodon.social`).
+//! 1. User enters their Mastodon handle (e.g. `@alice@social.example`).
 //! 2. noombat performs WebFinger: discovers the instance domain.
 //! 3. noombat registers (or reuses a cached) OAuth 2.0 client on that
 //!    instance via `POST /api/v1/apps`.
@@ -88,7 +88,7 @@ pub fn parse_mastodon_handle(handle: &str) -> Result<(String, String)> {
 
 /// Discover the Mastodon instance URL via WebFinger.
 ///
-/// Returns the instance base URL (e.g. `https://mastodon.social`).
+/// Returns the instance base URL (e.g. `https://social.example`).
 ///
 /// The domain is resolved to IP addresses via [`tokio::net::lookup_host`]
 /// and each address is checked against private, loopback, and link-local
@@ -502,16 +502,16 @@ mod tests {
 
     #[test]
     fn parse_handle_with_leading_at() {
-        let (user, domain) = parse_mastodon_handle("@alice@mastodon.social").unwrap();
+        let (user, domain) = parse_mastodon_handle("@alice@social.example").unwrap();
         assert_eq!(user, "alice");
-        assert_eq!(domain, "mastodon.social");
+        assert_eq!(domain, "social.example");
     }
 
     #[test]
     fn parse_handle_without_leading_at() {
-        let (user, domain) = parse_mastodon_handle("alice@mastodon.social").unwrap();
+        let (user, domain) = parse_mastodon_handle("alice@social.example").unwrap();
         assert_eq!(user, "alice");
-        assert_eq!(domain, "mastodon.social");
+        assert_eq!(domain, "social.example");
     }
 
     #[test]
@@ -523,8 +523,8 @@ mod tests {
 
     #[test]
     fn derive_username_basic() {
-        let u = derive_username("Alice", "mastodon.social");
-        assert!(u.starts_with("alice_mast"));
+        let u = derive_username("Alice", "social.example");
+        assert!(u.starts_with("alice_soci"));
         assert!(u.len() <= 30);
     }
 

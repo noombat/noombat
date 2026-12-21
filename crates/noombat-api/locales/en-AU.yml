@@ -60,7 +60,7 @@ auth_login_oauth_signin_only: "Registration is closed. You can still sign in bel
 auth_login_or: "or"
 auth_login_mastodon: "Sign in with Mastodon"
 auth_login_mastodon_handle: "Mastodon handle"
-auth_login_mastodon_placeholder: "@user@mastodon.social"
+auth_login_mastodon_placeholder: "@user@social.example"
 auth_login_mastodon_submit: "Continue"
 auth_login_orcid: "Sign in with ORCID"
 auth_register_title: "Create account"

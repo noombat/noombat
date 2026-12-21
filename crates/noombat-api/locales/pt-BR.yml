@@ -60,7 +60,7 @@ auth_login_oauth_signin_only: "Os cadastros estão fechados. Você ainda pode en
 auth_login_or: "ou"
 auth_login_mastodon: "Entrar com Mastodon"
 auth_login_mastodon_handle: "Identificador Mastodon"
-auth_login_mastodon_placeholder: "@usuario@mastodon.social"
+auth_login_mastodon_placeholder: "@usuario@social.example"
 auth_login_mastodon_submit: "Continuar"
 auth_login_orcid: "Entrar com ORCID"
 auth_register_title: "Criar conta"
