@@ -99,6 +99,7 @@ skip = [
     { crate = "thiserror-impl@1" },
     { crate = "tower-http@0.6" },
     { crate = "untrusted@0.7" },
+    { crate = "windows-link@0.2" },
     { crate = "windows-sys@0.52" },
     { crate = "winnow@0.7" },
 ]
