@@ -1,2 +1,9 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # SPDX-FileCopyrightText: 2026 Gabriel Henrique Lopes Gomes Alves Nunes
+
+# parse5 7.0.0 to 8.1.0 has GHSA-wp8c-jm64-5g84 (a denial of service), and the
+# Solid plugins that bring it in still ask for ^7; the key matches only those
+# requests. babel-plugin-jsx-dom-expressions loads it with require(), which
+# Node 26 serves from parse5 8's ES module.
+overrides:
+  "parse5@<8.1.1": "^8.1.1"
