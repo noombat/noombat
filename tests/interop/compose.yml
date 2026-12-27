@@ -109,7 +109,7 @@ services:
   # ..... GOTOSOCIAL .....
 
   gotosocial:
-    image: docker.io/superseriousbusiness/gotosocial:0.22.3@sha256:3f36dcf14a4f2e5562122e4783117c48a219d67988f841181b5c2ecaa65d5581
+    image: docker.io/superseriousbusiness/gotosocial:0.22.6@sha256:6bf55df3624400b791f33a18eceb4aa6405cefc1f2fdadd1b0092653fdc55aea
     environment:
       GTS_HOST: gotosocial.localhost:8443
       GTS_ACCOUNT_DOMAIN: gotosocial.localhost:8443

@@ -46,13 +46,13 @@ It closes with what is advertised but not reached from any call site, so that a 
 ## Prerequisites
 
 These are the versions CI exercises and the Compose stack pins. Older ones may work
-and are not tested; the three service floors moved together and cannot be mixed with
-their predecessors' data directories.
+and are not tested. PostgreSQL will not start on an older major's data directory, while
+Meilisearch, as `compose.yml` starts it, upgrades one from v1.12 or later in place.
 
 - Rust ≥ 1.96.0
 - PostgreSQL ≥ 19
 - Redis ≥ 8
-- Meilisearch ≥ 1.59
+- Meilisearch ≥ 1.60
 - Node.js 26 (pinned in `.nvmrc`; `frontend/package.json` declares `>=26 <27`)
 - pnpm 12, the release the `packageManager` field pins: `scripts/install-pnpm.sh` installs it
   and checks it against the hash pinned there, and the native executable it runs against the hash
