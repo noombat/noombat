@@ -1,7 +1,7 @@
 # An exact version, not `stable`.
 #
 # With `stable`, a Rust release changes what CI runs without anybody
-# committing anything: 1.98.0 arrived on 2026-08-18 with a new
+# committing anything: 1.98.0 arrived on 2026-08-20 with a new
 # `clippy::result_large_err` default, and the next push failed a Clippy job
 # on code that had not been touched. A pin moves that to a commit somebody
 # chose, and makes the failure legible when it happens.
