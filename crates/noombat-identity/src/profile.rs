@@ -656,11 +656,11 @@ pub async fn update_education_entry(
     let degree = params
         .degree
         .as_ref()
-        .map_or_else(|| current.degree.as_deref(), |v| v.as_deref());
+        .map_or(current.degree.as_deref(), |v| v.as_deref());
     let field_of_study = params
         .field_of_study
         .as_ref()
-        .map_or_else(|| current.field_of_study.as_deref(), |v| v.as_deref());
+        .map_or(current.field_of_study.as_deref(), |v| v.as_deref());
     let start_date = params.start_date.unwrap_or(current.start_date);
     let end_date = params.end_date.unwrap_or(current.end_date);
     let sort_order = params.sort_order.unwrap_or(current.sort_order);

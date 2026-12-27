@@ -56,7 +56,7 @@ RUN NOOMBAT_VERSION="$NOOMBAT_VERSION" NOOMBAT_COMMIT="$NOOMBAT_COMMIT" \
 # ..... RUST BUILD .....
 # The workspace MSRV (rust-version in Cargo.toml) is verified separately
 # by the CI `msrv` job.
-FROM rust:1-trixie@sha256:223cc32ddca8f3ee90c436dbc94b6b5f052ea7f9653c5201e9612f08ad7d21b8 AS builder
+FROM rust:1-trixie@sha256:d8efef4176c256ac3b3a94cb964ce570e37906df5a818b4e8a0993a886b5932f AS builder
 
 WORKDIR /build
 COPY rust-toolchain.toml ./

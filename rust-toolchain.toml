@@ -15,5 +15,5 @@
 # promise is `rust-version` in Cargo.toml, which the MSRV job reads.
 
 [toolchain]
-channel = "1.100.0"
+channel = "1.101.0"
 components = ["rustfmt", "clippy"]
