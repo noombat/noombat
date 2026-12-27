@@ -325,9 +325,9 @@ updates:
 
   # 7. pip: Delta Chat's RPC server and Python client, which ci-e2e.yml's
   #    chat-interop job installs from .github/deltachat/requirements.txt,
-  #    each pinned with its hashes. One group, so a minor or patch release
-  #    moves both together; a major arrives as one pull request each, to
-  #    be landed together.
+  #    each pinned with its hashes. Every release is ignored below, so
+  #    this entry opens no pull request; without that rule a minor or
+  #    patch release of either arrives in one grouped pull request.
   - package-ecosystem: pip
     directory: /.github/deltachat
     schedule:
@@ -342,6 +342,11 @@ updates:
     cooldown:
       default-days: 3
       semver-major-days: 7
+    ignore:
+      # Every release, until check 20 of tests/chat-interop is removed: from
+      # 2.71.0 Delta Chat no longer has Message.show_padlock and
+      # Contact.is_key_contact, which its deltachat-probe.py reads.
+      - dependency-name: "deltachat-rpc-*"
     groups:
       deltachat-minor-patch:
         patterns:

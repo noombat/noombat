@@ -14,6 +14,7 @@ on:
     branches: [main]
     paths:
       - ".github/workflows/ci-e2e.yml"
+      - ".github/deltachat/**"
       - "crates/**"
       - "frontend/**"
       - "migrations/**"
@@ -36,6 +37,7 @@ on:
     branches: [main]
     paths:
       - ".github/workflows/ci-e2e.yml"
+      - ".github/deltachat/**"
       - "crates/**"
       - "frontend/**"
       - "migrations/**"
