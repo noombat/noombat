@@ -7,9 +7,10 @@
 #   podman compose -f compose.yml -f compose.dev.yml up -d
 #
 # This file adds:
-# - Host port mappings for PostgreSQL, Redis, and Meilisearch,
-#   enabling direct access from the developer's machine (e.g. via
-#   psql, redis-cli, or the Meilisearch dashboard).
+# - Host port mappings for PostgreSQL, Redis, and Meilisearch, on the
+#   loopback address only, enabling direct access from the developer's
+#   machine (e.g. via psql, redis-cli, or the Meilisearch dashboard)
+#   while their development passwords stay off the network.
 # - Meilisearch in development mode (detailed errors, relaxed
 #   security defaults).
 #
@@ -18,14 +19,14 @@
 services:
   db:
     ports:
-      - "5432:5432"
+      - "127.0.0.1:5432:5432"
 
   redis:
     ports:
-      - "6379:6379"
+      - "127.0.0.1:6379:6379"
 
   meilisearch:
     ports:
-      - "7700:7700"
+      - "127.0.0.1:7700:7700"
     environment:
       MEILI_ENV: development

@@ -51,7 +51,9 @@ STAND_IN_PORT=8790
 PUBLIC_PORT=8443
 CADDY_NAME=noombat-e2e-caddy
 
-COMPOSE=(docker compose -f "$REPO/compose.yml" -f "$REPO/compose.dev.yml")
+# A project of its own, so `down -v` removes this stack's volumes and
+# leaves a developer's, which the same files would otherwise share.
+COMPOSE=(docker compose -p noombat-e2e -f "$REPO/compose.yml" -f "$REPO/compose.dev.yml")
 SERVICES=(db redis meilisearch)
 
 # The seeded posts' primary keys, fixed so the specs can address the
@@ -194,11 +196,13 @@ up() {
   say "host disk before: $(host_free) free"
 
   say "starting $(printf '%s ' "${SERVICES[@]}")"
-  "${COMPOSE[@]}" up -d "${SERVICES[@]}" >/dev/null 2>&1 || {
-    say "compose up failed"; return 1
-  }
-  wait_for "postgres" 60 docker compose -f "$REPO/compose.yml" -f "$REPO/compose.dev.yml" \
-    exec -T db pg_isready -U noombat || return 1
+  local out
+  if ! out=$("${COMPOSE[@]}" up -d "${SERVICES[@]}" 2>&1); then
+    say "compose up failed:"; printf '%s\n' "$out" | tail -n 5 >&2
+    say "stop any stack that holds 5432, 6379 or 7700 first (scripts/dev-setup.sh leaves one up)"
+    return 1
+  fi
+  wait_for "postgres" 60 "${COMPOSE[@]}" exec -T db pg_isready -U noombat || return 1
   say "services up"
 
   say "building the server (debug: the release profile costs ~9 GB more for no test benefit)"
