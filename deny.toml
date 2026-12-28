@@ -10,10 +10,13 @@
 [advisories]
 # `vulnerability` and `notice` always emit errors and are not configurable.
 # `unmaintained` and `unsound` (both default: workspace) control which crates
-# are checked; Values: "all", "workspace", "transitive", "none".
+# are checked; values: "all", "workspace", "transitive", "none". An indirect
+# dependency is compiled in as fully as a direct one, so it is no less exposed.
 unmaintained = "all"
-unsound = "workspace"
-yanked = "warn"
+unsound = "all"
+# A yanked release was withdrawn by its authors. The lockfile pins exact
+# versions, so failing here is what prompts the move off one.
+yanked = "deny"
 ignore = [
     # Unmaintained, not vulnerable. Drop once an async-imap release stops pulling it.
     { id = "RUSTSEC-2026-0441", reason = "pin-utils, via async-imap" },
