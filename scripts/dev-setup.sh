@@ -4,9 +4,9 @@
 # Initialise the noombat development environment.
 #
 # Prerequisites:
-#   - Rust >= 1.96.0
-#   - Node.js >= 20
-#   - pnpm >= 9
+#   - Rust at or above the rust-version Cargo.toml declares
+#   - Node.js at the release .nvmrc names, and pnpm at the release
+#     frontend/package.json pins (scripts/install-pnpm.sh installs it)
 #   - Podman with `podman-compose` or Docker with Docker Compose
 #   - sqlx-cli: `cargo install sqlx-cli --no-default-features --features rustls,postgres`
 #
@@ -28,8 +28,9 @@ fail() { echo -e "${RED}[!]${NC} $1"; exit 1; }
 # ..... CHECK PREREQUISITES .....
 
 command -v cargo >/dev/null 2>&1 || fail "cargo not found; install Rust via https://rustup.rs/"
-command -v node >/dev/null 2>&1 || fail "node not found; install Node.js >= 20"
-command -v pnpm >/dev/null 2>&1 || fail "pnpm not found; install via: npm install -g pnpm"
+command -v node >/dev/null 2>&1 || fail "node not found; install the Node.js release .nvmrc names"
+command -v pnpm >/dev/null 2>&1 ||
+    fail "pnpm not found; install the pinned release with scripts/install-pnpm.sh"
 
 # Detect container-compose command.
 if command -v docker >/dev/null 2>&1 && docker compose version >/dev/null 2>&1; then
@@ -72,8 +73,10 @@ $COMPOSE up -d db redis meilisearch chatmail
 
 info "Waiting for PostgreSQL to accept connections..."
 # Determine the container name (Docker Compose v2 uses hyphens,
-# podman-compose uses underscores).
-DB_CONTAINER=$($CONTAINER_CLI ps --format '{{.Names}}' | grep -E '(noombat[-_]db[-_]|^db$)' | head -1)
+# podman-compose uses underscores). Finding none is not an error: the
+# fallback below handles it.
+DB_CONTAINER=$($CONTAINER_CLI ps --format '{{.Names}}' |
+    grep -E '(noombat[-_]db[-_]|^db$)' | head -1 || true)
 if [ -z "$DB_CONTAINER" ]; then
     # Fallback: wait a fixed period.
     info "Could not identify db container by name; waiting 5 s..."
@@ -85,10 +88,12 @@ else
 fi
 
 info "Waiting for Chatmail relay (Dovecot) to become healthy..."
-CHATMAIL_CONTAINER=$($CONTAINER_CLI ps --format '{{.Names}}' | grep -E '(noombat[-_]chatmail[-_]|^chatmail$)' | head -1)
+CHATMAIL_CONTAINER=$($CONTAINER_CLI ps --format '{{.Names}}' |
+    grep -E '(noombat[-_]chatmail[-_]|^chatmail$)' | head -1 || true)
 if [ -n "$CHATMAIL_CONTAINER" ]; then
     for _i in $(seq 1 30); do
-        if $CONTAINER_CLI exec "$CHATMAIL_CONTAINER" doveadm service status imap >/dev/null 2>&1; then
+        if $CONTAINER_CLI exec "$CHATMAIL_CONTAINER" \
+            doveadm service status imap >/dev/null 2>&1; then
             break
         fi
         sleep 2
