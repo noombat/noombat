@@ -770,9 +770,11 @@ jobs:
           CHAT_BROWSER: ${{ matrix.browser }}
         run: tests/chat-interop/run.sh http://localhost:8443
 
+      # Which programs hold port 443, should the stack's Caddy fail to bind it.
       - name: Dump container logs on failure
         if: failure()
         run: |
+          sudo ss -ltnp 'sport = :443' || true
           docker compose -p chat-interop -f tests/chat-interop/compose.yml \
             logs --no-color
 

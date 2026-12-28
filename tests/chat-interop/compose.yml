@@ -55,14 +55,14 @@ services:
     # Published so tests/chat-interop/run.sh, which runs on the host, can
     # assert the admin sidecar is actually serving.
     ports:
-      - "9100:9100"
+      - "127.0.0.1:9100:9100"
       # IMAP, so the squat probe can attempt a login from the host. The
       # relay's create-on-login branch was reachable on exactly this port
       # in the shipped compose, and a suite that cannot open it cannot
       # assert the branch is gone.
-      - "993:993"
+      - "127.0.0.1:993:993"
       # Submission, so the suite can try to send as somebody else.
-      - "465:465"
+      - "127.0.0.1:465:465"
     # The entrypoint writes the CA it signs the relay certificate with
     # here, and noombat mounts the same volume read-only to trust it.
     volumes:
@@ -111,7 +111,7 @@ services:
     volumes:
       - chatmail-ca:/chatmail-ca:ro
     ports:
-      - "8443:8443"
+      - "127.0.0.1:8443:8443"
     depends_on:
       db: { condition: service_healthy }
       redis: { condition: service_started }
@@ -137,7 +137,7 @@ services:
     volumes:
       - ./Caddyfile:/etc/caddy/Caddyfile:ro
     ports:
-      - "443:443"
+      - "127.0.0.1:443:443"
     networks: [chattest]
 
 volumes:
