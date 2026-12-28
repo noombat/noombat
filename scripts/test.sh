@@ -196,9 +196,9 @@ if [ "$QUICK" = false ]; then
     run pnpm install --frozen-lockfile
     cd "$REPO_ROOT"
 
-    step "Checking TypeScript (tsc --noEmit)"
+    step "Checking TypeScript (pnpm typecheck: the sources and the config files)"
     cd frontend
-    run pnpm exec tsc --noEmit
+    run pnpm typecheck
     cd "$REPO_ROOT"
 
     step "Linting frontend (eslint)"

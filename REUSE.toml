@@ -42,6 +42,7 @@ path = [
     # Frontend metadata and generated bindings.
     "frontend/package.json",
     "frontend/tsconfig.json",
+    "frontend/tsconfig.node.json",
     "frontend/pnpm-lock.yaml",
     "frontend/**/*.d.ts",
     # Test metadata.

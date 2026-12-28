@@ -76,7 +76,7 @@ jobs:
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
 
-      - name: Type check (tsc --noEmit)
+      - name: Type check (pnpm typecheck)
         run: pnpm typecheck
 
   lint:

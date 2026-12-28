@@ -12,8 +12,8 @@
     "build": "sh build.sh",
     "preview": "vite preview",
     "test": "vitest run",
-    "lint": "eslint src/ interop/",
-    "typecheck": "tsc --noEmit",
+    "lint": "eslint .",
+    "typecheck": "tsc --noEmit && tsc --noEmit -p tsconfig.node.json",
     "format:check": "prettier --check --ignore-path ../.prettierignore . ../tests/e2e"
   },
   "dependencies": {
