@@ -1,6 +1,10 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # SPDX-FileCopyrightText: 2026 Gabriel Henrique Lopes Gomes Alves Nunes
 
+# Each s6 service below is written one step per line, so its steps read as
+# its definition; merging them would save a few small layers and lose that.
+# hadolint global ignore=DL3059
+
 # noombat-chatmail container image.
 #
 # Packages the standard Chatmail relay (Postfix + Dovecot + filtermail +
@@ -19,6 +23,9 @@
 # Builds both the sidecar daemon and the filtermail content filter
 # as release binaries.
 FROM rust:1-trixie@sha256:d8efef4176c256ac3b3a94cb964ce570e37906df5a818b4e8a0993a886b5932f AS rust-builder
+# Both stages run their commands under bash with pipefail, so a pipe fails
+# when any of its commands does, not only the last.
+SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 
 WORKDIR /build
 COPY rust-toolchain.toml ./
@@ -43,6 +50,7 @@ RUN cargo build --release --locked --bin noombat-chatmail-admin --bin noombat-fi
 # Ansible (cmdeploy); for containerisation, we install the required
 # packages directly and overlay the Chatmail-specific configuration.
 FROM debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0
+SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 
 # Install s6-overlay for process supervision.
 ARG S6_OVERLAY_VERSION=3.2.0.2
@@ -221,6 +229,8 @@ VOLUME ["/home/vmail"]
 # `start-period` and a short interval because readiness is a dependency,
 # not just a monitor: a stack can start noombat only once this reports
 # healthy (tests/chat-interop does), since it reads the CA this one writes.
+# Shell form, for the `&&` and the port's default.
+# hadolint ignore=DL3025
 HEALTHCHECK --start-period=10s --interval=5s --timeout=5s \
     CMD doveadm service status imap \
         && openssl s_client -connect "127.0.0.1:${CHATMAIL_ADMIN_PORT:-9100}" </dev/null >/dev/null 2>&1 \

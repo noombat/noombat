@@ -1,0 +1,90 @@
+# Lint what no other gate reads: the workflow files, with ShellCheck over
+# every `run:` block; the Dockerfiles, with ShellCheck over every `RUN`; and
+# the Perl fixtures. Each tool is a pinned release, checked against its
+# published SHA-256 before it runs, so no third-party action is needed.
+# scripts/check-toolchain-freshness.sh reports a pin that falls behind.
+
+name: Workflows, Dockerfiles and Perl
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - ".github/workflows/**"
+      - "Dockerfile"
+      - "Dockerfile.chatmail"
+      - ".hadolint.yaml"
+      - "scripts/fixtures/*.pl"
+  pull_request:
+    branches: [main]
+    paths:
+      - ".github/workflows/**"
+      - "Dockerfile"
+      - "Dockerfile.chatmail"
+      - ".hadolint.yaml"
+      - "scripts/fixtures/*.pl"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  actionlint:
+    name: actionlint
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      ACTIONLINT_VERSION: "1.7.12"
+      ACTIONLINT_SHA256: "8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install actionlint
+        run: |
+          url="https://github.com/rhysd/actionlint/releases/download"
+          url="$url/v$ACTIONLINT_VERSION/actionlint_${ACTIONLINT_VERSION}_linux_amd64.tar.gz"
+          curl -fsSL --retry 3 --retry-all-errors -o "$RUNNER_TEMP/actionlint.tar.gz" "$url"
+          echo "$ACTIONLINT_SHA256  $RUNNER_TEMP/actionlint.tar.gz" | sha256sum --check --strict -
+          tar -xzf "$RUNNER_TEMP/actionlint.tar.gz" -C "$RUNNER_TEMP" actionlint
+      # actionlint runs the ShellCheck that GitHub's Ubuntu image ships.
+      - name: Lint the workflow files
+        run: |
+          shellcheck --version
+          "$RUNNER_TEMP/actionlint" -color
+
+  hadolint:
+    name: hadolint
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      HADOLINT_VERSION: "2.17.0"
+      HADOLINT_SHA256: "f6b18723466c74b16396a3d9a7018a7822592978a7246ddb6f4e2de1357706b3"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install hadolint
+        run: |
+          url="https://github.com/hadolint/hadolint/releases/download"
+          url="$url/v$HADOLINT_VERSION/hadolint-linux-x86_64"
+          curl -fsSL --retry 3 --retry-all-errors -o "$RUNNER_TEMP/hadolint" "$url"
+          echo "$HADOLINT_SHA256  $RUNNER_TEMP/hadolint" | sha256sum --check --strict -
+          chmod +x "$RUNNER_TEMP/hadolint"
+      # .hadolint.yaml holds the settings; any finding fails.
+      - name: Lint the Dockerfiles
+        run: |
+          "$RUNNER_TEMP/hadolint" --version
+          "$RUNNER_TEMP/hadolint" Dockerfile Dockerfile.chatmail
+
+  perl:
+    name: Perl fixtures
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Compile the Perl fixtures with warnings on
+        run: |
+          count=0
+          for f in scripts/fixtures/*.pl; do
+            perl -cw "$f"
+            count=$((count + 1))
+          done
+          echo "compiled $count fixture(s)"
+          [ "$count" -gt 0 ]

@@ -1,0 +1,11 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# SPDX-FileCopyrightText: 2026 Gabriel Henrique Lopes Gomes Alves Nunes
+#
+# hadolint's settings for both Dockerfiles.
+
+ignored:
+  # Pin the versions apt-get installs. The base images are pinned by digest,
+  # which Dependabot raises, and Debian's mirror keeps only the current
+  # version of each package, so a version pin would break the build at the
+  # next security update instead of taking it.
+  - DL3008

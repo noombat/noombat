@@ -21,8 +21,9 @@
 # a promise to whoever builds this, and a floor left untouched for years
 # forbids language features for no reason anybody still remembers.
 #
-# The tools half covers the two pins no updater moves: the cargo-deny
-# release ci.yml installs, and pnpm in package.json's packageManager.
+# The tools half covers the pins no updater moves: the cargo-deny release
+# ci.yml installs, pnpm in package.json's packageManager, and the actionlint
+# and hadolint releases lint.yml downloads.
 # Dependabot reads Cargo.lock and package.json's dependencies, not these.
 # They are reported, never bumped: a cargo-deny release can change what
 # deny.toml may say, and a pnpm major what the lockfile means. A new pnpm
@@ -32,6 +33,9 @@
 #   TOOLCHAIN_GRACE_DAYS   days a new stable may go untaken (default 21)
 #   MSRV_MAX_BEHIND        releases the floor may trail stable (default 6)
 #   TOOL_GRACE_DAYS        days a newer tool release may go untaken (default 21)
+#
+# GITHUB_TOKEN, when set, is sent to GitHub's API, whose anonymous limit is
+# 60 requests an hour.
 #
 # Usage: scripts/check-toolchain-freshness.sh
 # Needs curl, jq and GNU date, as the runner provides.
@@ -44,6 +48,7 @@ TOOL_GRACE_DAYS="${TOOL_GRACE_DAYS:-21}"
 MANIFEST_URL="https://static.rust-lang.org/dist/channel-rust-stable.toml"
 CRATES_URL="https://crates.io/api/v1/crates/cargo-deny"
 NPM_URL="https://registry.npmjs.org/pnpm"
+GH_API="https://api.github.com/repos"
 # crates.io asks every client to name itself.
 UA="noombat-toolchain-freshness (https://github.com/noombat/noombat)"
 
@@ -252,6 +257,35 @@ else
         fi
     fi
 fi
+
+# The release pins in .github/workflows/lint.yml, against GitHub's releases.
+github_releases() {
+    if [ -n "${GITHUB_TOKEN:-}" ]; then
+        curl -fsSL --max-time 30 -A "$UA" -H "Authorization: Bearer $GITHUB_TOKEN" \
+            "$GH_API/$1/releases?per_page=100"
+    else
+        curl -fsSL --max-time 30 -A "$UA" "$GH_API/$1/releases?per_page=100"
+    fi
+}
+
+check_github_pin() {
+    pin=$(sed -n "s/^ *$2: *\"\([0-9][0-9.]*\)\".*/\1/p" .github/workflows/lint.yml)
+    if [ "$(printf '%s\n' "$pin" | grep -c .)" -ne 1 ]; then
+        fail "need one $2 in .github/workflows/lint.yml, found: ${pin:-none}"
+    elif ! answer=$(github_releases "$3"); then
+        fail "cannot read $3's releases from GitHub"
+    elif ! releases=$(printf '%s' "$answer" | jq -r '.[] | select(.draft or .prerelease | not)
+            | select(.tag_name | test("^v[0-9]+\\.[0-9]+\\.[0-9]+$"))
+            | "\(.tag_name[1:])\t\(.published_at[:19])"'); then
+        fail "cannot read $1's releases from GitHub's answer"
+    else
+        report_tool "$1" "$pin" "$releases" \
+            "raise $2 and its SHA-256 in .github/workflows/lint.yml, then fix what it finds"
+    fi
+}
+
+check_github_pin actionlint ACTIONLINT_VERSION rhysd/actionlint
+check_github_pin hadolint HADOLINT_VERSION hadolint/hadolint
 
 printf '\n'
 if [ "$problems" -gt 0 ]; then

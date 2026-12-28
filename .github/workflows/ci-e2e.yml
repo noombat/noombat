@@ -312,7 +312,7 @@ jobs:
       - name: Start the stand-in ORCID
         run: |
           nohup node tests/e2e/stand-in-orcid.mjs 8790 > /tmp/stand-in-orcid.log 2>&1 &
-          for i in $(seq 1 15); do
+          for _ in $(seq 1 15); do
             if curl -s -o /dev/null http://localhost:8790/; then
               echo "The stand-in ORCID is up"
               exit 0
@@ -330,7 +330,7 @@ jobs:
           export NOOMBAT_MEDIA_ROOT="$RUNNER_TEMP/noombat-media"
           mkdir -p "$NOOMBAT_MEDIA_ROOT"
           nohup ./target/release/noombat > /tmp/noombat.log 2>&1 &
-          for i in $(seq 1 30); do
+          for _ in $(seq 1 30); do
             if curl -sf http://localhost:8444/healthz; then
               echo "Server is ready"
               exit 0
@@ -355,7 +355,7 @@ jobs:
             | sha512sum -c -
           tar -xzf /tmp/caddy.tar.gz -C /usr/local/bin caddy
           nohup caddy run --config tests/e2e/Caddyfile > /tmp/caddy.log 2>&1 &
-          for i in $(seq 1 15); do
+          for _ in $(seq 1 15); do
             if curl -sfk https://localhost:8443/healthz; then
               echo "Caddy is serving the suite's origin"
               exit 0
@@ -399,16 +399,20 @@ jobs:
       # verifies; nothing checks this one against it.
       - name: Seed the accounts the suite signs in as
         run: |
-          AUTH_KEY_HASH='$argon2id$v=19$m=19456,t=2,p=1$CJK75/eF2NFDNvNV5I+DGQ$Eqae0tHj4wJ7vBCko4z+1OXz6HVocGWc8K3NAJibjL8'
-          # The two-factor walkthrough's accounts, one per browser project,
-          # each with the hash of the key the walkthrough's password gives
-          # its name: the same as scripts/e2e-stack.sh's.
-          CODE_FIREFOX_HASH='$argon2id$v=19$m=19456,t=2,p=1$HE32wNfJRmvAALwrDLHBvw$nCN8tA/c8pgkHdopxeBcFiwjO3GebBzC0YzvSAqaFbg'
-          CODE_CHROMIUM_HASH='$argon2id$v=19$m=19456,t=2,p=1$qxUWluTM+OEv5k9dOcWXlQ$rvW8cdtrV9IURg1pAYQqEL6z/RIeGdXy+dzVoOfC3Vg'
-          CODE_WEBKIT_HASH='$argon2id$v=19$m=19456,t=2,p=1$BUZ1Kipk+wRZDFPmZLpolQ$RGh79YNxAFZw6Y+2GNQLtCDD433MQYe81BpEkMfXCtI'
-          CODE_FIREFOX_MOBILE_HASH='$argon2id$v=19$m=19456,t=2,p=1$K7itvA3al4k2DTzuNOGmMQ$G9FMwHl4PtzbuKkgcCplR6puLB76XP/YVKM9gdUWjaE'
-          CODE_CHROMIUM_MOBILE_HASH='$argon2id$v=19$m=19456,t=2,p=1$tAtwzo0I11Abwe9LxOo8HQ$5frfMsjcIoimvU750tnfH+WVmFTpiXlw7cWo8QhYR7E'
-          CODE_WEBKIT_MOBILE_HASH='$argon2id$v=19$m=19456,t=2,p=1$tBOoeAvR3E/vo3JzKX8KXA$7Iqhswfakec0jKcNsUnoh40jhwzuuz8z9iYZfwGEpB8'
+          # The hashes are argon2 strings, whose `$` must not expand.
+          # shellcheck disable=SC2016
+          {
+            AUTH_KEY_HASH='$argon2id$v=19$m=19456,t=2,p=1$CJK75/eF2NFDNvNV5I+DGQ$Eqae0tHj4wJ7vBCko4z+1OXz6HVocGWc8K3NAJibjL8'
+            # The two-factor walkthrough's accounts, one per browser project,
+            # each with the hash of the key the walkthrough's password gives
+            # its name: the same as scripts/e2e-stack.sh's.
+            CODE_FIREFOX_HASH='$argon2id$v=19$m=19456,t=2,p=1$HE32wNfJRmvAALwrDLHBvw$nCN8tA/c8pgkHdopxeBcFiwjO3GebBzC0YzvSAqaFbg'
+            CODE_CHROMIUM_HASH='$argon2id$v=19$m=19456,t=2,p=1$qxUWluTM+OEv5k9dOcWXlQ$rvW8cdtrV9IURg1pAYQqEL6z/RIeGdXy+dzVoOfC3Vg'
+            CODE_WEBKIT_HASH='$argon2id$v=19$m=19456,t=2,p=1$BUZ1Kipk+wRZDFPmZLpolQ$RGh79YNxAFZw6Y+2GNQLtCDD433MQYe81BpEkMfXCtI'
+            CODE_FIREFOX_MOBILE_HASH='$argon2id$v=19$m=19456,t=2,p=1$K7itvA3al4k2DTzuNOGmMQ$G9FMwHl4PtzbuKkgcCplR6puLB76XP/YVKM9gdUWjaE'
+            CODE_CHROMIUM_MOBILE_HASH='$argon2id$v=19$m=19456,t=2,p=1$tAtwzo0I11Abwe9LxOo8HQ$5frfMsjcIoimvU750tnfH+WVmFTpiXlw7cWo8QhYR7E'
+            CODE_WEBKIT_MOBILE_HASH='$argon2id$v=19$m=19456,t=2,p=1$tBOoeAvR3E/vo3JzKX8KXA$7Iqhswfakec0jKcNsUnoh40jhwzuuz8z9iYZfwGEpB8'
+          }
 
           PGPASSWORD=noombat psql -h postgres -U noombat -d noombat \
             -v ON_ERROR_STOP=1 -q -c "

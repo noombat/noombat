@@ -10,6 +10,9 @@
 
 # ..... FRONTEND BUILD .....
 FROM node:26-trixie-slim@sha256:0266f6c9d930c7e62881a56f737231ea23fc02b0e96703da0784a09032f71389 AS frontend
+# Every stage that runs commands runs them under bash with pipefail, so a
+# pipe fails when any of its commands does, not only the last.
+SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 
 WORKDIR /build
 
@@ -57,6 +60,7 @@ RUN NOOMBAT_VERSION="$NOOMBAT_VERSION" NOOMBAT_COMMIT="$NOOMBAT_COMMIT" \
 # The workspace MSRV (rust-version in Cargo.toml) is verified separately
 # by the CI `msrv` job.
 FROM rust:1-trixie@sha256:d8efef4176c256ac3b3a94cb964ce570e37906df5a818b4e8a0993a886b5932f AS builder
+SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 
 WORKDIR /build
 COPY rust-toolchain.toml ./
@@ -88,12 +92,14 @@ FROM ghcr.io/typst/typst:0.15.1@sha256:032e292249bcd378480cc7c142cfa324b63ef8aad
 
 # ..... RUNTIME .....
 FROM debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0
+SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 
 RUN apt-get update && \
     apt-get install -y --no-install-recommends \
         ca-certificates && \
     rm -rf /var/lib/apt/lists/* && \
-    useradd --system --no-create-home noombat
+    groupadd --system --gid 10001 noombat && \
+    useradd --system --uid 10001 --gid noombat --no-create-home noombat
 
 COPY --from=typst /bin/typst /usr/local/bin/typst
 COPY --from=builder /build/target/release/noombat /usr/local/bin/noombat
@@ -107,7 +113,9 @@ WORKDIR /opt/noombat
 # `/var/lib` is not writable by the user this image switches to.
 RUN mkdir -p /var/lib/noombat/media && chown -R noombat:noombat /var/lib/noombat
 
-USER noombat
+# By number: Kubernetes' runAsNonRoot can verify only a numeric user,
+# since it does not read the image's /etc/passwd.
+USER 10001:10001
 EXPOSE 8443
 
 # Declared last, for the same reason as in the frontend stage: a

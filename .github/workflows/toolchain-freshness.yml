@@ -1,5 +1,5 @@
 # Report a pinned toolchain, a declared MSRV, or a tool pin no updater
-# moves (cargo-deny, pnpm) that has fallen behind.
+# moves (cargo-deny, pnpm, actionlint, hadolint) that has fallen behind.
 #
 # rust-toolchain.toml names an exact version, so a Rust release can no
 # longer redden CI without a commit. The cost is the opposite failure, and
@@ -34,6 +34,7 @@ on:
       - "rust-toolchain.toml"
       - "Cargo.toml"
       - ".github/workflows/ci.yml"
+      - ".github/workflows/lint.yml"
       - "frontend/package.json"
       - "tests/e2e/package.json"
       - "scripts/check-toolchain-freshness.sh"
@@ -43,6 +44,7 @@ on:
       - "rust-toolchain.toml"
       - "Cargo.toml"
       - ".github/workflows/ci.yml"
+      - ".github/workflows/lint.yml"
       - "frontend/package.json"
       - "tests/e2e/package.json"
       - "scripts/check-toolchain-freshness.sh"
@@ -59,7 +61,10 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      # Reads the published stable manifest, crates.io and the npm
-      # registry, none of which needs credentials.
+      # Reads the published stable manifest, crates.io, the npm registry,
+      # and GitHub's releases, the last with the job's token, which lifts
+      # the anonymous rate limit.
       - name: "Report a toolchain, floor or tool pin that has fallen behind"
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
         run: scripts/check-toolchain-freshness.sh
