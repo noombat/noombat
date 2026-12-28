@@ -50,7 +50,9 @@ check_json() {
     local body
     body=$(curl -s -H "Accept: $accept" "$url")
     local actual
-    actual=$(echo "$body" | python3 -c "import sys,json; print(json.loads(sys.stdin.read())$jq_filter)" 2>/dev/null || echo "PARSE_ERROR")
+    actual=$(echo "$body" |
+        python3 -c "import sys,json; print(json.loads(sys.stdin.read())$jq_filter)" 2>/dev/null ||
+        echo "PARSE_ERROR")
 
     if [ "$actual" = "$expected" ]; then
         echo "  ✓  $description"
@@ -66,7 +68,9 @@ check_post() {
     local url="$2"
     local expected_status="$3"
     local auth_header="${4:-}"
-    local body_json="${5:-{}}"
+    # Not `${5:-{}}`: bash reads that as `${5:-{}` and a literal `}`.
+    local body_json="${5:-}"
+    [ -n "$body_json" ] || body_json='{}'
 
     local args=(-s -o /dev/null -w '%{http_code}' -X POST)
     args+=(-H 'Content-Type: application/json')

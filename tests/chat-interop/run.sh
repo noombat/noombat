@@ -539,7 +539,8 @@ wrong = [what for what, holds in (
 ) if not holds]
 print(" ".join(wrong) if wrong else "ok", json.dumps(h))
 ' "$WORK/headers.json" 2>&1) && [ "${OUTER%% *}" = ok ]; then
-            pass "bob's copy shows outside only the asked Date and Message-ID, hidden recipients and [...]"
+            pass "bob's copy shows outside only the asked Date and Message-ID, hidden \
+recipients and [...]"
         else
             fail "bob's copy has other outer headers than the server wrote: $OUTER"
         fi
