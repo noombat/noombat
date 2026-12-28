@@ -3,16 +3,12 @@
 
 // A real session for the pages behind `require_auth`.
 //
-// The development bearer token is not one, and that is why this file
-// exists. When the server falls back to that token it derives the
-// username from the request path, `/users/{name}` or `/@{name}`, and
-// never sets an actor id at all. /chat, /settings/chat, /compose and
-// /auth/upgrade carry neither prefix, so the principal ends up with
-// both fields empty, `require_auth` answers 307 to /auth/login, and
-// every assertion made under that credential is measuring the login
-// page rather than the page it names.
+// Without one, `require_auth` answers 307 to /auth/login, and every
+// assertion made there measures the login page rather than the page it
+// names.
 //
-// A session token carries both fields, because the server mints it from
+// A session token carries the account's actor id and username, because the
+// server mints it from
 // the account it has just authenticated. It is presented as a Bearer
 // header to a request context and as the `__Host-noombat_session` cookie to a
 // browser. The server reads the header first and the cookie second, so

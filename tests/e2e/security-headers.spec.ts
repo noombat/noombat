@@ -29,11 +29,9 @@
 // then assert that the page they asked for is the page they got; see
 // `expectServedPage`.
 //
-// A session, not the development bearer token: that token resolves to a
-// principal with no actor id and, on these four paths, no username
-// either, so it is refused by exactly the pages this file is here to
-// measure. See session.ts, which also holds the CI guard: a session that
-// cannot be obtained is a hard error there rather than a silent skip.
+// The session comes from session.ts, which also holds the CI guard: a
+// session that cannot be obtained is a hard error there rather than a
+// silent skip.
 //
 // The instance must be running with a seeded test actor and article; see
 // smoke.spec.ts.
