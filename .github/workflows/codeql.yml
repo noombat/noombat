@@ -95,3 +95,33 @@ jobs:
         uses: github/codeql-action/analyze@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
         with:
           category: "/language:${{ matrix.language }}"
+          output: ${{ runner.temp }}/codeql-results
+
+      # Code a macro generates is analysed only once CodeQL expands the
+      # macro, and GitHub's stored copy of the results drops the count of
+      # calls it could not expand, so the count is printed here from the
+      # local copy, with a warning when it is above zero or missing.
+      - name: Report unresolved macro calls
+        if: matrix.language == 'rust'
+        run: |
+          python3 - "$RUNNER_TEMP/codeql-results/rust.sarif" <<'PY'
+          import json, sys
+          try:
+              runs = json.load(open(sys.argv[1]))["runs"]
+          except (OSError, ValueError, KeyError) as e:
+              print(f"::warning::no Rust results to read ({e})")
+              sys.exit(0)
+          counts = {}
+          for run in runs:
+              for m in run.get("properties", {}).get("metricResults", []):
+                  if m.get("ruleId") == "rust/summary/summary-statistics":
+                      counts[m.get("message", {}).get("text", "")] = m.get("value")
+          total = counts.get("Macro calls - total")
+          unresolved = counts.get("Macro calls - unresolved")
+          if total is None or unresolved is None:
+              print("::warning::the Rust results carry no macro-call counts")
+          elif unresolved:
+              print(f"::warning::{unresolved} of {total} macro calls unresolved, so unanalysed")
+          else:
+              print(f"unresolved macro calls: 0 of {total}")
+          PY
