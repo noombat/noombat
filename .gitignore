@@ -30,3 +30,6 @@ __pycache__/
 # Pebble's own certificate authority, extracted from its image by
 # scripts/check-chatmail-cert.sh so that no certificate is committed.
 tests/acme/.pebble/
+
+# Local development data: scripts/dev-setup.sh keeps uploaded media here.
+/.dev/
