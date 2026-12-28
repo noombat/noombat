@@ -1,19 +1,28 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # SPDX-FileCopyrightText: 2026 Gabriel Henrique Lopes Gomes Alves Nunes
-# Verify that a running noombat server responds correctly.
+# Verify, from outside, that a running noombat server answers as it
+# should: after each deploy, against the instance through its reverse
+# proxy and TLS, or against a local server.
 #
-# Prerequisites: the server must be running on localhost:8443.
+# Usage: scripts/smoke-test.sh [BASE_URL]    (default: http://localhost:8443)
+#   scripts/smoke-test.sh https://social.example.com
 #
-# Usage:
-#   cargo run --bin noombat &       # start server in background
-#   sleep 2                         # wait for startup
-#   ./scripts/smoke-test.sh
-#   kill %1                         # stop server
+# curl checks certificates as usual; CURL_CA_BUNDLE names another CA file,
+# such as a test proxy's own.
 
 set -euo pipefail
 
-BASE="http://localhost:8443"
+if [ "$#" -gt 1 ]; then
+    echo "usage: $0 [BASE_URL]" >&2
+    exit 2
+fi
+BASE="${1:-http://localhost:8443}"
+BASE="${BASE%/}"
+# The host alone, for the WebFinger resource: no scheme, path or port.
+HOST="${BASE#*://}"
+HOST="${HOST%%/*}"
+HOST="${HOST%%:*}"
 PASS=0
 FAIL=0
 
@@ -103,7 +112,7 @@ echo "..... WebFinger ....."
 check "GET /.well-known/webfinger without params returns 400" \
     "$BASE/.well-known/webfinger" "400"
 check "GET /.well-known/webfinger with unknown user returns 404" \
-    "$BASE/.well-known/webfinger?resource=acct:nobody@localhost" "404"
+    "$BASE/.well-known/webfinger?resource=acct:nobody@$HOST" "404"
 
 echo ""
 echo "..... NodeInfo ....."

@@ -25,6 +25,7 @@ on:
       - "Dockerfile"
       - "Dockerfile.chatmail"
       - "chatmail-config/**"
+      - "scripts/smoke-test.sh"
       - "Cargo.toml"
       - "Cargo.lock"
       - "rust-toolchain.toml"
@@ -48,6 +49,7 @@ on:
       - "Dockerfile"
       - "Dockerfile.chatmail"
       - "chatmail-config/**"
+      - "scripts/smoke-test.sh"
       - "Cargo.toml"
       - "Cargo.lock"
       - "rust-toolchain.toml"
@@ -138,7 +140,7 @@ jobs:
         run: |
           apt-get update -qq
           apt-get install -y --no-install-recommends \
-            build-essential pkg-config postgresql-client
+            build-essential pkg-config postgresql-client python3
 
       # The job container has no Rust. rustup-init is downloaded and checked
       # against the SHA-256 published beside it, which proves the download
@@ -363,6 +365,18 @@ jobs:
           echo "::error::Caddy did not start"
           cat /tmp/caddy.log
           exit 1
+
+      # The operators' after-deploy check, run here through Caddy and TLS as
+      # it is against a deployment, so it cannot go stale. Caddy keeps the
+      # root of its internal CA in its data folder.
+      - name: Smoke-test the server through Caddy
+        run: |
+          ca="${XDG_DATA_HOME:-$HOME/.local/share}/caddy/pki/authorities/local/root.crt"
+          if [ ! -f "$ca" ]; then
+            echo "::error::Caddy's root CA is not at $ca"
+            exit 1
+          fi
+          CURL_CA_BUNDLE="$ca" scripts/smoke-test.sh https://localhost:8443
 
       # Every account the suite signs in as, seeded in SQL rather than
       # registered: `POST /api/v1/auth/register` refuses with 503 unless an
