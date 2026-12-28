@@ -126,7 +126,7 @@ Confirm each candidate by deleting the line and running `cargo check --workspace
 The check has to be at workspace scope, because Cargo unifies features across the whole workspace and a package-scoped run is a different build rather than a smaller one.
 
 Nothing is allowlisted in the script today.
-The placeholder crates, `noombat-events` and `noombat-groups`, declare no dependency until they use one, which Cargo itself would warn about from 1.100 on.
+The placeholder crates, `noombat-events` and `noombat-groups`, declare no dependency until they use one, which Cargo would warn about (`cargo::unused_dependencies`).
 
 The scan injects a canary dependency name into every manifest it reads and requires all of them back in the output.
 A canary that goes missing means the search matched something it should not have, so a clean result would prove nothing, and the script exits `2` rather than reporting success.

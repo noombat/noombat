@@ -18,15 +18,15 @@ members = [
 
 [workspace.package]
 edition = "2024"
-# math-core declares 1.96 in every release from 0.8 on, so the floor is no
-# lower; scripts/check-toolchain-freshness.sh lets it fall six releases
+# The floor is a choice, not a need: no locked dependency declares more
+# than it. scripts/check-toolchain-freshness.sh lets it fall six releases
 # behind stable.
 #
-# The MSRV job reads this line, so it is the only place the floor is
-# written. Every crate inherits it, so Cargo refuses an older toolchain by
-# name. Resolution does not consult it under resolver 2: a dependency
-# that needs a newer toolchain is caught by the MSRV job.
-rust-version = "1.96.0"
+# The MSRV job reads this line rather than repeating it, and README.md
+# states it too. Every crate inherits it, so Cargo refuses an older
+# toolchain by name. Resolution does not consult it under resolver 2: a
+# dependency that needs a newer toolchain is caught by the MSRV job.
+rust-version = "1.101.0"
 license = "AGPL-3.0-or-later"
 repository = "https://github.com/noombat/noombat"
 

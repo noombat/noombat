@@ -49,7 +49,7 @@ These are the versions CI exercises and the Compose stack pins. Older ones may w
 and are not tested. PostgreSQL will not start on an older major's data directory, while
 Meilisearch, as `compose.yml` starts it, upgrades one from v1.12 or later in place.
 
-- Rust ≥ 1.96.0
+- Rust ≥ 1.101.0
 - PostgreSQL ≥ 19
 - Redis ≥ 8
 - Meilisearch ≥ 1.60

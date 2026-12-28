@@ -347,7 +347,8 @@ jobs:
             echo "::error::expected rustc $declared, got $actual; the floor was not exercised" >&2
             exit 1
           fi
-          cargo check --workspace
+          # Every target, so the tests hold the floor as well as the code.
+          cargo check --workspace --all-targets
 
   # The services come from the compose files rather than a `services:`
   # block, and that is deliberate.

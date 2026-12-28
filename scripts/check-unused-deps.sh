@@ -4,12 +4,13 @@
 #
 # Report dependencies that a manifest declares and the code never names.
 #
-# Cargo warns about it only from 1.100 on, and npm not at all, so a
-# declaration can outlive the code that needed it silently. On 2026-08-16 that had
-# accumulated five of them: noombat-chat declared tokio-tungstenite and
-# serde_json, noombat-federation declared http-signature-normalization
-# while using only its reqwest wrapper, noombat-server declared reqwest,
-# and noombat-markup carried a serde_json dev-dependency. The
+# Cargo only warns about it (`cargo::unused_dependencies`), and a warning
+# fails no build; npm says nothing. So a declaration can outlive the code
+# that needed it unnoticed. On 2026-08-16 that had accumulated five of
+# them: noombat-chat declared tokio-tungstenite and serde_json,
+# noombat-federation declared http-signature-normalization while using
+# only its reqwest wrapper, noombat-server declared reqwest, and
+# noombat-markup carried a serde_json dev-dependency. The
 # tokio-tungstenite one had a cost beyond tidiness: Dependabot proposed
 # 0.30.0 for it, which could not be taken, because axum pins that crate
 # to 0.29.0 and the "upgrade" resolved to a second copy of it.
