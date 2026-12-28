@@ -7,10 +7,15 @@
 //
 // The page is loaded at https://NOOMBAT_DOMAIN, through the stack's Caddy:
 // the keys it derives from a password name the host it is served from,
-// and it opens its WebSocket on the instance's domain. Firefox maps that
-// name to this machine, connects to it directly, whatever proxy the
-// environment names, and accepts any certificate, as Caddy's own CA signs
-// this one.
+// and it opens its WebSocket on the instance's domain. Each browser
+// accepts any certificate, as Caddy's own CA signs this one. Firefox and
+// Chromium map the name to this machine themselves and connect directly,
+// whatever proxy the environment names; WebKit has no such setting, so it
+// needs a hosts entry for the name (CI writes one), and run.sh adds the
+// name to NO_PROXY.
+//
+// One project per run: the check needs accounts no earlier run has used,
+// so run.sh names one (CHAT_BROWSER) and CI gives each a stack of its own.
 
 import { defineConfig, devices } from "@playwright/test";
 
@@ -39,6 +44,19 @@ export default defineConfig({
           firefoxUserPrefs: { "network.dns.localDomains": DOMAIN, "network.proxy.type": 0 },
         },
       },
+    },
+    {
+      name: "chromium",
+      use: {
+        ...devices["Desktop Chrome"],
+        launchOptions: {
+          args: [`--host-resolver-rules=MAP ${DOMAIN} 127.0.0.1`, "--no-proxy-server"],
+        },
+      },
+    },
+    {
+      name: "webkit",
+      use: { ...devices["Desktop Safari"] },
     },
   ],
 });

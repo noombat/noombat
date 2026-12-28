@@ -29,7 +29,9 @@ tests/chat-interop/seed.sh tests/chat-interop/compose.yml
 # Checks 17, 20 and 21 run the frontend's modules, so install its packages.
 (cd frontend && pnpm install --frozen-lockfile)
 
-# Check 19 drives Firefox through Playwright, from tests/e2e.
+# Check 19 drives one browser through Playwright, from tests/e2e: firefox unless
+# CHAT_BROWSER names chromium or webkit (install that one instead). WebKit also
+# needs `127.0.0.1 test.local` in /etc/hosts.
 (cd tests/e2e && pnpm install --frozen-lockfile && pnpm exec playwright install --with-deps firefox)
 
 # Check 20 runs Delta Chat: its RPC server on PATH, its Python client importable,
@@ -46,7 +48,7 @@ tests/chat-interop/run.sh http://localhost:8443
 docker compose -p chat-interop -f tests/chat-interop/compose.yml down -v
 ```
 
-CI runs the same steps, installing the frontend's packages before `run.sh` for checks 17, 20, and 21, `tests/e2e`'s with Firefox for check 19, and Delta Chat's two packages for check 20 (hash-pinned in `.github/deltachat/requirements.txt`, into a venv of their own), in the `chat-interop` job of `.github/workflows/ci-e2e.yml`. Pin `-p chat-interop` as above: the project name decides the network and volume names, and the job depends on them.
+CI runs the same steps, installing the frontend's packages before `run.sh` for checks 17, 20, and 21, `tests/e2e`'s with the leg's browser for check 19 (the job is a matrix over Firefox, Chromium and WebKit, each on a fresh stack, since the check needs accounts no earlier run used; the WebKit leg maps `test.local` in `/etc/hosts`), and Delta Chat's two packages for check 20 (hash-pinned in `.github/deltachat/requirements.txt`, into a venv of their own), in the `chat-interop` job of `.github/workflows/ci-e2e.yml`. Pin `-p chat-interop` as above: the project name decides the network and volume names, and the job depends on them.
 
 ## Local loop
 
@@ -65,7 +67,7 @@ Its limits are worth knowing before trusting a result. Templates, migrations, an
 
 The instance domain is `test.local`, which is not `localhost`, so the server's production guard rails run in full and abort the process on any documented default. `compose.yml` therefore has to supply four values: a JWT secret of at least 32 bytes, a database credential that is not `noombat:noombat`, a KEK, and a Chatmail admin secret that is not the documented one. Miss any of them and the container exits before it binds a listener, which reads as a readiness timeout rather than as a configuration error. They are fixtures for a stack that lives for the length of one `docker compose up`, not secrets.
 
-Check 19 loads the chat page at `https://test.local`, on port 443, through Caddy, because the page derives each member's keys from their password and the host it is served from, and opens its WebSocket at `wss://` on the instance's domain. Firefox is told to map `test.local` to this machine and to accept any certificate, as Caddy's own CA signs this one. The other checks reach noombat on 8443 directly.
+Check 19 loads the chat page at `https://test.local`, on port 443, through Caddy, because the page derives each member's keys from their password and the host it is served from, and opens its WebSocket at `wss://` on the instance's domain. Firefox and Chromium are told to map `test.local` to this machine, WebKit needs a hosts entry for it, and each accepts any certificate, as Caddy's own CA signs this one. The other checks reach noombat on 8443 directly.
 
 ## Chatmail Relay Container
 
@@ -85,7 +87,7 @@ A skipped assertion exits non-zero when `CI` is set. Locally a skip is a conveni
 
 ## Test Cases
 
-Sections 10, 11, 13, 16 and 18 carry several assertions each, so twenty-two sections produce thirty-seven assertions. Checks 17, 20 and 21 run the web client's own modules under Node (`frontend/interop/`), so they need the frontend's packages installed. Check 19 runs the page itself in two Firefox browser contexts (`tests/e2e/chat/`), so it needs `tests/e2e`'s packages and Playwright's Firefox. Check 20 also needs Delta Chat's RPC server and client.
+Sections 10, 11, 13, 16 and 18 carry several assertions each, so twenty-two sections produce thirty-seven assertions. Checks 17, 20 and 21 run the web client's own modules under Node (`frontend/interop/`), so they need the frontend's packages installed. Check 19 runs the page itself in two browser contexts of the browser `CHAT_BROWSER` names (`tests/e2e/chat/`), so it needs `tests/e2e`'s packages and that browser from Playwright. Check 20 also needs Delta Chat's RPC server and client.
 
 | #  | Section           | Assertion                                           |
 |----|-------------------|-----------------------------------------------------|

@@ -791,19 +791,25 @@ fi
 # and is sent again; reconnecting, her page asks only for what is new, or
 # for all of it once told the mailbox's UIDs changed, and shows each
 # message once; and her Chat credentials page tells an answer that never
-# came from a wrong password. Playwright drives Firefox from tests/e2e, at
-# https://$NOOMBAT_DOMAIN through the stack's Caddy.
+# came from a wrong password. Playwright drives the browser CHAT_BROWSER
+# names (firefox unless set) from tests/e2e, at https://$NOOMBAT_DOMAIN
+# through the stack's Caddy: one per run, since the check needs accounts no
+# earlier run has used.
+CHAT_BROWSER="${CHAT_BROWSER:-firefox}"
+CHAT_NO_PROXY="$NOOMBAT_DOMAIN${NO_PROXY:+,$NO_PROXY}"
+chat_no_proxy="$NOOMBAT_DOMAIN${no_proxy:+,$no_proxy}"
 PLAYWRIGHT="$HERE/../e2e/node_modules/.bin/playwright"
 if [ ! -x "$PLAYWRIGHT" ]; then
     skip "Two browsers: Playwright is not installed in tests/e2e"
 elif TWO_BROWSERS=$(cd "$HERE/../e2e" && NOOMBAT_DOMAIN="$NOOMBAT_DOMAIN" \
       CHAT_DOMAIN="$CHATMAIL_DOMAIN" CHAT_FRANK_PASSWORD="$CHAT_FRANK_PASSWORD" \
       CHAT_GRACE_PASSWORD="$CHAT_GRACE_PASSWORD" \
-      "$PLAYWRIGHT" test --config playwright.chat.config.ts 2>&1); then
-    pass "Two browsers: frank writes first on grace's published key, sees its fingerprint, \
-and reads her reply"
+      NO_PROXY="$CHAT_NO_PROXY" no_proxy="$chat_no_proxy" \
+      "$PLAYWRIGHT" test --config playwright.chat.config.ts --project "$CHAT_BROWSER" 2>&1); then
+    pass "Two browsers ($CHAT_BROWSER): frank writes first on grace's published key, sees \
+its fingerprint, and reads her reply"
 else
-    fail "Two browsers failed: $(printf '%s' "$TWO_BROWSERS" | tail -n 40)"
+    fail "Two browsers ($CHAT_BROWSER) failed: $(printf '%s' "$TWO_BROWSERS" | tail -n 40)"
 fi
 
 # 20. A round trip with Delta Chat on this relay. deltachat-probe.py makes
