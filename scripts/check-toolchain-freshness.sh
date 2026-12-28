@@ -93,11 +93,13 @@ fi
 # From the `[pkg.rust]` section specifically. The manifest lists every
 # component, each with its own `version`, and the first one in the file
 # belongs to whichever package sorts first: reading it gave `0.99.0` and
-# two confident errors about stable being older than the pin.
+# two confident errors about stable being older than the pin. awk reads
+# to the end: exiting at the match closes the pipe while printf still
+# writes, which a runner that ignores SIGPIPE reports as an I/O error.
 stable=$(printf '%s\n' "$manifest" | awk '
     /^\[pkg\.rust\]/ { in_rust = 1; next }
     /^\[/            { in_rust = 0 }
-    in_rust && /^version = / { gsub(/"/, "", $3); print $3; exit }
+    in_rust && /^version = / && !found { gsub(/"/, "", $3); print $3; found = 1 }
 ')
 released=$(printf '%s\n' "$manifest" | sed -n 's/^date = "\([0-9-]*\)".*/\1/p' | head -1)
 if [ -z "$stable" ] || [ -z "$released" ]; then
