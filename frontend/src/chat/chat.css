@@ -34,7 +34,7 @@
 
 .noombat-chat__contacts {
   width: 16rem;
-  border-right: 1px solid var(--color-border-default);
+  border-inline-end: 1px solid var(--color-border-default);
   overflow-y: auto;
   flex-shrink: 0;
 }
@@ -44,7 +44,7 @@
   .noombat-chat__contacts {
     position: fixed;
     top: 0;
-    left: 0;
+    inset-inline-start: 0;
     bottom: 0;
     width: 80%;
     max-width: 20rem;
@@ -52,10 +52,19 @@
     z-index: 50;
     transform: translateX(-100%);
     transition: transform 0.2s ease;
-    border-right: 1px solid var(--color-border-default);
+    border-inline-end: 1px solid var(--color-border-default);
   }
 
-  .noombat-chat__contacts--open {
+  /* Off-screen on the start side, which is the right in a right-to-left
+     page. The `dir` attribute the server sets on <html> decides it, as it
+     decides `inset-inline-start`: the build rewrites `:dir(rtl)` as a list
+     of `:lang()` tests, which would follow the language instead. */
+  [dir="rtl"] .noombat-chat__contacts {
+    transform: translateX(100%);
+  }
+
+  .noombat-chat__contacts--open,
+  [dir="rtl"] .noombat-chat__contacts--open {
     transform: translateX(0);
   }
 }

@@ -382,7 +382,7 @@
 .skip-link {
   position: absolute;
   top: -100%;
-  left: 1rem;
+  inset-inline-start: 1rem;
   padding: 0.5rem 1rem;
   background: var(--color-bg-brand);
   color: var(--color-text-on-brand);
@@ -453,20 +453,20 @@
  * heading levels one to six, so indices zero to five suffice.
  */
 .toc-depth-0 {
-  padding-left: 0;
+  padding-inline-start: 0;
 }
 .toc-depth-1 {
-  padding-left: 1em;
+  padding-inline-start: 1em;
 }
 .toc-depth-2 {
-  padding-left: 2em;
+  padding-inline-start: 2em;
 }
 .toc-depth-3 {
-  padding-left: 3em;
+  padding-inline-start: 3em;
 }
 .toc-depth-4 {
-  padding-left: 4em;
+  padding-inline-start: 4em;
 }
 .toc-depth-5 {
-  padding-left: 5em;
+  padding-inline-start: 5em;
 }

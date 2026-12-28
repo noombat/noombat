@@ -61,6 +61,6 @@ jobs:
       # a page that will follow the reading direction from one that will
       # not. Right-to-left support is architecture, not polish, and this
       # is what stops it becoming a refactor.
-      - name: Reject physical-direction utilities
+      - name: Reject physical-direction utilities and properties
         if: ${{ !cancelled() }}
         run: scripts/check-logical-properties.sh
