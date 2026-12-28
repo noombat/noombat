@@ -22,7 +22,7 @@ pub const DEFAULT_LOCALE: &str = "en-US";
 /// `I18n` implements [`axum::extract::FromRequestParts`], so handlers
 /// may receive it as an extractor parameter:
 ///
-/// ```ignore
+/// ```text
 /// async fn my_handler(i18n: I18n) -> impl IntoResponse { ... }
 /// ```
 ///
@@ -56,10 +56,13 @@ impl I18n {
 
     /// Look up a translated string with named interpolation arguments.
     ///
-    /// ```ignore
-    /// i18n.tf("post_title_pattern", &[("name", "Alice")])
-    /// // → "Post by Alice" (en-US)
-    /// // → "Publicação de Alice" (pt-BR)
+    /// ```
+    /// use noombat_api::i18n::I18n;
+    ///
+    /// let en = I18n { locale: "en-US".into() };
+    /// assert_eq!(en.tf("post_title_pattern", &[("name", "Alice")]), "Post by Alice");
+    /// let pt = I18n { locale: "pt-BR".into() };
+    /// assert_eq!(pt.tf("post_title_pattern", &[("name", "Alice")]), "Publicação de Alice");
     /// ```
     pub fn tf(&self, key: &str, args: &[(&str, &str)]) -> String {
         let mut result = rust_i18n::t!(key, locale = self.locale.as_str()).to_string();
@@ -92,9 +95,13 @@ impl I18n {
     /// template's escaping carries it whole. A key this locale lacks is the
     /// default locale's; the island fills in each `%{name}` itself.
     ///
-    /// ```ignore
-    /// i18n.island_strings("editor_island_")
-    /// // → {"placeholder":"Escreva Markdown aqui…", ...} (pt-BR)
+    /// ```
+    /// use noombat_api::i18n::I18n;
+    ///
+    /// let pt = I18n { locale: "pt-BR".into() };
+    /// let json = pt.island_strings("editor_island_");
+    /// let strings: serde_json::Value = serde_json::from_str(&json).unwrap();
+    /// assert_eq!(strings["tab_edit"], "Editar");
     /// ```
     pub fn island_strings(&self, prefix: &str) -> String {
         let backend = crate::_rust_i18n_backend();
