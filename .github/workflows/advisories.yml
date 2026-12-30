@@ -2,7 +2,9 @@
 #
 # Cargo Deny in ci.yml runs on pushes and pull requests that change what
 # it reads, and on no schedule, so an advisory published against a locked
-# crate fails nothing until the next such change.
+# crate fails nothing until the next such change. This workflow also
+# fails when an advisory that deny.toml ignores stops applying or is
+# withdrawn, so the stale entry is removed.
 
 name: Advisories
 
@@ -46,4 +48,4 @@ jobs:
           cargo deny --version 2>/dev/null | grep -qx "cargo-deny $CARGO_DENY_VERSION" \
             || cargo install cargo-deny --locked --version "$CARGO_DENY_VERSION" --force
       - name: "Check the lockfile against today's advisories"
-        run: cargo deny check advisories
+        run: cargo deny check -D advisory-withdrawn advisories

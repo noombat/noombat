@@ -254,7 +254,12 @@ jobs:
         run: |
           cargo deny --version 2>/dev/null | grep -qx "cargo-deny $CARGO_DENY_VERSION" \
             || cargo install cargo-deny --locked --version "$CARGO_DENY_VERSION" --force
-      - run: cargo deny check
+      # A `skip` in deny.toml that no longer matches a crate, or whose crate no
+      # longer has a second version, fails the check, so it is removed in the
+      # change that makes it stale. deny.toml's `unused-ignored-advisory`
+      # does the same for advisory ignores, and `-D advisory-withdrawn` for
+      # an ignore of a withdrawn advisory, which cargo-deny counts as used.
+      - run: cargo deny check -D unmatched-skip -D unnecessary-skip -D advisory-withdrawn
 
   clippy:
     name: Clippy

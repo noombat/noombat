@@ -75,7 +75,7 @@ deny_version=$(sed -n 's/^ *CARGO_DENY_VERSION: *"\([0-9][0-9.]*\)".*/\1/p' \
 if [ -n "$deny_version" ] &&
     [ "$(cargo deny --version 2>/dev/null)" = "cargo-deny $deny_version" ]; then
     step "Checking advisories, licences, bans and sources (cargo deny)"
-    run cargo deny check
+    run cargo deny check -D unmatched-skip -D unnecessary-skip -D advisory-withdrawn
 else
     step "Skipping cargo deny: cargo-deny ${deny_version:-?}, the version CI pins, is not installed"
 fi

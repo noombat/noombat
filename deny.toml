@@ -5,7 +5,7 @@
 # matters.
 # https://embarkstudios.github.io/cargo-deny/
 # https://embarkstudios.github.io/cargo-deny/checks/advisories/cfg.html
-# Run: cargo deny check
+# Run: the command in .github/workflows/ci.yml's Cargo Deny job.
 
 [advisories]
 # `vulnerability` and `notice` always emit errors and are not configurable.
@@ -14,6 +14,9 @@
 # dependency is compiled in as fully as a direct one, so it is no less exposed.
 unmaintained = "all"
 unsound = "all"
+# An `ignore` entry below that no longer matches any crate fails the check, so it
+# is removed once stale.
+unused-ignored-advisory = "deny"
 # A yanked release was withdrawn by its authors. The lockfile pins exact
 # versions, so failing here is what prompts the move off one.
 yanked = "deny"
@@ -54,6 +57,9 @@ allow = [
     "Zlib",
 ]
 unused-allowed-license = "allow"
+# An `exceptions` entry below that no longer matches a crate and that crate's
+# licence fails the check, so it is removed once stale.
+unused-license-exception = "deny"
 
 # The http-signature-normalization crates declare their licence using the
 # deprecated SPDX identifier "AGPL-3.0" (without the suffix).
