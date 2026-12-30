@@ -144,6 +144,21 @@ updates:
       # accepts until the runtime moves with it.
       - dependency-name: "@types/node"
         update-types: ["version-update:semver-major"]
+      # typescript-eslint is built on TypeScript's JavaScript API, which
+      # TypeScript 7 replaced, and refuses to load with TypeScript 7 as
+      # `typescript`. At 8.79.0 its peer range is `typescript >=4.8.4
+      # <6.1.0`, with TypeScript 7 reachable only through optional native
+      # backends it marks experimental. Lift this when typescript-eslint
+      # accepts TypeScript 7 as `typescript`.
+      - dependency-name: "typescript"
+        update-types: ["version-update:semver-major"]
+      # Solid 2 is a migration, not a bump: solid-js 2 drops `onMount` and no
+      # longer exports `solid-js/web` or `JSX`, which moved with the DOM
+      # runtime to @solidjs/web, and its Vite plugin is a new package,
+      # @solidjs/vite-plugin, in place of vite-plugin-solid. Lift this in the
+      # change that migrates the chat and editor islands to Solid 2.
+      - dependency-name: "solid-js"
+        update-types: ["version-update:semver-major"]
     groups:
       frontend-minor-patch:
         patterns:
@@ -191,6 +206,10 @@ updates:
     ignore:
       # Same reasoning as the frontend: pinned to the Node 26 line.
       - dependency-name: "@types/node"
+        update-types: ["version-update:semver-major"]
+      # Same reasoning and lift condition as the frontend's typescript rule:
+      # typescript-eslint refuses to load with TypeScript 7 as `typescript`.
+      - dependency-name: "typescript"
         update-types: ["version-update:semver-major"]
     groups:
       # axe-core and its Playwright wrapper must land in ONE pull request,
